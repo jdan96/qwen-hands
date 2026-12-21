@@ -14,7 +14,7 @@ An MCP server in a single Python file. It lets an AI see your screen and click, 
 
 <img src="docs/minesweeper.gif" width="440" alt="An AI wins a game of Minesweeper by clicking through qwen-hands, shown at double speed">
 
-<sub>An AI winning Mines (8×8) through qwen-hands. The game took 43 seconds; the clip plays at 2×.</sub>
+<sub>An AI winning Mines (8×8) through qwen-hands. The game in the clip took 43 seconds and plays at 2×. Best time since then: 20 seconds, with Claude Haiku 5.5.</sub>
 
 </div>
 
