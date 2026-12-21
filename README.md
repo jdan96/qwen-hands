@@ -4,12 +4,12 @@
 
 Give a local model a mouse and a keyboard.
 
-An MCP server in a single Python file. It lets an AI see your screen and click, type and drag on a Linux desktop running [niri](https://github.com/YaLTeR/niri) on Wayland.
+An MCP server for Linux. It lets an AI see your screen, click, type and drag on your real desktop. Built for [niri](https://github.com/YaLTeR/niri) and KDE Plasma, with early support for Sway, Hyprland and X11.
 
 ![Python 3](https://img.shields.io/badge/python-3-3776AB?logo=python&logoColor=white)
-![Wayland](https://img.shields.io/badge/Wayland-niri-ffbc00)
+![Linux](https://img.shields.io/badge/Linux-niri%20%7C%20KDE%20%7C%20Sway%20%7C%20Hyprland%20%7C%20X11-ffbc00)
 ![MCP](https://img.shields.io/badge/MCP-stdio-6b4fbb)
-![Tests](https://img.shields.io/badge/tests-182%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-250%20passing-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 <img src="docs/minesweeper.gif" width="440" alt="An AI wins a game of Minesweeper by clicking through qwen-hands, shown at double speed">
@@ -28,7 +28,7 @@ It speaks plain MCP over stdin/stdout, so any MCP client can use it. Qwen Code i
 
 ## How it works
 
-<p align="center"><img src="docs/how-it-works.svg" width="820" alt="The model calls qwen_hands.py over MCP; it uses grim to see, a uinput mouse to click, wtype to type, niri msg for windows and AT-SPI for buttons. Touching the mouse or pressing Esc twice stops it."></p>
+<p align="center"><img src="docs/how-it-works.svg" width="820" alt="The model calls qwen_hands.py over MCP; it takes screenshots to see, uses a virtual mouse and keyboard to click and type, asks the desktop for its windows and AT-SPI for buttons. Touching the mouse or pressing Esc twice stops it."></p>
 
 All coordinates are pixels of the last picture the model saw. If it zoomed into a region, (0,0) is that region's corner. The server maps them back to the screen, so the model never needs to know the real resolution.
 
@@ -40,7 +40,7 @@ All coordinates are pixels of the last picture the model saw. If it zoomed into 
 | `windows` / `focus` | List windows; bring one to the front by id |
 | `open_app` | Start a program, detached |
 | `move` / `click` / `drag` / `scroll` | Pointer actions. `click` takes a list of points, so one call can make many clicks |
-| `type_text` / `press` | Type text (accents, emoji and newlines work) or press keys like `ctrl+l` or `super+o` |
+| `type_text` / `press` | Type text (accents and newlines work; emoji too, except on KDE) or press keys like `ctrl+l` or `super+o` |
 | `elements` | Buttons and fields from the accessibility tree, with numbered marks drawn on the picture |
 | `run_actions` | Several actions in one call, one picture at the end |
 | `run_code` | Runs a short Python program from the model in a sandbox (`bwrap`), with the same mouse and keyboard tools. Useful programs can be saved and reused |
@@ -55,7 +55,19 @@ Acting tools take `look_after`, which returns a fresh picture in the same call i
 
 The pointer is its own virtual device, so your real mouse and keyboard keep working the whole time. A held button is always released, even if something crashes.
 
-An on-screen popup shows while the AI has the mouse, with the last key or click. On niri it uses my [Noctalia](https://github.com/noctalia-dev/noctalia-shell) plugin; on other Wayland desktops with `layer-shell-qt` (part of KDE Plasma) it comes built in. `QWEN_HANDS_NO_CUE=1` turns it off.
+An on-screen popup shows while the AI has the mouse, with the last key or click. On niri with [Noctalia](https://github.com/noctalia-dev/noctalia-shell) it uses my plugin; on other Wayland desktops with `layer-shell-qt` (part of KDE Plasma) it comes built in. `QWEN_HANDS_NO_CUE=1` turns it off.
+
+## Desktops
+
+| Desktop | State |
+|---|---|
+| niri | Works. I use it every day |
+| KDE Plasma 6 (Wayland) | New. Pictures, windows, focus, keyboard layouts and the popup work in a hidden test session. The mouse and typing haven't been tried on a real one yet, so [reports](https://github.com/jdan96/qwen-hands/issues) are welcome |
+| Sway | Pictures, windows and elements work in a hidden test session |
+| Hyprland, X11 | Written, but only tested against recorded command output |
+| GNOME | Pictures only, because it can't list windows |
+
+qwen-hands picks the right one by itself. `qh_desktop.py` holds everything that differs between them, so adding a desktop means adding one class there.
 
 ## Setup
 
@@ -67,18 +79,19 @@ cd qwen-hands
 ./install.sh
 ```
 
-It lists what it will change and asks first. `./install.sh --check` tells you what works, and `python3 check.py --mouse` also tests the pointer. On other distros, or to do it by hand:
-
-You need Linux. niri is what I use every day; see [Other desktops](#other-desktops) for the rest. You also need:
+It lists what it will change and asks first. `./install.sh --check` tells you what works, and `python3 check.py --mouse` also tests the pointer. On other distros, or to do it by hand, you need:
 
 - `python-evdev` and `Pillow` (the distro packages are fine)
-- `grim` and `wtype` (niri, Sway, Hyprland)
+- for your desktop:
+  - niri, Sway, Hyprland: `grim` and `wtype`
+  - KDE Plasma: the helper from `capture/build.sh kwin`, plus the `.desktop` file `install.sh` writes so KDE lets it take pictures
+  - X11: `xdotool`
 - `bubblewrap` for `run_code`, and `numpy`
-- optional, for faster pictures: build the capture helper with `capture/build.sh`
+- optional, for faster pictures on niri, Sway and Hyprland: `capture/build.sh wlr`
 - write access to `/dev/uinput` (for example a udev rule for your user's group), and read access to `/dev/input` (the `input` group) so it can see you take over; without that it refuses to act
 - for `elements`: AT-SPI (`python-gobject`, `at-spi2-core`) with toolkit accessibility turned on
 
-Then register it with your client. For Qwen Code, in `~/.qwen/settings.json`:
+Then register it with your client. For Claude Code: `claude mcp add qwen-hands -- python3 /path/to/qwen_hands.py`. For Qwen Code, in `~/.qwen/settings.json`:
 
 ```json
 {
@@ -103,16 +116,6 @@ python3 -m unittest test_qwen_hands
 
 </details>
 
-## Other desktops
-
-| Desktop | State |
-|---|---|
-| niri | Daily use |
-| Sway | Pictures, windows and elements tested in a hidden session |
-| KDE Plasma 6 (Wayland) | New. Pictures, windows, focus, keyboard layout and the popup tested in a hidden session; the mouse and typing still need testing on a real one. Only characters on your keyboard layout can be typed |
-| Hyprland, X11 | Written, tested only against recorded command output |
-| GNOME | Pictures only; it cannot list windows |
-
 ## Tips for the model
 
 What worked best when playing Mines:
@@ -123,25 +126,22 @@ What worked best when playing Mines:
 
 ## Speed
 
-Pictures go out as JPEG, which takes about 2 ms to encode, against 17 ms for PNG, and is 2.5 times smaller. A real `look` takes about 50 ms here. `python3 bench.py` measures each tool (p50/p95), so every speed change comes with before and after numbers.
+Pictures go out as JPEG, which takes about 2 ms to encode, against 17 ms for PNG, and is 2.5 times smaller. A real `look` takes about 50 ms on my PC (niri, 2560×1440). `python3 bench.py` measures each tool (p50/p95), so every speed change comes with before and after numbers.
 
-On a typical run most of the time goes to the model thinking between steps, not to the tool. So the next steps cut model turns: several actions per call, waiting for the screen to settle instead of fixed sleeps, and letting the model write code.
+On a typical run most of the time goes to the model thinking between steps, not to the tool. So the tools save model turns: `run_actions` sends several actions at once, every action waits only until the screen settles, and `run_code` lets the model write a loop.
 
-## Coming next
+## run_code
 
-### run_code
+The model writes a short Python program that looks, decides and clicks in a loop, instead of one tool call per click. It runs in a bubblewrap sandbox (`qh_sandbox.py`): no network, no home folder, no input devices and no Wayland socket. The program's only way out is a socket back to the server, which checks the stop flag before every call. A run takes about 0.12 s to start. The tests in `test_qh_sandbox.py` try to break out.
 
-The model writes a short Python program that looks, decides and clicks in a loop, instead of one tool call per click. `qh_sandbox.py` is the box it runs in. It uses bubblewrap: no network, no home folder, no input devices and no Wayland socket. The program's only way out is a socket back to the server, which checks the stop flag before every call. A run takes about 0.12 s to start. The tests in `test_qh_sandbox.py` try to break out.
+## A practice desktop
 
-### A practice desktop
-
-`gym/` starts a headless sway session that nobody sees, so a model can practise for hours while you keep using your computer. `gym/wlr-pointer` is a small C helper for a virtual pointer that exists only inside that session (24 ms per click). Your real mouse is never touched. Build it with `gym/build.sh`.
+`gym/` starts a headless Sway session that nobody sees, so a model can practise for hours while you keep using your computer. `gym/wlr-pointer` is a small C helper for a virtual pointer that exists only inside that session (24 ms per click). Your real mouse is never touched. Build it with `gym/build.sh`. It isn't wired into the server yet.
 
 ## Limits
 
-- niri only, for now (window list and focus go through `niri msg`).
-- One screen.
-- `run_code` and the practice desktop exist as separate pieces (see Coming next) but aren't wired into the server yet.
+- One screen: the one at the top left of your layout.
+- On KDE, characters that aren't on your keyboard layout, such as emoji, can't be typed.
 
 ## License
 

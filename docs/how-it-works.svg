@@ -39,7 +39,7 @@
   <!-- hub -->
   <rect class="hub" x="320" y="140" width="190" height="100" rx="14" stroke-width="2"/>
   <text class="t" x="415" y="182" text-anchor="middle">qwen_hands.py</text>
-  <text class="s" x="415" y="204" text-anchor="middle">one file, MCP over stdio</text>
+  <text class="s" x="415" y="204" text-anchor="middle">MCP over stdio</text>
 
   <!-- fan out -->
   <g class="ln">
@@ -53,13 +53,13 @@
   <!-- tools -->
   <g>
     <rect class="card" x="600" y="10" width="270" height="56" rx="12"/>
-    <text class="c" x="618" y="34">grim</text><text class="s" x="618" y="54">sees the screen</text>
+    <text class="c" x="618" y="34">screenshot</text><text class="s" x="618" y="54">sees the screen</text>
     <rect class="card" x="600" y="86" width="270" height="56" rx="12"/>
     <text class="c" x="618" y="110">uinput</text><text class="s" x="618" y="130">a virtual mouse that glides and clicks</text>
     <rect class="card" x="600" y="162" width="270" height="56" rx="12"/>
-    <text class="c" x="618" y="186">wtype</text><text class="s" x="618" y="206">types text and presses keys</text>
+    <text class="c" x="618" y="186">keyboard</text><text class="s" x="618" y="206">types text and presses keys</text>
     <rect class="card" x="600" y="238" width="270" height="56" rx="12"/>
-    <text class="c" x="618" y="262">niri msg</text><text class="s" x="618" y="282">lists windows, brings one to the front</text>
+    <text class="c" x="618" y="262">your desktop</text><text class="s" x="618" y="282">lists windows, brings one to the front</text>
     <rect class="card" x="600" y="314" width="270" height="56" rx="12"/>
     <text class="c" x="618" y="338">AT-SPI</text><text class="s" x="618" y="358">finds buttons and fields by name</text>
   </g>
