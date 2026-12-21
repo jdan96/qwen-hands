@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="380" viewBox="0 0 880 380" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+  <style>
+    .card{fill:#f6f8fa;stroke:#d0d7de}
+    .hub{fill:#fff4e5;stroke:#f0883e}
+    .t{fill:#1f2328;font-size:15px;font-weight:600}
+    .s{fill:#59636e;font-size:13px}
+    .c{fill:#0969da;font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .ln{stroke:#8c959f;stroke-width:1.6;fill:none}
+    .lbl{fill:#59636e;font-size:12px}
+    .stop{fill:#ffebe9;stroke:#ff8182}
+    .st{fill:#cf222e;font-size:13px;font-weight:600}
+    .ss{fill:#82071e;font-size:12px}
+    @media (prefers-color-scheme: dark){
+      .card{fill:#161b22;stroke:#30363d}
+      .hub{fill:#2b1d0e;stroke:#f0883e}
+      .t{fill:#e6edf3}.s{fill:#9198a1}.lbl{fill:#9198a1}
+      .c{fill:#58a6ff}.ln{stroke:#6e7681}
+      .stop{fill:#25171c;stroke:#f85149}.st{fill:#ff7b72}.ss{fill:#ffa198}
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+  </defs>
+
+  <!-- model -->
+  <rect class="card" x="10" y="140" width="200" height="100" rx="14"/>
+  <text class="t" x="110" y="180" text-anchor="middle">Your model</text>
+  <text class="s" x="110" y="202" text-anchor="middle">Qwen Code, or any</text>
+  <text class="s" x="110" y="220" text-anchor="middle">MCP client</text>
+
+  <!-- arrows model <-> hub -->
+  <line class="ln" x1="214" y1="176" x2="316" y2="176" marker-end="url(#a)"/>
+  <text class="lbl" x="265" y="166" text-anchor="middle">tools/call</text>
+  <line class="ln" x1="316" y1="206" x2="214" y2="206" marker-end="url(#a)"/>
+  <text class="lbl" x="265" y="226" text-anchor="middle">picture + text</text>
+
+  <!-- hub -->
+  <rect class="hub" x="320" y="140" width="190" height="100" rx="14" stroke-width="2"/>
+  <text class="t" x="415" y="182" text-anchor="middle">qwen_hands.py</text>
+  <text class="s" x="415" y="204" text-anchor="middle">one file, MCP over stdio</text>
+
+  <!-- fan out -->
+  <g class="ln">
+    <path d="M510,190 H540 V38 H596" marker-end="url(#a)"/>
+    <path d="M540,114 H596" marker-end="url(#a)"/>
+    <path d="M540,190 H596" marker-end="url(#a)"/>
+    <path d="M540,190 V266 H596" marker-end="url(#a)"/>
+    <path d="M540,266 V342 H596" marker-end="url(#a)"/>
+  </g>
+
+  <!-- tools -->
+  <g>
+    <rect class="card" x="600" y="10" width="270" height="56" rx="12"/>
+    <text class="c" x="618" y="34">grim</text><text class="s" x="618" y="54">sees the screen</text>
+    <rect class="card" x="600" y="86" width="270" height="56" rx="12"/>
+    <text class="c" x="618" y="110">uinput</text><text class="s" x="618" y="130">a virtual mouse that glides and clicks</text>
+    <rect class="card" x="600" y="162" width="270" height="56" rx="12"/>
+    <text class="c" x="618" y="186">wtype</text><text class="s" x="618" y="206">types text and presses keys</text>
+    <rect class="card" x="600" y="238" width="270" height="56" rx="12"/>
+    <text class="c" x="618" y="262">niri msg</text><text class="s" x="618" y="282">lists windows, brings one to the front</text>
+    <rect class="card" x="600" y="314" width="270" height="56" rx="12"/>
+    <text class="c" x="618" y="338">AT-SPI</text><text class="s" x="618" y="358">finds buttons and fields by name</text>
+  </g>
+
+  <!-- stop -->
+  <line class="ln" x1="415" y1="244" x2="415" y2="276" stroke-dasharray="3 4"/>
+  <rect class="stop" x="300" y="280" width="230" height="58" rx="12"/>
+  <text class="st" x="415" y="304" text-anchor="middle">You touch the mouse or Esc Esc</text>
+  <text class="ss" x="415" y="324" text-anchor="middle">it stops at once · Enter resumes</text>
+</svg>

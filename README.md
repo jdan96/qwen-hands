@@ -28,16 +28,7 @@ It speaks plain MCP over stdin/stdout, so any MCP client can use it. Qwen Code i
 
 ## How it works
 
-```mermaid
-flowchart LR
-    M["Model<br/>(Qwen Code or any MCP client)"] -- "tools/call" --> H["qwen_hands.py"]
-    H -- "picture + text" --> M
-    H --> G["grim<br/>screenshots"]
-    H --> U["uinput device<br/>pointer glides and clicks"]
-    H --> W["wtype<br/>keys and text"]
-    H --> N["niri msg<br/>windows and focus"]
-    H --> A["AT-SPI<br/>buttons by name"]
-```
+<p align="center"><img src="docs/how-it-works.svg" width="820" alt="The model calls qwen_hands.py over MCP; it uses grim to see, a uinput mouse to click, wtype to type, niri msg for windows and AT-SPI for buttons. Touching the mouse or pressing Esc twice stops it."></p>
 
 All coordinates are pixels of the last picture the model saw. If it zoomed into a region, (0,0) is that region's corner. The server maps them back to the screen, so the model never needs to know the real resolution.
 
