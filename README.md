@@ -55,9 +55,19 @@ Acting tools take `look_after`, which returns a fresh picture in the same call i
 
 The pointer is its own virtual device, so your real mouse and keyboard keep working the whole time. A held button is always released, even if something crashes.
 
-There's an optional on-screen bubble ("Qwen is using your mouse") that stays up while the model works and turns red when you stop it. It talks to a [Noctalia](https://github.com/noctalia-dev/noctalia-shell) plugin on my setup. Without one it does nothing; `QWEN_HANDS_NO_CUE=1` turns it off.
+An on-screen popup shows while the AI has the mouse, with the last key or click. On niri it uses my [Noctalia](https://github.com/noctalia-dev/noctalia-shell) plugin; on other Wayland desktops with `layer-shell-qt` (part of KDE Plasma) it comes built in. `QWEN_HANDS_NO_CUE=1` turns it off.
 
 ## Setup
+
+On CachyOS, Arch and similar:
+
+```bash
+git clone https://github.com/jdan96/qwen-hands
+cd qwen-hands
+./install.sh
+```
+
+It lists what it will change and asks first. `./install.sh --check` tells you what works, and `python3 check.py --mouse` also tests the pointer. On other distros, or to do it by hand:
 
 You need Linux. niri is what I use every day; see [Other desktops](#other-desktops) for the rest. You also need:
 
@@ -99,7 +109,7 @@ python3 -m unittest test_qwen_hands
 |---|---|
 | niri | Daily use |
 | Sway | Pictures, windows and elements tested in a hidden session |
-| KDE Plasma (Wayland) | Early. Pictures and the keyboard layout tested in a hidden session. Needs `spectacle`, and `kdotool` to list and focus windows. A picture takes about half a second, there is no on-screen bubble, and only characters on your keyboard layout can be typed |
+| KDE Plasma 6 (Wayland) | New. Pictures, windows, focus, keyboard layout and the popup tested in a hidden session; the mouse and typing still need testing on a real one. Only characters on your keyboard layout can be typed |
 | Hyprland, X11 | Written, tested only against recorded command output |
 | GNOME | Pictures only; it cannot list windows |
 

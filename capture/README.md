@@ -94,3 +94,12 @@ small regions it stays around 1–2 ms.
   `QH_CAPTURE_NOPRIME=1` and `QH_CAPTURE_NOCMP=1` turn off priming and the
   pixel compare; they are only for experiments.
 - Multi-output setups are not handled (first output only).
+
+## qh-kwin (KDE Plasma 6)
+
+The same `grab` and `wait` commands through KWin's ScreenShot2 service, plus
+`script PATH`, which runs a KWin script and returns what it sends back
+(`data N\n` + N bytes); qh_desktop.py uses it for windows, focus and screens.
+KWin has no damage events here, so `wait` compares pictures every 30 ms.
+Build: `./build.sh kwin` (gcc, libsystemd). `install.sh` writes the .desktop
+file that lets it take pictures.

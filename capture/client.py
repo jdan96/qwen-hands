@@ -130,3 +130,15 @@ class Capture:
         return self._request(
             f"wait {int(x)} {int(y)} {int(w)} {int(h)} {max(0, int(timeout_ms))}", read,
             deadline=max(0, timeout_ms) / 1000.0 + 5.0)
+
+    def script(self, path):
+        """qh-kwin only: run a KWin script file; the text it sends back."""
+        def read(head, out):
+            parts = head.split()
+            if len(parts) != 2 or parts[0] != "data":
+                raise CaptureError(f"bad reply: {head!r}")
+            data = out.read(int(parts[1]))
+            if len(data) != int(parts[1]):
+                raise EOFError
+            return data.decode("utf-8", errors="replace")
+        return self._request(f"script {path}", read)

@@ -68,7 +68,7 @@ def _settle_off(ctx):
             or os.environ.get("QWEN_HANDS_FIXED_SETTLE"):
         return True
     # KDE and GNOME take a whole-screen picture per capture: too slow to poll
-    return desktop().name in ("kde", "gnome")
+    return desktop().name in ("kde", "gnome") and ctx.get("capture") is None
 
 
 def _watch_rect(ctx):
@@ -150,8 +150,6 @@ def settle(ctx, wait_s=None):
         last = [None] * n    # when each tile last changed
         count = [0] * n      # how often it changed
         while True:
-            if not any(t is not None for t in last):
-                _wait_for_change(ctx, rect, start + quiet - time.monotonic())
             cur = _probe(ctx, rect)
             now = time.monotonic()
             if len(cur) != n:  # size changed: compare as one tile
@@ -179,6 +177,11 @@ def settle(ctx, wait_s=None):
                 if any(t is not None for t in last):
                     return None  # only self-animating tiles moved: send a picture
                 return False if known else None  # nothing happened
+            if not any(t is not None for t in last):
+                # short sleeps: a change between the probe and the start of
+                # the wait would otherwise go unseen until the end
+                _wait_for_change(ctx, rect, min(
+                    0.1, start + quiet - time.monotonic()))
             if now - start >= max(quiet, SETTLE_CAP_S) + (wait_s or 0):
                 ctx["_changed_box"] = _tiles_box(rect, moved, n) if moved else None
                 return True  # still moving (a video, a spinner): give up
@@ -3704,6 +3707,88 @@ _cue = {"state": None, "last": 0.0, "running": 0, "thread": None,
         "lock": threading.Lock()}
 
 
+def noctalia_popup():
+    return desktop().name == "niri" and shutil.which("noctalia") is not None
+
+
+class Popup:
+    """bubble.qml for desktops without the Noctalia bubble: one `qml`
+    process while the AI drives. Needs Qt 6 and layer-shell-qt (both part
+    of KDE Plasma)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.count = self.serial = 0
+        self.label = ""
+        self.path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
+                                 "qwen-hands-popup-%d" % os.getpid())
+
+    @staticmethod
+    def command():
+        """The qml runner, or None when the popup cannot be shown."""
+        if not os.environ.get("WAYLAND_DISPLAY") or not any(
+                os.path.isdir(os.path.join(d, "org/kde/layershell")) for d in
+                ("/usr/lib/qt6/qml", "/usr/lib64/qt6/qml",
+                 "/usr/lib/x86_64-linux-gnu/qt6/qml")):
+            return None
+        for c in ("qml6", "/usr/lib/qt6/bin/qml", "/usr/lib64/qt6/bin/qml"):
+            if shutil.which(c):
+                return shutil.which(c)
+        return None
+
+    def _write(self):
+        self.count += 1
+        with open(self.path + ".new", "w", encoding="utf-8") as f:
+            f.write("%d\n%s\n%d\n" % (self.count, self.label, self.serial))
+        os.replace(self.path + ".new", self.path)
+
+    def show(self, on):
+        with self.lock:
+            try:
+                running = self.proc is not None and self.proc.poll() is None
+                if on and not running:
+                    qml = self.command()
+                    if qml is None:
+                        log("no on-screen popup: install layer-shell-qt and "
+                            "qt6-declarative")
+                        return
+                    self._write()
+                    self.proc = subprocess.Popen(
+                        [qml, os.path.join(os.path.dirname(os.path.abspath(
+                            __file__)), "bubble.qml"), "--", self.path],
+                        env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
+                                 QT_QPA_PLATFORM="wayland"),
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL)
+                elif not on and self.proc is not None:
+                    self.proc.terminate()
+                    self.proc.wait(2)
+                    self.proc = None
+                    os.unlink(self.path)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log("popup: %s" % e)
+
+    def key(self, label):
+        with self.lock:
+            self.label, self.serial = label.replace("\n", " "), self.serial + 1
+            self._refresh()
+
+    def beat(self):
+        with self.lock:
+            self._refresh()
+
+    def _refresh(self):
+        if self.proc is not None:
+            try:
+                self._write()
+            except OSError:
+                pass
+
+
+_popup = Popup()
+
+
 def cue(ctx, state):
     """Show "busy", "stopped" or "idle" on screen. Real mode only; it
     never blocks and never fails (no Noctalia = no bubble)."""
@@ -3719,10 +3804,15 @@ def cue(ctx, state):
             _cue["thread"].start()
             import atexit
             atexit.register(lambda: cue(ctx, "idle"))  # never leave it up
-    commands = [["noctalia", "msg", "plugin", "jdan/timeline:timeline",
-                 "all", "hands", state]]
+    commands = []
+    if noctalia_popup():
+        commands.append(["noctalia", "msg", "plugin", "jdan/timeline:timeline",
+                         "all", "hands", state])
+    else:
+        _popup.show(state == "busy")
     # the green qwen-hands cursor while the AI drives, the user's own after
-    if state in ("busy", "idle") and shutil.which("qh-cursor"):
+    if state in ("busy", "idle") and desktop().name == "niri" and \
+            shutil.which("qh-cursor"):
         commands.append(["qh-cursor", "on" if state == "busy" else "off"])
     for argv in commands:
         try:
@@ -3774,6 +3864,9 @@ def cue_key(ctx, name, args):
     if not label or now - _cue.get("key_at", 0) < 0.05:
         return  # a fast program: at most 20 caps a second
     _cue["key_at"] = now
+    if not noctalia_popup():
+        _popup.key(label)
+        return
     try:
         p = subprocess.Popen(
             ["noctalia", "msg", "plugin", "jdan/timeline:timeline", "all",
@@ -3787,6 +3880,7 @@ def cue_key(ctx, name, args):
 def _cue_idler(ctx):
     while True:
         time.sleep(0.5)
+        _popup.beat()
         now = time.monotonic()
         if _cue["state"] == "busy" and _cue["running"] == 0 and \
                 now - _cue["last"] > CUE_IDLE_S:
@@ -3858,6 +3952,22 @@ def start_capture_helper():
         return None
 
 
+def start_kwin_helper():
+    """capture/qh-kwin when it is built and KWin lets it take pictures."""
+    import qh_desktop
+    try:
+        cap = qh_desktop.load_client("qh-kwin")
+        if cap is None:
+            log("capture/qh-kwin is not built (run install.sh): slow pictures")
+            return None
+        cap.grab(0, 0, 8, 8)
+        return CaptureAdapter(cap)
+    except Exception as e:
+        log("KWin refuses fast pictures (%s); run install.sh. Using "
+            "spectacle" % e)
+        return None
+
+
 class CaptureAdapter:
     """Gives the helper's raw RGB frames the PPM shape grim returns."""
 
@@ -3867,6 +3977,9 @@ class CaptureAdapter:
     def grab_ppm(self, x, y, w, h):
         gw, gh, rgb = self.cap.grab(x, y, w, h)
         return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
+
+    def wait(self, x, y, w, h, timeout_ms):
+        return self.cap.wait(x, y, w, h, timeout_ms)
 
 
 def make_context(fake_path):
@@ -3882,6 +3995,8 @@ def make_context(fake_path):
             ctx["niri_watch"] = NiriWatch().start()
         if name in ("niri", "sway", "hyprland", "generic"):  # wlr-screencopy
             ctx["capture"] = start_capture_helper()
+        elif name == "kde":
+            ctx["capture"] = start_kwin_helper()
     ctx["speed"] = resolve_speed()  # read the speed once at server start
     ctx["_speed_mtime"] = speed_file_mtime(SPEED_FILE)
     return ctx

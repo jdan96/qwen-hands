@@ -285,36 +285,82 @@ class OpenAppWaitTests(unittest.TestCase):
         self.assertFalse(q._app_has_window(["kwrite"], wins))
 
 
-class OtherDesktopWaitTests(unittest.TestCase):
-    def test_kde_new_window_found_with_cheap_polls(self):
-        import zlib
-        calls = []
-        state = {"n": 0}
+class FakeKWin:
+    """Stands in for capture/qh-kwin: answers scripts from a window list."""
 
-        def runner(argv, **kw):
-            calls.append(argv[1])
-            if argv[1] == "search":
-                state["n"] += 1
-                return "{aaa}\n{bbb}\n" if state["n"] >= 3 else "{aaa}\n"
-            if argv[1] == "getactivewindow":
-                return "{bbb}" if state["n"] >= 3 else "{aaa}"
-            if argv[1] == "getwindowgeometry":
-                return "Position: 0,0\nGeometry: 800x600\n"
-            if argv[1] == "getwindowname":
-                return "Mines"
-            return ""
+    def __init__(self, answers):
+        self.answers, self.scripts = answers, []
+
+    def script(self, path):
+        import json
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.scripts.append(text)
+        if "activeWindow = w" in text:
+            return "ok"
+        ids = self.answers[min(len(self.scripts), len(self.answers)) - 1]
+        return json.dumps({"active": ids[-1], "cursor": [5, 6], "windows": [
+            {"id": i, "title": "T" + i, "pid": 9, "app": "a" + i, "desktop": 1,
+             "x": 10, "y": 20, "w": 300, "h": 200} for i in ids],
+            "screens": [{"name": "DP-1", "x": 0, "y": 0, "w": 1920, "h": 1080}]})
+
+    def grab(self, x, y, w, h):
+        return w, h, b"\x01" * (w * h * 3)
+
+
+class KDETests(unittest.TestCase):
+    def kde(self, answers):
         import qh_desktop
-        d = qh_desktop.KDE(runner=runner)
-        with mock.patch.object(q, "desktop", return_value=d), \
-                mock.patch("shutil.which", return_value="/usr/bin/kdotool"):
-            ctx = {}
-            before = q._windows_snapshot(ctx)
-            win = q._wait_new_window(ctx, before, 2)
-        self.assertEqual(win["id"], zlib.crc32(b"{bbb}") & 0x7FFFFFFF)
-        self.assertEqual(win["title"], "Mines")
-        # per poll only search + getactivewindow, never a call per window
-        polls = calls[:calls.index("getwindowgeometry")]
-        self.assertEqual(set(polls), {"search", "getactivewindow"})
+        self.kwin = FakeKWin(answers)
+        return qh_desktop.KDE(runner=lambda a, **k: "", helper=self.kwin)
+
+    def test_open_app_wait_finds_the_new_window(self):
+        d = self.kde([["{a}"], ["{a}"], ["{a}", "{b}"]])
+        with mock.patch.object(q, "desktop", return_value=d):
+            before = q._windows_snapshot({})
+            win = q._wait_new_window({}, before, 2)
+        self.assertEqual(win["title"], "T{b}")
+        self.assertEqual(win["screen_pos"], [10, 20])
+
+    def test_focus_uses_the_window_uuid(self):
+        d = self.kde([["{a}", "{b}"]])
+        d.focus(d.windows()[0]["id"])
+        self.assertIn('"{a}"', self.kwin.scripts[-1])
+        with self.assertRaises(RuntimeError):
+            d.focus(1)
+
+    def test_pictures_and_screens(self):
+        d = self.kde([["{a}"]])
+        self.assertEqual(d.capture(0, 0, 4, 2)[:11], b"P6\n4 2\n255\n")
+        self.assertEqual(d.outputs()["DP-1"]["logical"]["width"], 1920)
+
+    def test_layouts(self):
+        import qh_desktop
+        out = {"getLayoutsList": '{"type":"a(sss)","data":[[["es","","Spanish"],["us","","English (US)"]]]}',
+               "getLayout": '{"type":"u","data":[1]}'}
+        d = qh_desktop.KDE(runner=lambda a, **k: out[a[-1]], helper=FakeKWin([["{a}"]]))
+        self.assertEqual(d.keyboard_layouts(),
+                         {"names": ["Spanish", "English (US)"], "current_idx": 1})
+
+
+class PopupTests(unittest.TestCase):
+    def test_state_file_and_cleanup(self):
+        p = q.Popup()
+        p.path = os.path.join(tempfile.mkdtemp(), "state")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        with mock.patch.object(p, "command", return_value="qml6"), \
+                mock.patch.object(q.subprocess, "Popen", return_value=proc):
+            p.show(True)
+            p.key("ctrl+l")
+            first = open(p.path).read().split("\n")
+            p.beat()
+            second = open(p.path).read().split("\n")
+            p.show(False)
+        self.assertEqual(first[1:3], ["ctrl+l", "1"])
+        self.assertNotEqual(first[0], second[0])  # the heartbeat moves
+        self.assertFalse(os.path.exists(p.path))
+        proc.terminate.assert_called_once()
 
 
 if __name__ == "__main__":

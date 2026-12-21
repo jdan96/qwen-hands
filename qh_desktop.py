@@ -350,68 +350,150 @@ class _FullScreenshot(Backend):
         return None
 
 
+KWIN_WINDOWS_JS = """
+const out = {active: null, windows: [], screens: [],
+             cursor: [workspace.cursorPos.x, workspace.cursorPos.y]};
+const list = workspace.stackingOrder || workspace.windowList();
+for (const w of list) {
+    if (!w.normalWindow && !w.dialog) continue;
+    if (!w.caption && String(w.resourceClass) === "qml") continue;  // our popup
+    const g = w.clientGeometry || w.frameGeometry;
+    const id = String(w.internalId);
+    if (w.active) out.active = id;
+    out.windows.push({id: id, title: w.caption, pid: w.pid,
+        app: String(w.desktopFileName || w.resourceClass),
+        desktop: w.desktops && w.desktops.length ? w.desktops[0].x11DesktopNumber : null,
+        x: g.x, y: g.y, w: g.width, h: g.height});
+}
+for (const s of workspace.screens || [])
+    out.screens.push({name: s.name, x: s.geometry.x, y: s.geometry.y,
+                      w: s.geometry.width, h: s.geometry.height});
+callDBus(QH_DEST, "/qh", "qh.Reply", "Reply", JSON.stringify(out));
+"""
+
+KWIN_FOCUS_JS = """
+let found = false;
+for (const w of workspace.windowList()) {
+    if (String(w.internalId) === %s) {
+        w.minimized = false;
+        workspace.activeWindow = w;
+        found = true;
+    }
+}
+callDBus(QH_DEST, "/qh", "qh.Reply", "Reply", found ? "ok" : "missing");
+"""
+
+
+def load_client(helper):
+    """capture/client.py's Capture for one of the helpers, or None when it
+    is not built."""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capture")
+    path = os.path.join(here, helper)
+    if not os.access(path, os.X_OK):
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "qh_capture_client", os.path.join(here, "client.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.Capture(helper=path)
+
+
 class KDE(_FullScreenshot):
-    """KDE Plasma on Wayland: spectacle for pictures, kdotool (if installed)
-    for windows. Slower pictures (spectacle takes the whole screen)."""
+    """KDE Plasma 6 on Wayland, through capture/qh-kwin: pictures from KWin's
+    own screenshot service and windows from small KWin scripts. Without the
+    helper: spectacle for pictures (slow) and no windows."""
     name = "kde"
+
+    def __init__(self, runner=run, helper=None):
+        super().__init__(runner)
+        self._helper = helper
+        self._tried = helper is not None
+
+    def helper(self):
+        if not self._tried:
+            self._tried = True
+            self._helper = load_client("qh-kwin")
+        return self._helper
 
     def shot_argv(self, path):
         return ["spectacle", "--background", "--nonotify", "--fullscreen",
                 "--output", path]
 
-    def windows(self):
-        if not shutil.which("kdotool"):
-            return []
-        try:
-            active = self.run(["kdotool", "getactivewindow"]).strip()
-        except RuntimeError:
-            active = None
-        found = []
-        for wid in self.run(["kdotool", "search", "--name", "."]).split():
+    def capture(self, x, y, w, h):
+        if self.helper() is not None:
             try:
-                geo = self.run(["kdotool", "getwindowgeometry", wid])
-                title = self.run(["kdotool", "getwindowname", wid]).strip()
-            except RuntimeError:
-                continue
-            pos = size = (0, 0)
-            for line in geo.splitlines():
-                key, _, val = line.strip().partition(":")
-                nums = [float(v) for v in val.replace("x", ",").split(",")
-                        if v.strip().replace(".", "").replace("-", "").isdigit()]
-                if key == "Position" and len(nums) == 2:
-                    pos = nums
-                elif key == "Geometry" and len(nums) == 2:
-                    size = nums
-            # kdotool ids are UUIDs: derive a number that stays the same
-            # for the window's life, so focus(id) hits the right one
-            import zlib
-            num = zlib.crc32(wid.encode()) & 0x7FFFFFFF
-            win = window(num, title, None, None, wid == active, True, None,
-                         pos[0], pos[1], size[0], size[1])
-            win["kde_id"] = wid  # kdotool ids are UUIDs
+                gw, gh, rgb = self._helper.grab(x, y, w, h)
+                return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
+            except Exception:
+                pass  # not allowed yet, or KWin is busy: spectacle
+        return super().capture(x, y, w, h)
+
+    def _script(self, text):
+        if self.helper() is None:
+            raise RuntimeError("capture/qh-kwin is not built: run install.sh")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", prefix="qh-",
+                                         encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            try:
+                return self._helper.script(f.name)
+            except Exception as e:
+                raise RuntimeError("KWin script failed: %s" % e)
+
+    def _query(self):
+        return json.loads(self._script(KWIN_WINDOWS_JS))
+
+    @staticmethod
+    def _num(uuid):
+        # KWin ids are UUIDs: derive a number that stays the same for the
+        # window's life, so focus(id) hits the right one
+        import zlib
+        return zlib.crc32(uuid.encode()) & 0x7FFFFFFF
+
+    def cursor(self):
+        """Where the pointer is, in screen pixels (for check.py)."""
+        return self._query()["cursor"]
+
+    def outputs(self):
+        if self.helper() is None:
+            return super().outputs()
+        return {s["name"]: {"name": s["name"], "logical": {
+            "x": int(s["x"]), "y": int(s["y"]), "width": int(s["w"]),
+            "height": int(s["h"])}} for s in self._query()["screens"]}
+
+    def windows(self):
+        if self.helper() is None:
+            return []
+        data = self._query()
+        found = []
+        for w in data["windows"]:
+            win = window(self._num(w["id"]), w["title"], w["app"], w["pid"],
+                         w["id"] == data["active"], True, w["desktop"],
+                         w["x"], w["y"], w["w"], w["h"])
+            win["kde_id"] = w["id"]
             found.append(win)
         return found
-
-    def window_ids(self):
-        # two kdotool calls instead of two per window
-        if not shutil.which("kdotool"):
-            return set(), None
-        import zlib
-        ids = {zlib.crc32(w.encode()) & 0x7FFFFFFF
-               for w in self.run(["kdotool", "search", "--name", "."]).split()}
-        try:
-            active = self.run(["kdotool", "getactivewindow"]).strip()
-            active = zlib.crc32(active.encode()) & 0x7FFFFFFF if active else None
-        except RuntimeError:
-            active = None
-        return ids, active
 
     def focus(self, wid):
         for w in self.windows():
             if w["id"] == wid:
-                self.run(["kdotool", "windowactivate", w["kde_id"]])
-                return
+                if self._script(KWIN_FOCUS_JS % json.dumps(w["kde_id"])) == "ok":
+                    return
         raise RuntimeError("no window %s" % wid)
+
+    def keyboard_layouts(self):
+        """KWin's layout list and the one in use."""
+        def ask(method):
+            return json.loads(self.run(
+                ["busctl", "--user", "--json=short", "call",
+                 "org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts",
+                 method]))["data"][0]
+        try:
+            return {"names": [row[2] or row[0] for row in ask("getLayoutsList")],
+                    "current_idx": int(ask("getLayout"))}
+        except (RuntimeError, ValueError, KeyError, IndexError, TypeError):
+            return {"names": [], "current_idx": 0}
 
 
 class Gnome(_FullScreenshot):
