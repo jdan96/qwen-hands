@@ -12,6 +12,7 @@ External commands (all optional in QWEN_HANDS_FAKE=FILE mode):
 import base64
 import io
 import json
+import math
 import os
 import queue
 import selectors
@@ -25,6 +26,8 @@ import time
 from PIL import Image, ImageDraw
 
 MAX_SIDE = 1280  # longest side of a picture, in pixels
+PICTURE_FORMAT = os.environ.get("QWEN_HANDS_FORMAT", "jpeg").lower()  # jpeg or png
+JPEG_QUALITY = 85  # sharp enough for small digits and text; 2 ms vs 17 ms for PNG
 MAX_ENLARGE = 2.0  # never enlarge a picture beyond this factor
 SMALL_SIDE = 640  # longest side of a `small` look's picture (16:9 -> 640x360)
 
@@ -249,6 +252,11 @@ def real_elements(ctx):
         win = focused_window(ctx)
         if win is None:
             return None, "no focused window; focus one and try again."
+        # AT-SPI reports window-relative coords on Wayland: shift every
+        # element by the window's screen origin so boxes are real pixels
+        ox, oy, win_err = window_origin(ctx, win)
+        if win_err:
+            return None, win_err
         desktop = Atspi.get_desktop(0)
         app = None
         for i in range(desktop.get_child_count()):
@@ -281,25 +289,30 @@ def real_elements(ctx):
                 continue
             visited += 1
             try:
+                # states decide collection only, never descent: KDE
+                # containers (the KWrite toolbar) often report no SHOWING
+                # while their visible children do, so pruning hidden
+                # nodes here would hide the targets inside them
                 states = node.get_state_set()
-                if states is None or not (
-                        states.contains(Atspi.StateType.SHOWING)
-                        and states.contains(Atspi.StateType.SENSITIVE)):
-                    continue  # hidden or dead branches hold no targets
-                role = node.get_role_name()
-                if role in ELEMENT_ROLES:
-                    comp = node.get_component_iface()
-                    if comp is not None:
-                        extents = comp.get_extents(Atspi.CoordType.SCREEN)
-                        name = (node.get_name() or "")[:200]
-                        elements.append({
-                            "role": role,
-                            "name": name,
-                            "x": int(extents.x),
-                            "y": int(extents.y),
-                            "width": int(extents.width),
-                            "height": int(extents.height),
-                        })
+                showing = (states is not None
+                           and states.contains(Atspi.StateType.SHOWING)
+                           and states.contains(Atspi.StateType.SENSITIVE))
+                if showing:
+                    role = node.get_role_name()
+                    if role in ELEMENT_ROLES:
+                        comp = node.get_component_iface()
+                        if comp is not None:
+                            extents = comp.get_extents(
+                                Atspi.CoordType.SCREEN)
+                            name = (node.get_name() or "")[:200]
+                            elements.append({
+                                "role": role,
+                                "name": name,
+                                "x": int(extents.x) + ox,
+                                "y": int(extents.y) + oy,
+                                "width": int(extents.width),
+                                "height": int(extents.height),
+                            })
                 for i in range(node.get_child_count()):
                     queue.append((node.get_child_at_index(i), depth + 1))
             except Exception:
@@ -353,6 +366,10 @@ class Fake:
              "is_focused": False},
         ]
         self.image_path = os.environ.get("QWEN_HANDS_FAKE_IMAGE")
+        # fake clipboard (mime -> bytes) and the picture each window's
+        # screenshot-window puts on it, for tests
+        self._clipboard = {}
+        self.window_shots = {}
         # fixed picture size for a fake capture: 640x480, or the image file's
         self.fake_size = (640, 480)
         if self.image_path:
@@ -370,6 +387,19 @@ class Fake:
     def niri(self, *args):
         """`niri msg ...` -> recorded; result parsed from stdout JSON if any."""
         self.record("niri", args=list(args))
+        if len(args) >= 3 and args[0] == "msg" and args[1] == "action" \
+                and "screenshot-window" in args:
+            # the shot for this window lands on the fake clipboard
+            if "--id" in args:
+                try:
+                    wid = int(args[args.index("--id") + 1])
+                except (ValueError, IndexError):
+                    wid = None
+            else:
+                focused = [w for w in self.windows if w.get("is_focused")]
+                wid = focused[0].get("id") if focused else None
+            self._clipboard["image/png"] = self.window_shots.get(wid)
+            return ""
         if len(args) >= 3 and args[0] == "msg" and args[1] == "-j":
             topic = args[2]
             if topic == "outputs":
@@ -380,6 +410,15 @@ class Fake:
                 focused = [w for w in self.windows if w.get("is_focused")]
                 return json.dumps(focused[0] if focused else None)
         return ""
+
+    def clip_get(self, mime):
+        return self._clipboard.get(mime)
+
+    def clip_set(self, mime, data):
+        if data is None:
+            self._clipboard.pop(mime, None)
+        else:
+            self._clipboard[mime] = data
 
     def grim(self, x, y, w, h):
         self.record("grim", x=x, y=y, w=w, h=h)
@@ -470,10 +509,24 @@ def scale_image(raw, cap=None):
         tw = max(1, int(round(src_w * scale)))
         th = max(1, int(round(src_h * scale)))
         img = img.resize((tw, th), Image.BILINEAR)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=1)
     out_w, out_h = img.size
-    return buf.getvalue(), out_w, out_h
+    return encode_picture(img), out_w, out_h
+
+
+def encode_picture(img):
+    """Encode a Pillow image for the model: JPEG (default) or PNG."""
+    buf = io.BytesIO()
+    if PICTURE_FORMAT == "png":
+        img.save(buf, format="PNG", compress_level=1)
+    else:
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    return buf.getvalue()
+
+
+def picture_mime(data):
+    return "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"
 
 
 # --------------------------------------------------------------------------
@@ -497,6 +550,27 @@ def real_grim(x, y, w, h):
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError("grim failed: %s" % p.stderr.decode(errors="replace").strip())
     return p.stdout
+
+
+def real_clipboard_get(mime):
+    """Clipboard bytes of type `mime`, or None when it holds none."""
+    try:
+        p = subprocess.run(["wl-paste", "--type", mime],
+                           capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0 or not p.stdout:
+        return None
+    return p.stdout
+
+
+def real_clipboard_set(mime, data):
+    """Put `data` on the clipboard as `mime`; best effort, never raises."""
+    try:
+        subprocess.run(["wl-copy", "--type", mime], input=data,
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def real_spawn(argv):
@@ -650,11 +724,29 @@ class Pointer:
         self.ui = None     # evdev.UInput, created lazily by ensure()
         self.x = None      # last known pointer position, screen pixels
         self.y = None
+        self._ensure_lock = threading.Lock()
 
     def ensure(self):
         """Create the UInput device on first real use (never in fake mode)."""
         if self.fake or self.ui is not None:
             return
+        with self._ensure_lock:  # the start-up warm-up may be creating it now
+            if self.ui is None:
+                self._create()
+
+    def warm_up(self):
+        """Real mode: create the device in the background at server start, so
+        the first move does not wait 0.5 s for the compositor."""
+        if self.fake:
+            return
+        def run():
+            try:
+                self.ensure()
+            except Exception as e:  # the first real call reports it properly
+                log("pointer warm-up failed: %s" % e)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _create(self):
         import evdev
         self.evdev = evdev
         screen = self.ctx["screen"]
@@ -780,9 +872,7 @@ def draw_marks(png, elements, map_):
                 "pic_x": x1 + el["width"] * kx / 2.0,
                 "pic_y": y1 + el["height"] * ky / 2.0,
             })
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", compress_level=1)
-        return buf.getvalue(), marks
+        return encode_picture(img), marks
     except Exception as e:
         log("mark drawing failed (%s); sending the picture undecorated" % e)
         return png, []
@@ -849,6 +939,12 @@ def tool_look(args, ctx):
                               "with no region to see the whole picture.")
 
     gx, gy, gw, gh = grab
+    label = {}
+    label_thread = None
+    if not fake:  # real mode: run the niri query alongside the capture
+        label_thread = threading.Thread(
+            target=lambda: label.setdefault("v", focused_label(ctx)), daemon=True)
+        label_thread.start()
     try:
         png = fake.grim(gx, gy, gw, gh) if fake else real_grim(gx, gy, gw, gh)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
@@ -874,7 +970,10 @@ def tool_look(args, ctx):
         png, marks = draw_marks(png, elements, map_)
         ctx["marks"] = marks  # click(mark=N) resolves these
 
-    text = "%dx%d px, focused window: %s" % (src_w, src_h, focused_label(ctx))
+    if label_thread is not None:
+        label_thread.join(2)
+    text = "%dx%d px, focused window: %s" % (
+        src_w, src_h, label["v"] if "v" in label else focused_label(ctx))
     if marks_wanted:
         text += "\nMarks (click one with click(mark=N)):"
         for m in marks:
@@ -884,20 +983,41 @@ def tool_look(args, ctx):
     return {
         "content": [
             {"type": "image", "data": base64.b64encode(png).decode("ascii"),
-             "mimeType": "image/png"},
+             "mimeType": picture_mime(png)},
             {"type": "text", "text": text},
         ],
     }
 
 
 def png_size_of(data):
-    """(width, height) from PNG bytes IHDR, stdlib only."""
+    """(width, height) of PNG (IHDR) or JPEG (SOF) bytes, stdlib only."""
+    if data[:2] == b"\xff\xd8":
+        return jpeg_size_of(data)
     if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" \
             and data[12:16] == b"IHDR":
         import struct
         w, h = struct.unpack(">II", data[16:24])
         if w > 0 and h > 0:
             return (w, h)
+    return None
+
+
+def jpeg_size_of(data):
+    """(width, height) from a JPEG's SOF marker, or None."""
+    import struct
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        seg = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            return (w, h) if w and h else None
+        i += 2 + seg
     return None
 
 
@@ -919,6 +1039,162 @@ def focused_label(ctx):
     app = win.get("app_id") or "?"
     title = win.get("title") or ""
     return "%s (%s)" % (title, app) if title else app
+
+
+def _is_number(value):
+    """True when a niri layout field can safely be used as a number."""
+    if not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)  # rejects NaN and infinity
+    except OverflowError:
+        return False  # an int too large for a coordinate
+
+
+def window_origin(ctx, win):
+    """Screen position of a window's top-left corner; (x, y, error).
+
+    niri states floating windows' tile place and fullscreen windows'
+    coverage directly; a tiled window's screenshot must be matched
+    inside a full-screen capture. Results are cached per (window id,
+    window size) until a layout change clears the cache.
+    """
+    fake = ctx.get("fake")
+    layout = win.get("layout") if isinstance(win, dict) else None
+    if not isinstance(layout, dict):
+        return 0, 0, None  # no layout info: keep the old window-relative guess
+    wsize = layout.get("window_size")
+    # window_size can be malformed; only a list/tuple makes a safe cache key
+    key = (win.get("id"), tuple(wsize) if isinstance(wsize, (list, tuple))
+           else ())
+    cache = ctx.setdefault("win_origins", {})
+    if key in cache:
+        return cache[key]
+    origin = _find_window_origin(ctx, fake, win, layout)
+    cache[key] = origin
+    return origin
+
+
+def _find_window_origin(ctx, fake, win, layout):
+    # floating: niri gives the tile's place inside the workspace view
+    if win.get("is_floating"):
+        pos = layout.get("tile_pos_in_workspace_view")
+        off = layout.get("window_offset_in_tile")
+        if not isinstance(off, (list, tuple)):
+            off = []  # a malformed offset counts as no offset
+        if isinstance(pos, (list, tuple)) and len(pos) == 2 \
+                and _is_number(pos[0]) and _is_number(pos[1]):
+            dx = off[0] if len(off) > 0 and _is_number(off[0]) else 0
+            dy = off[1] if len(off) > 1 and _is_number(off[1]) else 0
+            return int(round(pos[0] + dx)), int(round(pos[1] + dy)), None
+    # fullscreen: the window covers its whole output, so the corner is 0,0
+    screen = ctx.get("screen")
+    wsize = layout.get("window_size")
+    if screen is not None and isinstance(wsize, (list, tuple)) \
+            and len(wsize) == 2 and _is_number(wsize[0]) \
+            and _is_number(wsize[1]):
+        try:
+            screen.ensure()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired,
+                json.JSONDecodeError):
+            pass
+        else:
+            if (int(wsize[0]), int(wsize[1])) == (screen.width,
+                                                  screen.height):
+                return 0, 0, None
+    # tiled: match the window's own screenshot inside a full-screen capture
+    try:
+        import numpy as np
+    except ImportError:
+        return 0, 0, ("cannot locate the window on screen: numpy is not "
+                      "installed.")
+    cmd = ["msg", "action", "screenshot-window", "-d", "false"]
+    if win.get("id") is not None:
+        cmd = ["msg", "action", "screenshot-window", "--id",
+               str(win["id"]), "-d", "false"]
+    clip_get = fake.clip_get if fake else real_clipboard_get
+    clip_set = fake.clip_set if fake else real_clipboard_set
+    try:
+        # save the clipboard, take the window's screenshot (which lands on
+        # the clipboard), read it back, then put the clipboard as it was
+        saved_mime, saved = "image/png", clip_get("image/png")
+        if saved is None:
+            saved_mime, saved = "text/plain", clip_get("text/plain")
+        try:
+            if fake:
+                fake.niri(*cmd)
+            else:
+                real_niri(*cmd)
+            shot = clip_get("image/png")
+        finally:
+            if saved is not None:
+                clip_set(saved_mime, saved)
+        if shot is None:
+            return 0, 0, ("cannot locate the window on screen: the window "
+                          "screenshot is empty.")
+        if screen is None:
+            return 0, 0, ("cannot locate the window on screen: niri "
+                          "reported no screen size.")
+        screen.ensure()
+        full = (fake.grim(0, 0, screen.width, screen.height) if fake
+                else real_grim(0, 0, screen.width, screen.height))
+        ox, oy = _match_window(full, shot, np)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired,
+            json.JSONDecodeError, ValueError) as e:
+        return 0, 0, "cannot locate the window on screen (%s)." % e
+    return ox, oy, None
+
+
+def _match_window(full, shot, np):
+    """(x, y) of `shot` inside `full`; coarse 4x pass, then 1x refine."""
+    from PIL import Image
+    screen = Image.open(io.BytesIO(full)).convert("RGB")
+    window = Image.open(io.BytesIO(shot)).convert("RGB")
+    sw, sh = screen.size
+    ww, wh = window.size
+    if ww > sw or wh > sh:
+        raise ValueError("the window picture is larger than the screen")
+    factor = 4
+    cs_w, cs_h = max(1, sw // factor), max(1, sh // factor)
+    cw, ch = max(1, ww // factor), max(1, wh // factor)
+    if cw >= cs_w or ch >= cs_h:
+        factor, cw, ch = 1, ww, wh
+    small_screen = np.asarray(screen.resize((cs_w, cs_h)),
+                              dtype=np.int16) if factor > 1 else None
+    small_window = None
+    if factor > 1:
+        small_window = np.asarray(window.resize((cw, ch)), dtype=np.int16)
+    best, best_xy = None, (0, 0)
+    if small_window is not None:
+        # coarse search: squared difference at every coarse position
+        for y in range(0, cs_h - ch + 1):
+            for x in range(0, cs_w - cw + 1):
+                patch = small_screen[y:y + ch, x:x + cw]
+                diff = int(((patch - small_window) ** 2).sum())
+                if best is None or diff < best:
+                    best, best_xy = diff, (x * factor, y * factor)
+        # refine near the coarse best at full resolution
+        rx0 = max(0, best_xy[0] - factor)
+        ry0 = max(0, best_xy[1] - factor)
+        rx1 = min(sw - ww, best_xy[0] + factor)
+        ry1 = min(sh - wh, best_xy[1] + factor)
+        arr = np.asarray(screen, dtype=np.int16)
+        warr = np.asarray(window, dtype=np.int16)
+        best = None
+        for y in range(ry0, ry1 + 1):
+            for x in range(rx0, rx1 + 1):
+                diff = int(((arr[y:y + wh, x:x + ww] - warr) ** 2).sum())
+                if best is None or diff < best:
+                    best, best_xy = diff, (x, y)
+    else:
+        arr = np.asarray(screen, dtype=np.int16)
+        warr = np.asarray(window, dtype=np.int16)
+        for y in range(0, sh - wh + 1):
+            for x in range(0, sw - ww + 1):
+                diff = int(((arr[y:y + wh, x:x + ww] - warr) ** 2).sum())
+                if best is None or diff < best:
+                    best, best_xy = diff, (x, y)
+    return best_xy
 
 
 # --------------------------------------------------------------------------
@@ -973,6 +1249,9 @@ def tool_focus(args, ctx):
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         return err_result("focus failed (%s); call windows() to list window "
                           "ids." % e)
+    # the new window sits somewhere else on screen: old origin guesses
+    # are stale, so the next elements()/click(mark=N) recomputes them
+    ctx.pop("win_origins", None)
     if look_after:
         record_delay(ctx, "settle_ms")
         time.sleep(ms(ctx, "settle_ms"))
@@ -1957,6 +2236,7 @@ def make_context(fake_path):
     ctx = {"fake": fake, "screen": screen, "map": Map(screen, fake),
            "marks": [], "stopped": False}
     ctx["pointer"] = Pointer(ctx)
+    ctx["pointer"].warm_up()
     ctx["speed"] = resolve_speed()  # read the speed once at server start
     ctx["_speed_mtime"] = speed_file_mtime(SPEED_FILE)
     return ctx

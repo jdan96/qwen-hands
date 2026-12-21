@@ -9,7 +9,7 @@ An MCP server in a single Python file. It lets an AI see your screen and click, 
 ![Python 3](https://img.shields.io/badge/python-3-3776AB?logo=python&logoColor=white)
 ![Wayland](https://img.shields.io/badge/Wayland-niri-ffbc00)
 ![MCP](https://img.shields.io/badge/MCP-stdio-6b4fbb)
-![Tests](https://img.shields.io/badge/tests-146%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-182%20passing-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 <img src="docs/minesweeper.gif" width="440" alt="An AI wins a game of Minesweeper by clicking through qwen-hands, shown at double speed">
@@ -97,11 +97,27 @@ What worked best when playing Mines:
 2. Zoom into the part that matters (`look` with a region). Small cells read much better.
 3. Put all the safe clicks into one `click` call at `instant` speed.
 
+## Speed
+
+Pictures go out as JPEG, which takes about 2 ms to encode, against 17 ms for PNG, and is 2.5 times smaller. A real `look` takes about 50 ms here. `python3 bench.py` measures each tool (p50/p95), so every speed change comes with before and after numbers.
+
+On a typical run most of the time goes to the model thinking between steps, not to the tool. So the next steps cut model turns: several actions per call, waiting for the screen to settle instead of fixed sleeps, and letting the model write code.
+
+## Coming next
+
+### run_code
+
+The model writes a short Python program that looks, decides and clicks in a loop, instead of one tool call per click. `qh_sandbox.py` is the box it runs in. It uses bubblewrap: no network, no home folder, no input devices and no Wayland socket. The program's only way out is a socket back to the server, which checks the stop flag before every call. A run takes about 0.12 s to start. The tests in `test_qh_sandbox.py` try to break out.
+
+### A practice desktop
+
+`gym/` starts a headless sway session that nobody sees, so a model can practise for hours while you keep using your computer. `gym/wlr-pointer` is a small C helper for a virtual pointer that exists only inside that session (24 ms per click). Your real mouse is never touched. Build it with `gym/build.sh`.
+
 ## Limits
 
 - niri only, for now (window list and focus go through `niri msg`).
 - One screen.
-- On Wayland, AT-SPI gives positions relative to the window, so `elements` boxes are not yet in screen coordinates. A fix is in progress.
+- `run_code` and the practice desktop exist as separate pieces (below) but aren't wired into the server yet.
 
 ## How it was made
 

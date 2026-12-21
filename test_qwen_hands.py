@@ -211,7 +211,7 @@ class LookTests(unittest.TestCase):
         text = [b for b in blocks if b["type"] == "text"]
         self.assertEqual(len(image), 1)
         self.assertEqual(len(text), 1)
-        self.assertEqual(image[0]["mimeType"], "image/png")
+        self.assertEqual(image[0]["mimeType"], "image/jpeg")
         base64.b64decode(image[0]["data"], validate=True)  # must be valid
         return text[0]["text"]
 
@@ -349,7 +349,7 @@ class FastModeTests(unittest.TestCase):
         text = [b for b in blocks if b["type"] == "text"]
         self.assertEqual(len(image), 1)
         self.assertEqual(len(text), 1)
-        self.assertEqual(image[0]["mimeType"], "image/png")
+        self.assertEqual(image[0]["mimeType"], "image/jpeg")
         return image[0], text[0]["text"]
 
     def grims(self):
@@ -1831,7 +1831,7 @@ class MarkTests(unittest.TestCase):
         # the marked picture carries the boxes and numbers: it must differ
         # from the plain one
         self.assertEqual(marked["content"][0]["type"], "image")
-        self.assertEqual(marked["content"][0]["mimeType"], "image/png")
+        self.assertEqual(marked["content"][0]["mimeType"], "image/jpeg")
         self.assertNotEqual(marked["content"][0]["data"],
                             plain["content"][0]["data"])
 
@@ -2036,44 +2036,53 @@ class _FakeAtspi:
 _MISSING = object()
 
 
+def _install_fake_atspi(app):
+    """Patch gi/Atspi so real_elements() walks `app` instead of the bus.
+    Returns a callable that restores the previous sys.modules entries."""
+    import types
+    desktop = _FakeAccessible("", "desktop", [_SHOWING, _SENSITIVE],
+                              children=[app])
+    atspi = _FakeAtspi(desktop)
+    gi = types.ModuleType("gi")
+    gi.require_version = lambda *args: None
+    repo = types.ModuleType("gi.repository")
+    repo.Atspi = atspi
+    gi.repository = repo
+    prev = {name: sys.modules.get(name, _MISSING)
+            for name in ("gi", "gi.repository")}
+
+    def restore():
+        for name, value in prev.items():
+            if value is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = value
+
+    sys.modules["gi"] = gi
+    sys.modules["gi.repository"] = repo
+    return restore
+
+
+def _example_app():
+    return _FakeAccessible(
+        "org.example.App", "frame", [_SHOWING, _SENSITIVE],
+        children=[
+            _FakeAccessible("OK", "push button",
+                            [_SHOWING, _SENSITIVE],
+                            component=_FakeComponent(
+                                _FakeExtents(100, 200, 50, 30))),
+            _FakeAccessible("Hidden", "push button", [_SENSITIVE],
+                            component=_FakeComponent(
+                                _FakeExtents(900, 900, 10, 10))),
+        ])
+
+
 class RealElementsTests(unittest.TestCase):
     """real_elements() against a fake gi/Atspi: the walk must find the
     visible button, skip the hidden one, and never touch the real bus."""
 
     def setUp(self):
-        import types
-        app = _FakeAccessible(
-            "org.example.App", "frame", [_SHOWING, _SENSITIVE],
-            children=[
-                _FakeAccessible("OK", "push button",
-                                [_SHOWING, _SENSITIVE],
-                                component=_FakeComponent(
-                                    _FakeExtents(100, 200, 50, 30))),
-                _FakeAccessible("Hidden", "push button", [_SENSITIVE],
-                                component=_FakeComponent(
-                                    _FakeExtents(900, 900, 10, 10))),
-            ])
-        desktop = _FakeAccessible("", "desktop", [_SHOWING, _SENSITIVE],
-                                  children=[app])
-        atspi = _FakeAtspi(desktop)
-        gi = types.ModuleType("gi")
-        gi.require_version = lambda *args: None
-        repo = types.ModuleType("gi.repository")
-        repo.Atspi = atspi
-        gi.repository = repo
-        prev = {name: sys.modules.get(name, _MISSING)
-                for name in ("gi", "gi.repository")}
-
-        def restore():
-            for name, value in prev.items():
-                if value is _MISSING:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = value
-
-        sys.modules["gi"] = gi
-        sys.modules["gi.repository"] = repo
-        self.addCleanup(restore)
+        self.addCleanup(_install_fake_atspi(_example_app()))
         # focused_window would shell out to the real niri: pin it instead
         real_fw = qwen_hands.focused_window
         qwen_hands.focused_window = lambda ctx: {
@@ -2087,6 +2096,325 @@ class RealElementsTests(unittest.TestCase):
             {"role": "push button", "name": "OK",
              "x": 100, "y": 200, "width": 50, "height": 30},
         ])
+
+    def test_finds_a_button_under_a_container_that_lacks_showing(self):
+        # KWrite regression: the KDE toolbar container reports no
+        # SHOWING while its "New File" button does; the old walk
+        # pruned the whole container and lost the button with it
+        button = _FakeAccessible(
+            "New File", "push button", [_SHOWING, _SENSITIVE],
+            component=_FakeComponent(_FakeExtents(300, 50, 60, 25)))
+        toolbar = _FakeAccessible(
+            "toolbar", "panel", [_SENSITIVE], children=[button])
+        app = _FakeAccessible(
+            "org.example.App", "frame", [_SHOWING, _SENSITIVE],
+            children=[toolbar])
+        self.addCleanup(_install_fake_atspi(app))
+        elements, error = qwen_hands.real_elements({"fake": None})
+        self.assertIsNone(error)
+        self.assertEqual(elements, [
+            {"role": "push button", "name": "New File",
+             "x": 300, "y": 50, "width": 60, "height": 25},
+        ])
+
+    def test_still_skips_a_hidden_button_under_a_showing_container(self):
+        # the fix must not collect invisible targets: a button without
+        # SHOWING stays out of the list even when its parent is shown
+        hidden = _FakeAccessible(
+            "Ghost", "push button", [_SENSITIVE],
+            component=_FakeComponent(_FakeExtents(700, 700, 10, 10)))
+        box = _FakeAccessible(
+            "box", "filler", [_SHOWING, _SENSITIVE], children=[hidden])
+        app = _FakeAccessible(
+            "org.example.App", "frame", [_SHOWING, _SENSITIVE],
+            children=[box])
+        self.addCleanup(_install_fake_atspi(app))
+        elements, error = qwen_hands.real_elements({"fake": None})
+        self.assertIsNone(error)
+        self.assertEqual(elements, [])
+
+    def test_walk_survives_stateless_and_broken_nodes(self):
+        # a node whose state set is None is still descended into (its
+        # children may be fine), and a node that raises must not stop
+        # the walk
+        class Broken(_FakeAccessible):
+            def get_state_set(self):
+                raise RuntimeError("dead accessible")
+
+        class Stateless(_FakeAccessible):
+            def get_state_set(self):
+                return None
+
+        ok = _FakeAccessible(
+            "OK", "push button", [_SHOWING, _SENSITIVE],
+            component=_FakeComponent(_FakeExtents(100, 200, 50, 30)))
+        app = _FakeAccessible(
+            "org.example.App", "frame", [_SHOWING, _SENSITIVE],
+            children=[Broken("bad", "filler", []),
+                      Stateless("mystery", "filler", [], children=[ok])])
+        self.addCleanup(_install_fake_atspi(app))
+        elements, error = qwen_hands.real_elements({"fake": None})
+        self.assertIsNone(error)
+        self.assertEqual(elements, [
+            {"role": "push button", "name": "OK",
+             "x": 100, "y": 200, "width": 50, "height": 30},
+        ])
+
+
+# --------------------------------------------------------------------------
+# window_origin(): floating/fast, fullscreen, tiled match, cache
+# --------------------------------------------------------------------------
+
+class WindowOriginTests(unittest.TestCase):
+    """window_origin() against the fake niri/grim/clipboard. Nothing
+    here spawns a process: the fake records every call and the
+    screenshot comes from window_shots."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.log_path = os.path.join(self.tmp, "actions.jsonl")
+        self.fake = qwen_hands.Fake(self.log_path)
+
+    def records(self, kind):
+        out = []
+        if os.path.exists(self.log_path):
+            with open(self.log_path, encoding="utf-8") as f:
+                for line in f:
+                    rec = json.loads(line)
+                    if rec["kind"] == kind:
+                        out.append(rec)
+        return out
+
+    def shots(self):
+        return [r for r in self.records("niri")
+                if "screenshot-window" in r["args"]]
+
+    def tiled_setup(self, with_shot=True):
+        """A 160x120 textured screen with a 40x30 window at (52, 36).
+        The window's screenshot is that exact crop, so the match is
+        unique; returns (ctx, win)."""
+        self.fake.outputs = {"fake-output": {"logical": {
+            "x": 0, "y": 0, "width": 160, "height": 120}}}
+        import numpy as np
+        rng = np.random.default_rng(7)
+        screen = Image.fromarray(
+            rng.integers(0, 256, (120, 160, 3), dtype=np.uint8), "RGB")
+        img_path = os.path.join(self.tmp, "screen.png")
+        screen.save(img_path, "PNG")
+        self.fake.image_path = img_path
+        if with_shot:
+            buf = io.BytesIO()
+            screen.crop((52, 36, 92, 66)).save(buf, "PNG")
+            self.fake.window_shots[7] = buf.getvalue()
+        ctx = {"fake": self.fake, "screen": qwen_hands.Screen(self.fake)}
+        win = {"id": 7, "app_id": "org.example.App", "title": "App",
+               "layout": {"window_size": [40, 30]}}
+        return ctx, win
+
+    def test_no_layout_keeps_the_window_relative_guess(self):
+        # no layout: nothing can be located, fall back to (0, 0) without
+        # touching the clipboard or the screen
+        self.assertEqual(
+            qwen_hands.window_origin({"fake": self.fake}, {"id": 7}),
+            (0, 0, None))
+        self.assertEqual(self.records("niri"), [])
+        self.assertEqual(self.records("grim"), [])
+
+    def test_floating_window_uses_the_niri_numbers(self):
+        # floating: tile place + the window's offset inside the tile
+        win = {"id": 7, "is_floating": True, "layout": {
+            "tile_pos_in_workspace_view": [300, 150],
+            "window_offset_in_tile": [10, 20]}}
+        self.assertEqual(
+            qwen_hands.window_origin({"fake": self.fake}, win),
+            (310, 170, None))
+        self.assertEqual(self.records("niri"), [])
+        self.assertEqual(self.records("grim"), [])
+
+    def test_floating_window_without_an_offset(self):
+        win = {"id": 7, "is_floating": True, "layout": {
+            "tile_pos_in_workspace_view": [300, 150]}}
+        self.assertEqual(
+            qwen_hands.window_origin({"fake": self.fake}, win),
+            (300, 150, None))
+
+    def test_fullscreen_window_starts_at_zero(self):
+        # the window covers the whole fake output: corner is (0, 0)
+        ctx = {"fake": self.fake, "screen": qwen_hands.Screen(self.fake)}
+        win = {"id": 7, "layout": {"window_size": [1920, 1080]}}
+        self.assertEqual(qwen_hands.window_origin(ctx, win), (0, 0, None))
+        self.assertEqual(self.shots(), [])
+        self.assertEqual(self.records("grim"), [])
+
+    def test_tiled_window_is_matched_in_the_capture(self):
+        ctx, win = self.tiled_setup()
+        ox, oy, err = qwen_hands.window_origin(ctx, win)
+        self.assertIsNone(err)
+        self.assertEqual((ox, oy), (52, 36))
+        # one screenshot of this window, then one full-screen capture
+        self.assertEqual(self.shots()[0]["args"],
+                         ["msg", "action", "screenshot-window", "--id",
+                          "7", "-d", "false"])
+        self.assertEqual(len(self.records("grim")), 1)
+
+    def test_tiled_keeps_a_saved_text_clipboard(self):
+        ctx, win = self.tiled_setup()
+        self.fake.clip_set("text/plain", b"old clipboard")
+        qwen_hands.window_origin(ctx, win)
+        self.assertEqual(self.fake.clip_get("text/plain"), b"old clipboard")
+
+    def test_tiled_keeps_a_saved_picture_clipboard(self):
+        ctx, win = self.tiled_setup()
+        self.fake.clip_set("image/png", b"previous picture")
+        qwen_hands.window_origin(ctx, win)
+        self.assertEqual(self.fake.clip_get("image/png"), b"previous picture")
+
+    def test_empty_screenshot_is_an_error(self):
+        # screenshot-window put nothing on the clipboard (window gone?)
+        ctx, win = self.tiled_setup(with_shot=False)
+        ox, oy, err = qwen_hands.window_origin(ctx, win)
+        self.assertEqual((ox, oy), (0, 0))
+        self.assertIn("screenshot is empty", err)
+
+    def test_missing_numpy_is_an_error(self):
+        ctx, win = self.tiled_setup()
+        prev = sys.modules.get("numpy", _MISSING)
+        sys.modules["numpy"] = None  # makes `import numpy` raise ImportError
+
+        def restore():
+            if prev is _MISSING:
+                sys.modules.pop("numpy", None)
+            else:
+                sys.modules["numpy"] = prev
+
+        self.addCleanup(restore)
+        ox, oy, err = qwen_hands.window_origin(ctx, win)
+        self.assertEqual((ox, oy), (0, 0))
+        self.assertIn("numpy is not installed", err)
+
+    def test_origin_is_cached_per_window_and_size(self):
+        ctx, win = self.tiled_setup()
+        first = qwen_hands.window_origin(ctx, win)
+        second = qwen_hands.window_origin(ctx, win)
+        self.assertEqual(first, second)
+        # the second call reused the cache: no new screenshot, no grim
+        self.assertEqual(len(self.shots()), 1)
+        self.assertEqual(len(self.records("grim")), 1)
+
+    def test_focus_clears_the_cache(self):
+        ctx, win = self.tiled_setup()
+        qwen_hands.window_origin(ctx, win)
+        self.assertIn("win_origins", ctx)
+        result = qwen_hands.tool_focus({"id": 7, "look_after": False}, ctx)
+        self.assertFalse(result.get("isError"), result)
+        self.assertNotIn("win_origins", ctx)
+        # the next lookup recomputes instead of serving the old origin
+        qwen_hands.window_origin(ctx, win)
+        self.assertEqual(len(self.shots()), 2)
+
+    def test_real_elements_shifts_by_the_window_origin(self):
+        # integration: a floating window at (200, 100) moves every
+        # element's coords by that offset
+        self.addCleanup(_install_fake_atspi(_example_app()))
+        real_fw = qwen_hands.focused_window
+        qwen_hands.focused_window = lambda ctx: {
+            "id": 7, "app_id": "org.example.App", "title": "App",
+            "is_floating": True,
+            "layout": {"tile_pos_in_workspace_view": [200, 100]}}
+        self.addCleanup(setattr, qwen_hands, "focused_window", real_fw)
+        elements, error = qwen_hands.real_elements({"fake": self.fake})
+        self.assertIsNone(error)
+        self.assertEqual(elements, [
+            {"role": "push button", "name": "OK",
+             "x": 300, "y": 300, "width": 50, "height": 30},
+        ])
+
+    # --- malformed layout fields must never crash window_origin() ---
+
+    def test_floating_pos_of_wrong_type_falls_through_to_match(self):
+        # strings in the tile place are not numbers: the floating branch
+        # must skip them (no TypeError on str + int) and locate the
+        # window the tiled way instead
+        ctx, win = self.tiled_setup()
+        win["is_floating"] = True
+        win["layout"]["tile_pos_in_workspace_view"] = ["300", "150"]
+        win["layout"]["window_offset_in_tile"] = [10, 20]
+        self.assertEqual(qwen_hands.window_origin(ctx, win),
+                         (52, 36, None))
+
+    def test_floating_offset_of_wrong_type_counts_as_no_offset(self):
+        # a string window_offset_in_tile must not be indexed into:
+        # it counts as no offset at all
+        win = {"id": 7, "is_floating": True, "layout": {
+            "tile_pos_in_workspace_view": [300, 150],
+            "window_offset_in_tile": "ab"}}
+        self.assertEqual(
+            qwen_hands.window_origin({"fake": self.fake}, win),
+            (300, 150, None))
+
+    def test_fullscreen_size_of_wrong_type_is_not_fatal(self):
+        # non-numeric window_size: the fullscreen shortcut must skip it
+        # instead of int()-crashing; the tiled path then reports the
+        # empty screenshot as an error
+        ctx, win = self.tiled_setup(with_shot=False)
+        win["layout"]["window_size"] = ["abc", "def"]
+        ox, oy, err = qwen_hands.window_origin(ctx, win)
+        self.assertEqual((ox, oy), (0, 0))
+        self.assertIn("screenshot is empty", err)
+
+    def test_non_iterable_window_size_survives_the_cache_key(self):
+        # window_size 5 cannot be tuple()-ed: the cache key must fall
+        # back to () and the lookup must still work, cache and all
+        ctx = {"fake": self.fake, "screen": qwen_hands.Screen(self.fake)}
+        win = {"id": 7, "layout": {"window_size": 5}}
+        first = qwen_hands.window_origin(ctx, win)
+        second = qwen_hands.window_origin(ctx, win)
+        self.assertEqual(first, second)
+        self.assertIn("screenshot is empty", first[2])
+        # the second call hit the cache: still no screenshot taken twice
+        self.assertEqual(len(self.shots()), 1)
+
+    def test_nan_and_infinity_positions_are_not_used(self):
+        # NaN/inf coords must fail the number check and fall through to
+        # the tiled match instead of crashing int(round(...))
+        ctx, win = self.tiled_setup()
+        win["is_floating"] = True
+        win["layout"]["window_offset_in_tile"] = [10, 20]
+        win["layout"]["tile_pos_in_workspace_view"] = [float("nan"), 150]
+        self.assertEqual(qwen_hands.window_origin(ctx, win),
+                         (52, 36, None))
+        ctx.pop("win_origins")  # the next pos must not hit the old cache
+        win["layout"]["tile_pos_in_workspace_view"] = [float("inf"), 150]
+        self.assertEqual(qwen_hands.window_origin(ctx, win),
+                         (52, 36, None))
+
+    def test_is_number_rejects_non_finite_and_huge_values(self):
+        # math.isfinite catches NaN/inf; an int too large for a float
+        # raises OverflowError inside isfinite and must count as False
+        self.assertFalse(qwen_hands._is_number(float("nan")))
+        self.assertFalse(qwen_hands._is_number(float("inf")))
+        self.assertFalse(qwen_hands._is_number(float("-inf")))
+        self.assertFalse(qwen_hands._is_number(10 ** 400))
+        self.assertFalse(qwen_hands._is_number("300"))
+        self.assertFalse(qwen_hands._is_number(None))
+        self.assertTrue(qwen_hands._is_number(300))
+        self.assertTrue(qwen_hands._is_number(1.5))
+
+    def test_failed_focus_keeps_the_cache(self):
+        # tool_focus only drops the cache once niri accepted the focus;
+        # a failed focus must leave the cached origins in place
+        ctx, win = self.tiled_setup()
+        qwen_hands.window_origin(ctx, win)
+
+        def broken_niri(*args):
+            raise OSError("niri down")
+
+        real_niri = self.fake.niri
+        self.fake.niri = broken_niri
+        self.addCleanup(setattr, self.fake, "niri", real_niri)
+        result = qwen_hands.tool_focus({"id": 7, "look_after": False}, ctx)
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("win_origins", ctx)
 
 
 class StopTests(unittest.TestCase):
@@ -2359,6 +2687,26 @@ class ReaderThreadTests(unittest.TestCase):
             self.s.proc.kill()
             self.fail("the server hung after invalid UTF-8 on stdin "
                       "(reader thread died without the shutdown sentinel)")
+
+
+class BenchSmokeTests(unittest.TestCase):
+    """bench.py (speed item S8) must run end-to-end in fake mode.
+
+    Smoke test only: a short run must exit 0 and print the latency
+    table. The numbers themselves are a baseline for NOTES.md and are
+    not asserted here.
+    """
+
+    def test_bench_runs_and_prints_latencies(self):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "bench.py"),
+             "--iterations", "3"],
+            capture_output=True, text=True, timeout=180, cwd=HERE)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("p50", proc.stdout)
+        # every measurement must show up in the table
+        for name in ("look", "move", "click", "elements"):
+            self.assertIn(name, proc.stdout)
 
 
 if __name__ == "__main__":
