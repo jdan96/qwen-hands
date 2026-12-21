@@ -117,11 +117,7 @@ The model writes a short Python program that looks, decides and clicks in a loop
 
 - niri only, for now (window list and focus go through `niri msg`).
 - One screen.
-- `run_code` and the practice desktop exist as separate pieces (below) but aren't wired into the server yet.
-
-## How it was made
-
-The local Qwen model wrote most of this code, working from a spec and a task queue. Claude reviewed it and fixed the bugs that only show up on a real desktop. The Minesweeper game in the GIF was played by Claude Haiku through these tools. Getting the local model to win on its own is the next goal.
+- `run_code` and the practice desktop exist as separate pieces (see Coming next) but aren't wired into the server yet.
 
 ## License
 
