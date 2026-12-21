@@ -42,14 +42,16 @@ All coordinates are pixels of the last picture the model saw. If it zoomed into 
 | `move` / `click` / `drag` / `scroll` | Pointer actions. `click` takes a list of points, so one call can make many clicks |
 | `type_text` / `press` | Type text (accents, emoji and newlines work) or press keys like `ctrl+l` or `super+o` |
 | `elements` | Buttons and fields from the accessibility tree, with numbered marks drawn on the picture |
+| `run_actions` | Several actions in one call, one picture at the end |
+| `run_code` | Runs a short Python program from the model in a sandbox (`bwrap`), with the same mouse and keyboard tools. Useful programs can be saved and reused |
 | `set_speed` | `instant`, `fast`, `normal` or `slow`. Slow shows a smooth glide, nice to watch |
 
-Acting tools take `look_after`, which returns a fresh picture in the same call instead of needing a second `look`.
+Acting tools take `look_after`, which returns a fresh picture in the same call instead of needing a second `look`. Set it to `"small"` for a small picture or `"changed"` for only the part of the screen that changed.
 
 ## You stay in charge
 
 > [!IMPORTANT]
-> **Move the mouse or press Esc twice** and qwen-hands stops at once. Every action after that is refused until you press **Enter**.
+> **Move the mouse or press Esc twice** and qwen-hands stops at once. Pressing a key, clicking or scrolling while an action is running stops it too. After a stop, every action is refused until you press **Enter**, at least 3 seconds after the last refused one.
 
 The pointer is its own virtual device, so your real mouse and keyboard keep working the whole time. A held button is always released, even if something crashes.
 
@@ -57,11 +59,13 @@ There's an optional on-screen bubble ("Qwen is using your mouse") that stays up 
 
 ## Setup
 
-You need Linux with niri, plus:
+You need Linux. niri is what I use every day; see [Other desktops](#other-desktops) for the rest. You also need:
 
 - `python-evdev` and `Pillow` (the distro packages are fine)
-- `grim` and `wtype`
-- write access to `/dev/uinput` (for example a udev rule for your user's group)
+- `grim` and `wtype` (niri, Sway, Hyprland)
+- `bubblewrap` for `run_code`, and `numpy`
+- optional, for faster pictures: build the capture helper with `capture/build.sh`
+- write access to `/dev/uinput` (for example a udev rule for your user's group), and read access to `/dev/input` (the `input` group) so it can see you take over; without that it refuses to act
 - for `elements`: AT-SPI (`python-gobject`, `at-spi2-core`) with toolkit accessibility turned on
 
 Then register it with your client. For Qwen Code, in `~/.qwen/settings.json`:
@@ -88,6 +92,16 @@ python3 -m unittest test_qwen_hands
 ```
 
 </details>
+
+## Other desktops
+
+| Desktop | State |
+|---|---|
+| niri | Daily use |
+| Sway | Pictures, windows and elements tested in a hidden session |
+| KDE Plasma (Wayland) | Early. Pictures and the keyboard layout tested in a hidden session. Needs `spectacle`, and `kdotool` to list and focus windows. A picture takes about half a second, there is no on-screen bubble, and only characters on your keyboard layout can be typed |
+| Hyprland, X11 | Written, tested only against recorded command output |
+| GNOME | Pictures only; it cannot list windows |
 
 ## Tips for the model
 

@@ -1,0 +1,4 @@
+qh-capture
+__pycache__/
+wlr-screencopy-unstable-v1-client-protocol.h
+wlr-screencopy-unstable-v1-protocol.c

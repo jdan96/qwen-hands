@@ -15,6 +15,7 @@ import json
 import math
 import os
 import queue
+import re
 import selectors
 import shlex
 import shutil
@@ -25,7 +26,7 @@ import time
 
 from PIL import Image, ImageDraw
 
-MAX_SIDE = 1280  # longest side of a picture, in pixels
+MAX_SIDE = int(os.environ.get("QWEN_HANDS_MAX_SIDE", "1280"))  # longest side of a picture, in pixels
 PICTURE_FORMAT = os.environ.get("QWEN_HANDS_FORMAT", "jpeg").lower()  # jpeg or png
 JPEG_QUALITY = 85  # sharp enough for small digits and text; 2 ms vs 17 ms for PNG
 MAX_ENLARGE = 2.0  # never enlarge a picture beyond this factor
@@ -44,8 +45,335 @@ SPEED_TABLE = {
 DEFAULT_SPEED = "fast"
 
 
+SETTLE_STABLE_S = 0.1    # screen unchanged this long after a change = settled
+SETTLE_CAP_S = 1.0       # longest wait while the screen keeps changing
+SETTLE_SKIP_TOP = 110    # the bar and the qwen-hands bubble animate up there...
+SETTLE_BAR_H = 44        # ...the bar is this tall; below it only the bubble's
+SETTLE_BUBBLE_HALF_W = 640  # centred band is skipped, so a URL bar still counts
+SETTLE_NAV_S = 0.5       # after Return or a click in a browser, a page may start changing this late
+SETTLE_NAV_STABLE_S = 0.3  # ...and a first quick change (a pressed link) is not the load yet
+SETTLE_BUSY_COUNT = 3     # a tile changing this often...
+SETTLE_BUSY_SPAN_S = 0.25  # ...over at least this long animates by itself
+SETTLE_GRID = (8, 6)     # settle watches the screen as 8x6 tiles
+SETTLE_UNCHANGED_S = 0.35  # "did not change" only after this long without a change
+SETTLE_UNCHANGED_CLICK_S = 0.5  # ...after a click or Return, which can act late
+SETTLE_NAV_TITLE_STABLE_S = 0.15  # a browser whose title changed: the load began
+SHOT_FRESH_S = 1.0       # a settle capture this young, with no action since, serves look()
+BROWSER_APPS = ("brave", "chrom", "firefox", "librewolf", "vivaldi", "opera",
+                "zen", "edge", "epiphany", "qutebrowser", "floorp")
+
+
+def _settle_off(ctx):
+    if ctx.get("fake") is not None or "map" not in ctx \
+            or os.environ.get("QWEN_HANDS_FIXED_SETTLE"):
+        return True
+    # KDE and GNOME take a whole-screen picture per capture: too slow to poll
+    return desktop().name in ("kde", "gnome")
+
+
+def _watch_rect(ctx):
+    map_ = ctx["map"]
+    if map_.rect is None:
+        map_.refresh_default()  # no picture yet: the default view
+    if map_.rect is None:
+        screen = ctx["screen"]
+        screen.ensure()
+        return (0, 0, screen.width, screen.height)
+    return map_.rect
+
+
+def settle_begin(ctx):
+    """Checksum the watched rectangle just before an action, so settle()
+    can tell a change that is already over from no change at all. Also
+    forgets a page-load flag left by an earlier action. Real mode only."""
+    ctx.pop("_nav", None)
+    ctx.pop("_base", None)
+    if _settle_off(ctx):
+        return
+    try:
+        rect = _watch_rect(ctx)
+        ctx["_base"] = (rect, _probe(ctx, rect, store=False))
+        ctx["_base_title"] = (focused_window(ctx) or {}).get("title")
+    except Exception as e:  # never fail an action because of the watcher
+        log("settle baseline failed (%s)" % e)
+
+
+def _in_browser(ctx):
+    win = focused_window(ctx) or {}
+    app = str(win.get("app_id") or "").lower()
+    return any(b in app for b in BROWSER_APPS)
+
+
+def settle(ctx, wait_s=None):
+    """Wait after an action until the screen has settled (S1).
+
+    Returns True when the screen changed, False when it surely did not
+    (compared with the settle_begin() checksum taken before the action),
+    None when it cannot tell. ctx["_changed_box"] is then the screen
+    rectangle around what changed (None when unknown).
+
+    Real mode watches the last picture's screen rectangle in tiles (minus
+    the bar and the bubble). Once the tiles that changed have stayed still
+    for SETTLE_STABLE_S, the wait ends. A tile that keeps changing for
+    SETTLE_BUSY_SPAN_S (a spinner, a clock, a video) animates by itself
+    and is ignored. When nothing changes it ends after the speed's settle
+    time, at least SETTLE_UNCHANGED_S with a baseline (SETTLE_NAV_S after a
+    click or Return in a browser, where a page load starts late); when the
+    screen keeps changing, after SETTLE_CAP_S. Fake mode keeps the fixed
+    wait the tests measure; QWEN_HANDS_FIXED_SETTLE=1 forces fixed waits.
+    """
+    record_delay(ctx, "settle_ms")
+    quiet = ms(ctx, "settle_ms") if wait_s is None else wait_s
+    nav = ctx.pop("_nav", False) if wait_s is None else False
+    base = ctx.pop("_base", None)
+    base_title = ctx.pop("_base_title", None)
+    ctx["_changed_box"] = None
+    if _settle_off(ctx):
+        time.sleep(quiet if wait_s is None or ctx.get("fake") is None
+                   else min(quiet, 0.05))
+        return None
+    try:
+        rect = _watch_rect(ctx)
+        stable = SETTLE_STABLE_S
+        browser = nav and _in_browser(ctx)
+        if browser:
+            quiet = max(quiet, SETTLE_NAV_S)
+            stable = SETTLE_NAV_STABLE_S
+        start = time.monotonic()
+        known = base is not None and base[0] == rect
+        if known:  # an animation may start late: be sure before saying "no change"
+            quiet = max(quiet, SETTLE_UNCHANGED_CLICK_S if nav
+                        else SETTLE_UNCHANGED_S)
+        prev = base[1] if known else _probe(ctx, rect)
+        n = len(prev)
+        first = [None] * n   # when each tile first changed
+        last = [None] * n    # when each tile last changed
+        count = [0] * n      # how often it changed
+        while True:
+            if not any(t is not None for t in last):
+                _wait_for_change(ctx, rect, start + quiet - time.monotonic())
+            cur = _probe(ctx, rect)
+            now = time.monotonic()
+            if len(cur) != n:  # size changed: compare as one tile
+                prev, n = cur, len(cur)
+                first, last, count = [now] * n, [now] * n, [1] * n
+            for t in range(n):
+                if cur[t] != prev[t]:
+                    if first[t] is None:
+                        first[t] = now
+                    last[t], count[t] = now, count[t] + 1
+            prev = cur
+            # a tile that keeps changing animates on its own (a terminal
+            # spinner, a clock, a video): it is not the action's effect
+            busy = [count[t] >= SETTLE_BUSY_COUNT and
+                    last[t] - first[t] >= SETTLE_BUSY_SPAN_S
+                    for t in range(n)]
+            moved = [t for t in range(n) if last[t] is not None and not busy[t]]
+            if browser and base_title is not None and \
+                    (focused_window(ctx) or {}).get("title") != base_title:
+                stable = SETTLE_NAV_TITLE_STABLE_S  # the page load began
+            if moved and all(now - last[t] >= stable for t in moved):
+                ctx["_changed_box"] = _tiles_box(rect, moved, n)
+                return True
+            if not moved and now - start >= quiet:
+                if any(t is not None for t in last):
+                    return None  # only self-animating tiles moved: send a picture
+                return False if known else None  # nothing happened
+            if now - start >= max(quiet, SETTLE_CAP_S) + (wait_s or 0):
+                ctx["_changed_box"] = _tiles_box(rect, moved, n) if moved else None
+                return True  # still moving (a video, a spinner): give up
+    except Exception as e:  # never fail an action because of the watcher
+        log("settle watch failed (%s); using the fixed wait" % e)
+        time.sleep(quiet)
+        return None
+
+
+def _wait_for_change(ctx, rect, seconds):
+    """Sleep until the screen below the bar changes or `seconds` pass, with
+    the capture helper's damage wait (no polling). Without it: return."""
+    cap = ctx.get("capture")
+    if cap is None or seconds <= 0.02 or not hasattr(cap, "wait"):
+        return
+    x, y, w, h = rect
+    top = max(0, SETTLE_SKIP_TOP - y)
+    if h - top < 20:
+        return
+    try:
+        cap.wait(x, y + top, w, h - top, int(seconds * 1000))
+    except Exception as e:
+        log("capture helper wait failed (%s)" % e)
+
+
+def _tile_rects(rect, pw, ph, screen_w=None):
+    """The tiles settle watches, as (x0, y0, x1, y1) in the rectangle's own
+    pixels: a grid below the bubble's band, plus the parts of that band
+    beside the bubble (where a browser's address bar is)."""
+    import numpy as np
+    x, y = rect[0], rect[1]
+    cols, rows = SETTLE_GRID
+    top = SETTLE_SKIP_TOP - y
+    top = top if 0 < top and ph > top + 20 else 0
+    hs = np.linspace(top, ph, rows + 1).astype(int)
+    ws = np.linspace(0, pw, cols + 1).astype(int)
+    tiles = [(int(ws[c]), int(hs[r]), int(ws[c + 1]), int(hs[r + 1]))
+             for r in range(rows) for c in range(cols)]
+    band0, band1 = max(0, SETTLE_BAR_H - y), top
+    if band1 - band0 >= 4:
+        mid = (screen_w or pw) // 2 - x
+        left = min(pw, max(0, mid - SETTLE_BUBBLE_HALF_W))
+        right = max(0, min(pw, mid + SETTLE_BUBBLE_HALF_W))
+        if left >= 16:
+            tiles.append((0, band0, left, band1))
+        if pw - right >= 16:
+            tiles.append((right, band0, pw, band1))
+    return tiles
+
+
+def _tiles_box(rect, moved, n):
+    """Screen rectangle around the moved tiles (None when unknown)."""
+    x, y, w, h = rect
+    try:
+        tiles = _tile_rects(rect, w, h, _SCREEN_W[0])
+    except ImportError:
+        return None
+    if len(tiles) != n or not moved:
+        return None
+    x0 = min(tiles[t][0] for t in moved); y0 = min(tiles[t][1] for t in moved)
+    x1 = max(tiles[t][2] for t in moved); y1 = max(tiles[t][3] for t in moved)
+    return (x + x0, y + y0, x1 - x0, y1 - y0)
+
+
+_SCREEN_W = [None]
+
+
+def ppm_pixels(raw):
+    """(width, height, offset of the first pixel) of binary PPM bytes."""
+    if raw[:2] != b"P6":
+        raise ValueError("not a PPM")
+    fields, i = [], 2
+    while len(fields) < 3:
+        while raw[i:i + 1].isspace():
+            i += 1
+        if raw[i:i + 1] == b"#":
+            i = raw.index(b"\n", i) + 1
+            continue
+        j = i
+        while not raw[j:j + 1].isspace():
+            j += 1
+        fields.append(int(raw[i:j]))
+        i = j
+    return fields[0], fields[1], i + 1
+
+
+def _probe(ctx, rect, store=True):
+    """Checksums of a screen rectangle, one per settle tile (_tile_rects).
+    One capture of the whole rectangle, kept in ctx["_shot"] so the look
+    that follows a settle reuses it instead of capturing again."""
+    import zlib
+    x, y, w, h = rect
+    raw = capture(ctx, x, y, w, h)
+    if store:
+        ctx["_shot"] = (tuple(rect), raw, time.monotonic(),
+                        ctx.get("_acts", 0))
+    try:
+        pw, ph, off = ppm_pixels(raw)
+        import numpy as np
+    except (ValueError, IndexError, ImportError):
+        return (zlib.crc32(raw),)
+    screen = ctx.get("screen")
+    _SCREEN_W[0] = getattr(screen, "width", None) or None
+    a = np.frombuffer(raw, dtype=np.uint8, count=pw * ph * 3,
+                      offset=off).reshape(ph, pw * 3)
+    return tuple(zlib.crc32(np.ascontiguousarray(a[y0:y1, x0 * 3:x1 * 3]))
+                 for x0, y0, x1, y1 in _tile_rects(rect, pw, ph, _SCREEN_W[0]))
+
+
+def take_shot(ctx, rect):
+    """The settle capture of `rect` if it is fresh and nothing acted since."""
+    shot = ctx.pop("_shot", None)
+    if shot and shot[0] == tuple(rect) and shot[3] == ctx.get("_acts", 0) \
+            and time.monotonic() - shot[2] < SHOT_FRESH_S:
+        return shot[1]
+    return None
+
+
+def capture(ctx, x, y, w, h):
+    """PPM (real) or PNG (fake) bytes of a screen rectangle: the persistent
+    capture helper when it runs, grim otherwise."""
+    fake = ctx.get("fake")
+    if fake:
+        return fake.grim(x, y, w, h)
+    cap = ctx.get("capture")
+    if cap is not None:
+        try:
+            return cap.grab_ppm(x, y, w, h)
+        except Exception as e:
+            log("capture helper failed (%s); using grim" % e)
+            ctx["capture"] = None
+    return real_grim(x, y, w, h)
+
+
+def finish(ctx, look_after, text, may_skip=True):
+    """The end of an acting tool: with look_after, wait for the screen and
+    return a picture, or a short text when the screen surely did not change;
+    without, return `text`. look_after "small" sends a small picture;
+    "changed" sends only the part of the screen that changed."""
+    if not look_after:
+        return {"content": [{"type": "text", "text": text}]}
+    changed = settle(ctx)
+    if changed is False and may_skip and not ctx.get("stopped"):
+        return {"content": [{"type": "text", "text": text +
+                             " The screen below the top bar did not change, "
+                             "so no picture was sent (call look to check)."}]}
+    if ctx.pop("_auto_crop", False):
+        ctx["map"].refresh_default()  # an automatic crop is not a zoom to keep
+    if look_after == "changed":
+        box = ctx.get("_changed_box") if changed else None
+        if box and ctx.get("screen") is not None:
+            sw, sh = ctx["screen"].width, ctx["screen"].height
+            pad = CHANGED_PAD
+            x0, y0 = max(0, box[0] - pad), max(0, box[1] - pad)
+            x1 = min(sw, box[0] + box[2] + pad)
+            y1 = min(sh, box[1] + box[3] + pad)
+            if (x1 - x0) * (y1 - y0) <= CHANGED_MAX_SHARE * sw * sh:
+                ctx["_look_rect"] = (x0, y0, x1 - x0, y1 - y0)
+                ctx["_auto_crop"] = True
+                result = tool_look({}, ctx)
+                if not result.get("isError"):
+                    result["content"][-1]["text"] = (
+                        "Only the part that changed is shown; look() shows "
+                        "the whole screen. " + result["content"][-1]["text"])
+                return result
+        return tool_look({}, ctx)
+    return tool_look({"small": True} if look_after == "small" else {}, ctx)
+
+
+CHANGED_PAD = 48          # screen pixels around the changed tiles
+CHANGED_MAX_SHARE = 0.5   # a bigger change sends the whole picture
+
+
+def look_after_arg(args):
+    """args["look_after"]: True (default), False, "small" or "changed";
+    else None."""
+    value = args.get("look_after", True)
+    if isinstance(value, bool) or value in ("small", "changed"):
+        return value
+    return None
+
+
+LOOK_AFTER_ERROR = 'look_after must be true, false, "small" or "changed".'
+
+
 def ms(ctx, key):
-    """Delay for `key` at the context's speed, in seconds."""
+    """Delay for `key` at the context's speed, in seconds.
+
+    QWEN_HANDS_GLIDE_MS sets the mouse glide time at every speed (e.g. 250
+    for a demo recording where the movement should be seen)."""
+    if key == "glide_ms" and os.environ.get("QWEN_HANDS_GLIDE_MS"):
+        try:
+            return max(0.0, float(os.environ["QWEN_HANDS_GLIDE_MS"])) / 1000
+        except ValueError:
+            pass
     return SPEED_TABLE[key][SPEEDS.index(ctx.get('speed', DEFAULT_SPEED))] / 1000
 
 
@@ -326,12 +654,22 @@ def find_elements(ctx):
     """The focused window's elements; (elements, error), one is None."""
     if ctx.get("fake") is not None:
         return load_fake_elements()
-    return real_elements(ctx)
+    elements, error = real_elements(ctx)
+    if not error:
+        ctx["_elements"] = (time.monotonic(), ctx.get("_acts", 0), elements)
+    return elements, error
 
 
 def find_element(ctx, name):
-    """The element named `name` (the first match); (element, error)."""
-    elements, error = find_elements(ctx)
+    """The element named `name` (the first match); (element, error).
+    Reuses the list read by the last elements() or look(marks=True) when it
+    is under 3 s old and at most this one action ran since."""
+    cached = ctx.get("_elements")
+    if cached and time.monotonic() - cached[0] < 3 and \
+            ctx.get("_acts", 0) - cached[1] <= 1:
+        elements, error = cached[2], None
+    else:
+        elements, error = find_elements(ctx)
     if error:
         return None, error
     for el in elements:
@@ -533,8 +871,36 @@ def picture_mime(data):
 # real mode: external commands
 # --------------------------------------------------------------------------
 
+def desktop():
+    """The desktop backend (qh_desktop): niri, sway, hyprland, x11, kde,
+    gnome or generic, picked once from the session."""
+    import qh_desktop
+    return qh_desktop.current()
+
+
+def desktop_msg(d, args):
+    """Answer a `niri msg ...` query from another desktop's backend, in
+    niri's JSON shape, so the rest of the server does not care."""
+    args = list(args)
+    if args[:2] == ["msg", "-j"] and len(args) == 3:
+        query = {"outputs": d.outputs, "windows": d.windows,
+                 "focused-window": d.focused_window,
+                 "keyboard-layouts": d.keyboard_layouts}.get(args[2])
+        if query is not None:
+            return json.dumps(query())
+    if args[:3] == ["msg", "action", "focus-window"] and "--id" in args:
+        d.focus(int(args[args.index("--id") + 1]))
+        return ""
+    raise RuntimeError("%s is not available on this desktop (%s)"
+                       % (" ".join(args[1:3]), d.name))
+
+
 def real_niri(*args):
-    """Run `niri msg ...` (or the whole argv when not starting with msg)."""
+    """Run `niri msg ...` (or the whole argv when not starting with msg).
+    On other desktops the backend answers in niri's shape."""
+    d = desktop()
+    if d.name != "niri":
+        return desktop_msg(d, args)
     cmd = ["niri"] + list(args)
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if p.returncode != 0:
@@ -543,7 +909,11 @@ def real_niri(*args):
 
 
 def real_grim(x, y, w, h):
-    """grim -t ppm -g 'x,y WxH' -  -> PPM bytes."""
+    """grim -t ppm -g 'x,y WxH' -  -> PPM bytes (other desktops: their
+    backend's capture, also PPM)."""
+    d = desktop()
+    if d.name != "niri":
+        return d.capture(x, y, w, h)
     geo = "%d,%d %dx%d" % (x, y, w, h)
     p = subprocess.run(["grim", "-t", "ppm", "-g", geo, "-"],
                        capture_output=True, timeout=15)
@@ -574,16 +944,49 @@ def real_clipboard_set(mime, data):
 
 
 def real_spawn(argv):
-    """Detached spawn through niri: niri msg action spawn -- argv..."""
-    subprocess.run(["niri", "msg", "action", "spawn", "--"] + argv,
-                   capture_output=True, timeout=10)
+    """Start a program detached: through niri (niri msg action spawn), or
+    directly on other desktops. Raises when it cannot be started."""
+    if desktop().name != "niri":
+        if shutil.which(argv[0]) is None and not os.path.exists(argv[0]):
+            raise RuntimeError("%s is not installed" % argv[0])
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return
+    p = subprocess.run(["niri", "msg", "action", "spawn", "--"] + argv,
+                       capture_output=True, text=True, timeout=10)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout).strip() or "niri refused")
 
 
 def real_wtype(argv):
-    """Run a fully built `wtype ...` argv; non-zero exit is an error."""
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    """Run a fully built `wtype ...` argv; non-zero exit is an error. On a
+    desktop without wtype (X11, KDE, GNOME) its backend's typing command
+    does the same, or it fails saying why."""
+    d = desktop()
+    if d.name not in ("niri", "sway", "hyprland", "generic"):
+        argv = translate_wtype(d, argv)
+    p = subprocess.run(argv, capture_output=True, text=True,
+                       timeout=10 + 0.1 * sum(len(a) for a in argv))
     if p.returncode != 0:
         raise RuntimeError("wtype failed: %s" % (p.stderr or p.stdout).strip())
+
+
+def translate_wtype(d, argv):
+    """A wtype argv as the backend's own typing command."""
+    if "--" in argv:
+        new = d.type_command(argv[argv.index("--") + 1])
+    elif "-k" in argv:
+        mods = [argv[i + 1] for i, a in enumerate(argv) if a == "-M"]
+        mods = ["super" if m == "logo" else m for m in mods]
+        new = d.key_command(mods, argv[argv.index("-k") + 1])
+    else:
+        new = None
+    if new is None:
+        raise RuntimeError("this desktop (%s) has no typing tool for that "
+                           "(characters outside the keyboard layout, or an "
+                           "unknown key name)" % d.name)
+    return new
 
 
 def real_run_detached(argv):
@@ -594,6 +997,21 @@ def real_run_detached(argv):
 # --------------------------------------------------------------------------
 # coordinate mapping
 # --------------------------------------------------------------------------
+
+def primary_output_name():
+    """Name of the output at logical (0,0), the one Screen measures."""
+    try:
+        out = json.loads(real_niri("msg", "-j", "outputs"))
+    except Exception:
+        return None
+    entries = list(out.items()) if isinstance(out, dict) else \
+        [(e.get("name"), e) for e in out]
+    for key, entry in entries:
+        logical = (entry or {}).get("logical") or {}
+        if logical.get("x") == 0 and logical.get("y") == 0:
+            return (entry or {}).get("name") or key
+    return entries[0][0] if entries else None
+
 
 class Screen:
     """Logical screen size from `niri msg -j outputs`."""
@@ -727,7 +1145,8 @@ class Pointer:
         self._ensure_lock = threading.Lock()
 
     def ensure(self):
-        """Create the UInput device on first real use (never in fake mode)."""
+        """Create the UInput device on first real use (never in fake mode).
+        A call during the start-up warm-up waits for it on the lock."""
         if self.fake or self.ui is not None:
             return
         with self._ensure_lock:  # the start-up warm-up may be creating it now
@@ -757,14 +1176,17 @@ class Pointer:
                                  fuzz=0, flat=0, resolution=0)
             return (code, info)
 
-        self.ui = evdev.UInput({
+        ui = evdev.UInput({
             evdev.ecodes.EV_ABS: [abs_code(evdev.ecodes.ABS_X, screen.width - 1),
                            abs_code(evdev.ecodes.ABS_Y, screen.height - 1)],
             evdev.ecodes.EV_KEY: [evdev.ecodes.BTN_LEFT, evdev.ecodes.BTN_RIGHT,
-                           evdev.ecodes.BTN_MIDDLE],
+                           evdev.ecodes.BTN_MIDDLE] + sorted(
+                {getattr(evdev.ecodes, "KEY_" + k) for k in
+                 set(UINPUT_KEY_NAMES.values())} | set(range(1, 249))),
             evdev.ecodes.EV_REL: [evdev.ecodes.REL_WHEEL],
         }, name="qwen-hands")
         time.sleep(0.5)  # let the compositor pick up the new device, or the first moves are lost
+        self.ui = ui  # only now: ensure() callers wait on the lock until here
 
     def move(self, x, y):
         """Move to a screen pixel; record it in fake mode."""
@@ -789,6 +1211,19 @@ class Pointer:
             self.fake.record("button", button=name, down=bool(down))
             return
         code = getattr(self.evdev.ecodes, "BTN_%s" % name.upper())
+        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
+        self.ui.syn()
+
+    def key(self, key_name, down):
+        """Press or release a keyboard key (an evdev KEY_* name), real mode."""
+        self.ensure()
+        code = getattr(self.evdev.ecodes, key_name)
+        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
+        self.ui.syn()
+
+    def key_code(self, code, down):
+        """Press or release a key by its evdev number, real mode."""
+        self.ensure()
         self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
         self.ui.syn()
 
@@ -903,7 +1338,10 @@ def tool_look(args, ctx):
         return err_result("small must be true or false.")
 
     region = args.get("region")
-    if region is None:
+    look_rect = ctx.pop("_look_rect", None)
+    if look_rect is not None:  # a screen rectangle from finish or window=True
+        grab = tuple(int(v) for v in look_rect)
+    elif region is None:
         rx, ry, rw, rh = map_.rect
         grab = (rx, ry, rw, rh)
     else:
@@ -942,11 +1380,20 @@ def tool_look(args, ctx):
     label = {}
     label_thread = None
     if not fake:  # real mode: run the niri query alongside the capture
-        label_thread = threading.Thread(
-            target=lambda: label.setdefault("v", focused_label(ctx)), daemon=True)
+        def read_label():
+            win = focused_window(ctx) or {}
+            ctx["_seen_focus"] = (win.get("id"), win.get("title"))
+            app = win.get("app_id") or "?"
+            title = win.get("title") or ""
+            label["v"] = ("%s (%s)" % (title, app) if title else app) \
+                if win else "none"
+        label_thread = threading.Thread(target=read_label, daemon=True)
         label_thread.start()
     try:
-        png = fake.grim(gx, gy, gw, gh) if fake else real_grim(gx, gy, gw, gh)
+        png = take_shot(ctx, grab) if region is None or \
+            look_rect is not None else None
+        if png is None:
+            png = capture(ctx, gx, gy, gw, gh)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         return err_result("screenshot failed (%s); try again, or call "
                           "windows() to check the session." % e)
@@ -959,13 +1406,16 @@ def tool_look(args, ctx):
         log("scaling failed (%s); sending unscaled picture" % e)
         src_w, src_h = png_size_of(png) or (gw, gh)
 
+    before = (map_.rect, map_.img_w, map_.img_h, list(ctx.get("marks", [])))
     map_.set_picture((gx, gy, gw, gh), src_w, src_h)
     ctx["marks"] = []  # the picture changed: old marks must not resolve
 
     marks = []
     if marks_wanted:
         elements, error = find_elements(ctx)
-        if error:
+        if error:  # the model never sees this picture: keep the old map
+            map_.rect, map_.img_w, map_.img_h, _ = before
+            ctx["marks"] = []  # marks never outlive a failed marks look
             return err_result(error)
         png, marks = draw_marks(png, elements, map_)
         ctx["marks"] = marks  # click(mark=N) resolves these
@@ -974,6 +1424,7 @@ def tool_look(args, ctx):
         label_thread.join(2)
     text = "%dx%d px, focused window: %s" % (
         src_w, src_h, label["v"] if "v" in label else focused_label(ctx))
+    text += "\n" + scale_note(ctx, (gx, gy, gw, gh), src_w)
     if marks_wanted:
         text += "\nMarks (click one with click(mark=N)):"
         for m in marks:
@@ -1021,8 +1472,152 @@ def jpeg_size_of(data):
     return None
 
 
-def focused_window(ctx):
+class NiriWatch:
+    """One `niri msg -j event-stream` child for the server's life: the
+    focused window, the keyboard layouts and a counter of layout changes,
+    read from memory instead of spawning `niri msg` per call (6-14 ms each).
+    Real mode only. While the stream is down, callers fall back to niri msg.
+    """
+
+    LAYOUT_EVENTS = ("WindowLayoutsChanged", "WindowFocusChanged",
+                     "WindowClosed", "WorkspaceActivated", "WindowsChanged",
+                     "WorkspacesChanged", "WorkspaceActiveWindowChanged")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)  # wakes waiters per event
+        self.windows = {}
+        self.focused = None
+        self.layouts = None      # {"names": [...], "current_idx": n}
+        self.generation = 0      # bumps when windows may have moved
+        self.ready = False
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def _run(self):
+        while True:
+            try:
+                p = subprocess.Popen(["niri", "msg", "-j", "event-stream"],
+                                     stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True)
+                for line in p.stdout:
+                    try:
+                        self.apply(json.loads(line))
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                p.wait()
+            except OSError as e:
+                log("niri event stream unavailable (%s)" % e)
+            with self.lock:
+                self.ready = False
+            time.sleep(2)
+
+    def apply(self, ev):
+        """Fold one event into the state."""
+        (kind, body), = ev.items()
+        with self.lock:
+            if kind == "WindowsChanged":
+                self.windows = {w["id"]: w for w in body["windows"]}
+                self.focused = next((w["id"] for w in body["windows"]
+                                     if w.get("is_focused")), None)
+                self.ready = True
+            elif kind == "WindowOpenedOrChanged":
+                w = body["window"]
+                if w["id"] not in self.windows:
+                    self.generation += 1
+                self.windows[w["id"]] = w
+                if w.get("is_focused"):
+                    self._focus(w["id"])
+            elif kind == "WindowClosed":
+                self.windows.pop(body["id"], None)
+                if self.focused == body["id"]:
+                    self.focused = None
+            elif kind == "WindowFocusChanged":
+                self._focus(body["id"])
+            elif kind == "WindowLayoutsChanged":
+                for wid, layout in body["changes"]:
+                    if wid in self.windows:
+                        self.windows[wid] = dict(self.windows[wid],
+                                                 layout=layout)
+            elif kind == "KeyboardLayoutsChanged":
+                self.layouts = dict(body["keyboard_layouts"])
+            elif kind == "KeyboardLayoutSwitched" and self.layouts:
+                self.layouts = dict(self.layouts, current_idx=body["idx"])
+            if kind in self.LAYOUT_EVENTS:
+                self.generation += 1
+            self.changed.notify_all()
+
+    def _focus(self, wid):
+        self.focused = wid
+        for k, w in self.windows.items():
+            if bool(w.get("is_focused")) != (k == wid):
+                self.windows[k] = dict(w, is_focused=(k == wid))
+
+    def snapshot(self):
+        """(known, window ids, focused id)."""
+        with self.lock:
+            return self.ready, set(self.windows), self.focused
+
+    def wait_new_window(self, before_ids, before_focus, timeout):
+        """The window that appeared or took the focus since the snapshot
+        (a copy), or None after `timeout` seconds. Wakes on each event."""
+        end = time.monotonic() + timeout
+        with self.lock:
+            while True:
+                new = [w for k, w in self.windows.items() if k not in before_ids]
+                if new:
+                    focused = [w for w in new if w.get("is_focused")]
+                    return json.loads(json.dumps((focused or new)[-1]))
+                if self.focused is not None and self.focused != before_focus:
+                    return json.loads(json.dumps(self.windows.get(self.focused)))
+                left = end - time.monotonic()
+                if left <= 0:
+                    return None
+                self.changed.wait(left)
+
+    def focused_window(self):
+        """(known, window dict or None)."""
+        with self.lock:
+            if not self.ready:
+                return False, None
+            w = self.windows.get(self.focused)
+            return True, (json.loads(json.dumps(w)) if w else None)
+
+    def keyboard_layout(self):
+        """(names tuple, current index) or None."""
+        with self.lock:
+            if not self.layouts:
+                return None
+            return (tuple(self.layouts.get("names") or ()),
+                    self.layouts.get("current_idx", 0))
+
+
+def keyboard_layout(ctx):
+    """(layout names, current index): from the event stream, else niri msg."""
+    watch = ctx.get("niri_watch")
+    if watch is not None:
+        got = watch.keyboard_layout()
+        if got is not None:
+            return got
+    try:
+        data = json.loads(real_niri("msg", "-j", "keyboard-layouts"))
+        return tuple(data.get("names") or ()), int(data.get("current_idx", 0))
+    except Exception:
+        return (), 0
+
+
+def focused_window(ctx, fresh=False):
+    """The focused window's niri dict, or None. From the event stream when
+    it runs (fresh=True asks niri directly, e.g. right after a focus)."""
     fake = ctx["fake"]
+    watch = ctx.get("niri_watch")
+    if watch is not None and not fresh and not fake:
+        known, win = watch.focused_window()
+        if known:
+            return win
     out = fake.niri("msg", "-j", "focused-window") if fake \
         else real_niri("msg", "-j", "focused-window")
     try:
@@ -1052,6 +1647,12 @@ def _is_number(value):
 
 
 def window_origin(ctx, win):
+    if ctx.get("fake") is None and desktop().name == "x11":
+        return 0, 0, None  # X11 accessibility boxes are screen pixels already
+    return _window_origin(ctx, win)
+
+
+def _window_origin(ctx, win):
     """Screen position of a window's top-left corner; (x, y, error).
 
     niri states floating windows' tile place and fullscreen windows'
@@ -1067,6 +1668,10 @@ def window_origin(ctx, win):
     # window_size can be malformed; only a list/tuple makes a safe cache key
     key = (win.get("id"), tuple(wsize) if isinstance(wsize, (list, tuple))
            else ())
+    watch = ctx.get("niri_watch")
+    if watch is not None and ctx.get("win_origins_gen") != watch.generation:
+        ctx["win_origins_gen"] = watch.generation  # windows moved: re-find
+        ctx.pop("win_origins", None)
     cache = ctx.setdefault("win_origins", {})
     if key in cache:
         return cache[key]
@@ -1076,6 +1681,11 @@ def window_origin(ctx, win):
 
 
 def _find_window_origin(ctx, fake, win, layout):
+    # desktops other than niri say exactly where each window is
+    pos = win.get("screen_pos")
+    if isinstance(pos, (list, tuple)) and len(pos) == 2 \
+            and _is_number(pos[0]) and _is_number(pos[1]):
+        return int(pos[0]), int(pos[1]), None
     # floating: niri gives the tile's place inside the workspace view
     if win.get("is_floating"):
         pos = layout.get("tile_pos_in_workspace_view")
@@ -1123,9 +1733,19 @@ def _find_window_origin(ctx, fake, win, layout):
         try:
             if fake:
                 fake.niri(*cmd)
+                shot = clip_get("image/png")
             else:
                 real_niri(*cmd)
-            shot = clip_get("image/png")
+                # niri fills the clipboard a little later: wait for the new
+                # picture, or the old clipboard would be put back first and
+                # then overwritten by the late screenshot
+                shot, end = None, time.monotonic() + 2.0
+                while time.monotonic() < end:
+                    got = clip_get("image/png")
+                    if got and got != saved:
+                        shot = got
+                        break
+                    time.sleep(0.03)
         finally:
             if saved is not None:
                 clip_set(saved_mime, saved)
@@ -1160,10 +1780,10 @@ def _match_window(full, shot, np):
     if cw >= cs_w or ch >= cs_h:
         factor, cw, ch = 1, ww, wh
     small_screen = np.asarray(screen.resize((cs_w, cs_h)),
-                              dtype=np.int16) if factor > 1 else None
+                              dtype=np.int32) if factor > 1 else None
     small_window = None
     if factor > 1:
-        small_window = np.asarray(window.resize((cw, ch)), dtype=np.int16)
+        small_window = np.asarray(window.resize((cw, ch)), dtype=np.int32)
     best, best_xy = None, (0, 0)
     if small_window is not None:
         # coarse search: squared difference at every coarse position
@@ -1178,8 +1798,8 @@ def _match_window(full, shot, np):
         ry0 = max(0, best_xy[1] - factor)
         rx1 = min(sw - ww, best_xy[0] + factor)
         ry1 = min(sh - wh, best_xy[1] + factor)
-        arr = np.asarray(screen, dtype=np.int16)
-        warr = np.asarray(window, dtype=np.int16)
+        arr = np.asarray(screen, dtype=np.int32)
+        warr = np.asarray(window, dtype=np.int32)
         best = None
         for y in range(ry0, ry1 + 1):
             for x in range(rx0, rx1 + 1):
@@ -1187,8 +1807,8 @@ def _match_window(full, shot, np):
                 if best is None or diff < best:
                     best, best_xy = diff, (x, y)
     else:
-        arr = np.asarray(screen, dtype=np.int16)
-        warr = np.asarray(window, dtype=np.int16)
+        arr = np.asarray(screen, dtype=np.int32)
+        warr = np.asarray(window, dtype=np.int32)
         for y in range(0, sh - wh + 1):
             for x in range(0, sw - ww + 1):
                 diff = int(((arr[y:y + wh, x:x + ww] - warr) ** 2).sum())
@@ -1234,9 +1854,9 @@ def tool_windows(args, ctx):
 
 def tool_focus(args, ctx):
     fake = ctx["fake"]
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
     try:
         wid = int_num(args.get("id"), "id")
     except ValueError as e:
@@ -1249,21 +1869,26 @@ def tool_focus(args, ctx):
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         return err_result("focus failed (%s); call windows() to list window "
                           "ids." % e)
+    if not fake:  # niri accepts an unknown id silently: check it worked
+        now = focused_window(ctx, fresh=True) or {}
+        if now.get("id") != wid:
+            return err_result("window %d did not get the focus (it may be "
+                              "closed); call windows() to list window ids."
+                              % wid)
     # the new window sits somewhere else on screen: old origin guesses
     # are stale, so the next elements()/click(mark=N) recomputes them
     ctx.pop("win_origins", None)
+    note_focus(ctx)
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
+        return finish(ctx, look_after, "done.", may_skip=False)
     return {"content": [{"type": "text", "text": "focused window %d" % wid}]}
 
 
 def tool_open_app(args, ctx):
     fake = ctx["fake"]
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return err_result("command must be a non-empty string, e.g. "
@@ -1276,6 +1901,9 @@ def tool_open_app(args, ctx):
     if not argv:
         return err_result("command is empty; give a program to run, e.g. "
                           "\"firefox\".")
+    # GNOME cannot list windows from outside: nothing to wait for there
+    before = None if fake or desktop().name == "gnome" \
+        else _windows_snapshot(ctx)
     try:
         if fake:
             fake.spawn(argv)
@@ -1284,11 +1912,97 @@ def tool_open_app(args, ctx):
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         return err_result("could not start the program (%s); check the "
                           "command and try again." % e)
+    text = "started: %s" % command
+    if before is not None:
+        # already open: a single-instance app may only raise its window
+        wait_s = OPEN_APP_WAIT_RUNNING_S if _app_has_window(argv, before[2]) \
+            else OPEN_APP_WAIT_S
+        win = _wait_new_window(ctx, before, wait_s)
+        if win:
+            text += "; its window is %s %r (%s)." % (
+                win.get("id"), win.get("title") or "", win.get("app_id") or "?")
+            note_focus(ctx)
+        else:
+            text += ("; no new window in %g s (it may still be loading: "
+                     "look again, or call windows())." % wait_s)
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
-    return {"content": [{"type": "text", "text": "started: %s" % command}]}
+        return finish(ctx, look_after, text, may_skip=False)
+    return {"content": [{"type": "text", "text": text}]}
+
+
+OPEN_APP_WAIT_S = 6.0          # longest wait for a new program's window
+OPEN_APP_WAIT_RUNNING_S = 1.0  # ...when one of its windows is already open
+
+
+def _windows_snapshot(ctx):
+    """(window ids, focused id, window dicts) before open_app starts."""
+    watch = ctx.get("niri_watch")
+    if watch is not None:
+        known, ids, focused = watch.snapshot()
+        if known:
+            with watch.lock:
+                wins = [dict(w) for w in watch.windows.values()]
+            return ids, focused, wins
+    d = desktop()
+    try:
+        if d.name != "niri":
+            ids, focused = d.window_ids()
+            return ids, focused, d.windows() if d.name in ("sway", "hyprland") \
+                else []  # app ids only where listing is cheap
+        wins = json.loads(real_niri("msg", "-j", "windows"))
+    except Exception:
+        return None
+    wins = [w for w in wins if isinstance(w, dict)]
+    return ({w.get("id") for w in wins},
+            next((w.get("id") for w in wins if w.get("is_focused")), None),
+            wins)
+
+
+def _wait_new_window(ctx, before, timeout):
+    """A window that appeared or took the focus after open_app, or None."""
+    ids, focused, _ = before
+    watch = ctx.get("niri_watch")
+    if watch is not None and watch.snapshot()[0]:
+        end = time.monotonic() + timeout
+        while not ctx.get("stopped"):  # wake up now and then to see a stop
+            win = watch.wait_new_window(ids, focused,
+                                        min(0.25, end - time.monotonic()))
+            if win or time.monotonic() >= end:
+                return win
+        return None
+    # other desktops: poll the cheap id list, then fetch the one window
+    d = desktop()
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and not ctx.get("stopped"):
+        try:
+            now_ids, active = d.window_ids()
+        except Exception:
+            return None
+        new = now_ids - ids
+        target = next(iter(new), None) if new else \
+            (active if active is not None and active != focused else None)
+        if target is not None:
+            if active in new:
+                target = active
+            for w in d.windows():
+                if w.get("id") == target:
+                    return w
+            return {"id": target}
+        time.sleep(0.05)
+    return None
+
+
+def _app_has_window(argv, wins):
+    """Does a window already belong to this command (by app id)?"""
+    words = set()
+    for a in argv:
+        base = os.path.basename(a).lower()
+        for part in re.split(r"[-_.]", base):
+            if len(part) >= 4 and part not in ("gnome", "flatpak", "org",
+                                               "com", "run", "kde", "bin"):
+                words.add(part)
+    return any(any(wd in (w.get("app_id") or "").lower() for wd in words)
+               for w in wins)
 
 
 # --------------------------------------------------------------------------
@@ -1386,9 +2100,13 @@ def tool_click(args, ctx):
         return err_result(str(e))
     if count < 1:
         return err_result("count must be at least 1.")
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
+    hold_s, error = hold_arg(args, ctx, CLICK_HOLD_MS)
+    if error:
+        return error
+    ctx["_nav"] = True  # a click may load a page: settle waits for it
 
     # map every point first: one bad point means nothing is clicked
     if element_target is not None:
@@ -1425,6 +2143,8 @@ def tool_click(args, ctx):
                     time.sleep(gap_s)  # pause between repeats
                 pressed = button
                 pointer.press(button)
+                if hold_s:
+                    time.sleep(hold_s)  # games read input once a frame
                 pointer.release(button)
                 pressed = None
     finally:
@@ -1435,16 +2155,32 @@ def tool_click(args, ctx):
             except Exception as e:
                 log("could not release button: %r" % e)
 
+    note_focus(ctx)  # the click may have focused another window: expected
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
+        return finish(ctx, look_after, "done.")
     where = ("element \"%s\"" % element) if element is not None \
         else ("mark %d" % mark) if mark is not None \
         else "%d point(s)" % len(targets)
     return {"content": [{"type": "text",
                          "text": "clicked %d time(s) at %s with the %s "
                                  "button." % (count, where, button)}]}
+
+
+CLICK_HOLD_MS = 15   # a click's press-to-release time (real mode)
+PRESS_HOLD_MS = 30   # a key press's press-to-release time
+MAX_HOLD_MS = 10000
+
+
+def hold_arg(args, ctx, default_ms):
+    """(seconds, error): the hold_ms argument, or the real-mode default."""
+    value = args.get("hold_ms")
+    if value is None:
+        return (default_ms / 1000.0 if ctx.get("fake") is None else 0), None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+            not 0 <= value <= MAX_HOLD_MS:
+        return 0, err_result("hold_ms must be a number from 0 to %d."
+                             % MAX_HOLD_MS)
+    return value / 1000.0, None
 
 
 def tool_drag(args, ctx):
@@ -1463,9 +2199,9 @@ def tool_drag(args, ctx):
     if not isinstance(button, str) or button not in POINTER_BUTTONS:
         return err_result("button must be one of %s."
                           % ", ".join(POINTER_BUTTONS))
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
 
     # map both points first: one bad point means nothing is dragged
     try:
@@ -1498,9 +2234,7 @@ def tool_drag(args, ctx):
                 log("could not release button: %r" % e)
 
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
+        return finish(ctx, look_after, "done.")
     return {"content": [{"type": "text",
                          "text": "dragged from screen (%d, %d) to "
                                  "(%d, %d) with the %s button."
@@ -1522,9 +2256,9 @@ def tool_scroll(args, ctx):
         amount = int_num(args.get("amount"), "amount")
     except ValueError as e:
         return err_result(str(e))
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
     try:
         sx, sy = map_.check(x, y)
     except ValueError as e:
@@ -1533,9 +2267,7 @@ def tool_scroll(args, ctx):
     pointer.move(sx, sy)
     pointer.wheel(-amount)  # SPEC: positive amount = down; wheel: + is up
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
+        return finish(ctx, look_after, "done.")
     return {"content": [{"type": "text",
                          "text": "scrolled %d notch(es) %s at screen "
                                  "(%d, %d)."
@@ -1582,6 +2314,121 @@ def run_wtype(argv_list, ctx):
     return None
 
 
+_LAYOUT = {"key": None, "map": None, "failed_at": 0.0}
+KEYPAD_CODES = set(range(71, 84)) | {55, 74, 78, 96, 98, 117, 118, 121}
+
+
+def layout_char_map(ctx=None):
+    """{character: (evdev code, [modifier evdev codes])} for the keyboard
+    layout the compositor is using right now (xkbcli dump-keymap-wayland +
+    libxkbcommon, the active layout's group). Characters that need dead
+    keys, or that are missing, are not in it. Empty dict when anything is
+    unavailable; a failure is retried after 30 s."""
+    key = keyboard_layout(ctx) if ctx is not None else None
+    if _LAYOUT["map"] is not None and _LAYOUT["key"] == key:
+        return _LAYOUT["map"]
+    if _LAYOUT["map"] == {} and _LAYOUT["key"] == key and \
+            time.monotonic() - _LAYOUT["failed_at"] < 30:
+        return {}
+    group = key[1] if key else 0
+    result = {}
+    try:
+        import ctypes
+        text = desktop().keymap()
+        if not text:
+            raise RuntimeError("no keymap")
+        x = ctypes.CDLL("libxkbcommon.so.0")
+        x.xkb_context_new.restype = ctypes.c_void_p
+        x.xkb_keymap_new_from_string.restype = ctypes.c_void_p
+        x.xkb_keymap_new_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                                 ctypes.c_int, ctypes.c_int]
+        for f in ("xkb_keymap_min_keycode", "xkb_keymap_max_keycode"):
+            getattr(x, f).argtypes = [ctypes.c_void_p]
+        x.xkb_keymap_num_levels_for_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                                    ctypes.c_uint32]
+        x.xkb_keymap_key_get_syms_by_level.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32))]
+        x.xkb_keymap_key_get_mods_for_level.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t]
+        x.xkb_keymap_key_get_mods_for_level.restype = ctypes.c_size_t
+        x.xkb_keymap_mod_get_index.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        x.xkb_keymap_mod_get_index.restype = ctypes.c_uint32
+        x.xkb_keysym_to_utf32.restype = ctypes.c_uint32
+        context = x.xkb_context_new(0)
+        keymap = x.xkb_keymap_new_from_string(context, text, 1, 0)
+        if not keymap:
+            raise RuntimeError("keymap did not compile")
+        def bit(name):
+            i = x.xkb_keymap_mod_get_index(keymap, name)
+            return 0 if i == 0xFFFFFFFF else (1 << i)
+        shift = bit(b"Shift")
+        altgr = bit(b"Mod5") | bit(b"LevelThree")
+        best = {}
+        for kc in range(x.xkb_keymap_min_keycode(keymap),
+                        x.xkb_keymap_max_keycode(keymap) + 1):
+            code = kc - 8
+            if not 1 <= code <= 248 or code in KEYPAD_CODES:
+                continue
+            for level in range(x.xkb_keymap_num_levels_for_key(keymap, kc,
+                                                               group)):
+                syms = ctypes.POINTER(ctypes.c_uint32)()
+                if x.xkb_keymap_key_get_syms_by_level(keymap, kc, group, level,
+                                                      ctypes.byref(syms)) != 1:
+                    continue
+                cp = x.xkb_keysym_to_utf32(syms[0])
+                if cp < 32 or cp == 127:
+                    continue
+                masks = (ctypes.c_uint32 * 8)()
+                n = x.xkb_keymap_key_get_mods_for_level(keymap, kc, group,
+                                                        level, masks, 8)
+                for m in masks[:n]:
+                    if m & ~(shift | altgr):
+                        continue  # needs Ctrl/Alt/NumLock/Lock: skip
+                    mods = ([42] if m & shift else []) + ([100] if m & altgr else [])
+                    ch = chr(cp)
+                    if ch not in best or (len(mods), code) < (len(best[ch][1]), best[ch][0]):
+                        best[ch] = (code, mods)
+        result = best
+    except Exception as e:
+        log("layout map unavailable (%s); typing goes through wtype" % e)
+        _LAYOUT["failed_at"] = time.monotonic()
+    _LAYOUT["key"], _LAYOUT["map"] = key, result
+    return result
+
+
+def type_uinput(text, ctx):
+    """Type `text` as real key presses in the user's layout. Every character
+    must be in layout_char_map() (or be a newline or tab)."""
+    chars = layout_char_map(ctx)
+    pointer = ctx["pointer"]
+    gap = max(ms(ctx, "type_delay_ms"), 0.002)
+    for ch in text:
+        if ctx.get("stopped"):
+            return
+        if ch == "\n":
+            code, mods = 28, []
+        elif ch == "\t":
+            code, mods = 15, []
+        else:
+            code, mods = chars[ch]
+        held = []
+        try:
+            for m in mods:
+                pointer.key_code(m, True)
+                held.append(m)
+            pointer.key_code(code, True)
+            pointer.key_code(code, False)
+        finally:
+            for m in reversed(held):
+                try:
+                    pointer.key_code(m, False)
+                except Exception:
+                    pass
+        time.sleep(gap)
+
+
 def tool_type_text(args, ctx):
     """type_text(text, look_after=True): type text through wtype.
 
@@ -1592,28 +2439,122 @@ def tool_type_text(args, ctx):
     text = args.get("text")
     if not isinstance(text, str) or not text:
         return err_result("text must be a non-empty string.")
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
-    delay = str(int(round(ms(ctx, "type_delay_ms") * 1000)))
-    argv_list = []
-    for i, chunk in enumerate(text.split("\n")):
-        if i:  # wtype gets "\n" wrong; press Return between lines instead
-            argv_list.append(["wtype", "-k", "Return"])
-        if chunk:
-            argv_list.append(["wtype", "-d", delay, "--", chunk])
-    failure = run_wtype(argv_list, ctx)
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
+    failure = focus_guard(ctx)
     if failure:
         return failure
+    chars = {} if ctx.get("fake") is not None or \
+        os.environ.get("QWEN_HANDS_KEYS") == "wtype" else layout_char_map(ctx)
+    delay = str(int(round(ms(ctx, "type_delay_ms") * 1000)))
+    # Real key presses in the user's layout for every character it has
+    # (Chromium drops some characters, e.g. ".", from wtype's swapped-in
+    # keymap); only the runs it lacks (an emoji, a dash) go through wtype,
+    # in short pieces so a stop takes effect between them.
+    for typeable, run in _runs(text, chars):
+        if ctx.get("stopped"):
+            return err_result(STOP_MESSAGE)
+        if typeable:
+            try:
+                type_uinput(run, ctx)
+            except Exception as e:
+                return err_result("typing failed (%s)." % e)
+            continue
+        argv_list = []
+        for i, line in enumerate(run.split("\n")):
+            if i:  # wtype gets "\n" wrong; press Return between lines instead
+                argv_list.append(["wtype", "-k", "Return"])
+            for k in range(0, len(line), WTYPE_PIECE):
+                # wtype rejects "-d 0" ("Invalid sleep time"): no flag = no delay
+                argv_list.append(["wtype"] + (["-d", delay] if delay != "0"
+                                              else [])
+                                 + ["--", line[k:k + WTYPE_PIECE]])
+        failure = run_wtype(argv_list, ctx)
+        if failure:
+            return failure
+    if ctx.get("stopped"):
+        return err_result(STOP_MESSAGE)
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
+        return finish(ctx, look_after, "done.")
     return {"content": [{"type": "text",
                          "text": "typed %d character(s)." % len(text)}]}
 
 
+WTYPE_PIECE = 20  # characters per wtype call: a stop lands between calls
+
+
+def _runs(text, chars):
+    """Split text into (typeable with uinput, run) pieces, in order."""
+    runs = []
+    for ch in text:
+        ok = bool(chars) and (ch in chars or ch in "\n\t")
+        if runs and runs[-1][0] == ok:
+            runs[-1][1].append(ch)
+        else:
+            runs.append((ok, [ch]))
+    return [(ok, "".join(r)) for ok, r in runs]
+
+
+def focus_guard(ctx):
+    """Refuse to type or press keys when the focused window changed since
+    the model's last picture or click (real mode). Inside run_code its own
+    guard does this. Returns an error result, or None."""
+    seen = ctx.get("_seen_focus")
+    if ctx.get("fake") is not None or ctx.get("_in_code") or seen is None:
+        return None
+    now = focused_window(ctx) or {}
+    if now.get("id") == seen[0]:
+        return None
+    now = focused_window(ctx, fresh=True) or {}  # not a stale event
+    if now.get("id") == seen[0]:
+        return None
+    ctx["_seen_focus"] = (now.get("id"), now.get("title"))
+    return err_result("focus moved from %r to %r since your last picture, so "
+                      "nothing was typed (the keys would land in the wrong "
+                      "window). Look again, focus the right window, then "
+                      "type." % (seen[1], now.get("title")))
+
+
+def note_focus(ctx):
+    """Remember the focused window as the one the model now expects."""
+    if ctx.get("fake") is None:
+        win = focused_window(ctx) or {}
+        ctx["_seen_focus"] = (win.get("id"), win.get("title"))
+
+
 KNOWN_MODIFIERS = ("ctrl", "shift", "alt", "super")
+
+# Keys sent as real key codes through the qwen-hands uinput device. Browsers
+# (Chromium, Brave) ignore some keys from wtype's virtual keyboard, e.g.
+# arrows; a uinput key looks like a real keyboard to every app. Letters and
+# digits use the user's layout; punctuation is left to wtype, whose keymap
+# knows the character.
+UINPUT_KEY_NAMES = {
+    "ctrl": "LEFTCTRL", "control": "LEFTCTRL", "control_l": "LEFTCTRL",
+    "control_r": "RIGHTCTRL", "shift": "LEFTSHIFT", "shift_l": "LEFTSHIFT",
+    "shift_r": "RIGHTSHIFT", "alt": "LEFTALT", "alt_l": "LEFTALT",
+    "alt_r": "RIGHTALT", "super": "LEFTMETA", "super_l": "LEFTMETA",
+    "super_r": "RIGHTMETA", "logo": "LEFTMETA", "meta": "LEFTMETA",
+    "return": "ENTER", "enter": "ENTER", "kp_enter": "KPENTER",
+    "escape": "ESC", "esc": "ESC", "tab": "TAB", "space": "SPACE",
+    "backspace": "BACKSPACE", "delete": "DELETE", "insert": "INSERT",
+    "home": "HOME", "end": "END", "page_up": "PAGEUP", "pageup": "PAGEUP",
+    "prior": "PAGEUP", "page_down": "PAGEDOWN", "pagedown": "PAGEDOWN",
+    "next": "PAGEDOWN", "up": "UP", "down": "DOWN", "left": "LEFT",
+    "right": "RIGHT", "arrowup": "UP", "arrowdown": "DOWN",
+    "arrowleft": "LEFT", "arrowright": "RIGHT", "menu": "COMPOSE",
+    "print": "SYSRQ", "caps_lock": "CAPSLOCK",
+}
+UINPUT_KEY_NAMES.update({"f%d" % n: "F%d" % n for n in range(1, 13)})
+UINPUT_KEY_NAMES.update({c: c.upper() for c in "abcdefghijklmnopqrstuvwxyz"})
+UINPUT_KEY_NAMES.update({str(d): str(d) for d in range(10)})
+
+
+def uinput_key(name):
+    """evdev KEY_* name for a key or modifier name, or None (use wtype)."""
+    suffix = UINPUT_KEY_NAMES.get(name.lower())
+    return "KEY_" + suffix if suffix else None
 
 
 def tool_press(args, ctx):
@@ -1627,9 +2568,15 @@ def tool_press(args, ctx):
     if not isinstance(keys, str) or not keys:
         return err_result("keys must be a non-empty string, e.g. "
                           "\"ctrl+l\".")
-    look_after = args.get("look_after", True)
-    if not isinstance(look_after, bool):
-        return err_result("look_after must be true or false.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
+    hold_s, error = hold_arg(args, ctx, PRESS_HOLD_MS)
+    if error:
+        return error
+    failure = focus_guard(ctx)
+    if failure:
+        return failure
     parts = keys.split("+")
     key = parts[-1]
     if not key:
@@ -1642,6 +2589,39 @@ def tool_press(args, ctx):
             return err_result("unknown modifier \"%s\"; known modifiers "
                               "are %s." % (token, ", ".join(KNOWN_MODIFIERS)))
         modifiers.append(mod)
+    codes = [uinput_key(t) for t in modifiers + [key]]
+    if len(key) == 1 and ctx.get("fake") is None:
+        spot = layout_char_map(ctx).get(key.lower())
+        if spot and not spot[1]:
+            codes[-1] = spot[0]  # e.g. ctrl+z on an AZERTY layout
+    if key.lower() in ("return", "enter", "kp_enter"):
+        ctx["_nav"] = True  # Return may load a page: settle waits for it
+    if ctx.get("fake") is None and all(codes) and \
+            os.environ.get("QWEN_HANDS_KEYS", "uinput") != "wtype":
+        pointer = ctx["pointer"]
+        held = []
+        try:
+            for code in codes[:-1]:
+                pointer.key(code, True)
+                held.append(code)
+            last = pointer.key_code if isinstance(codes[-1], int) \
+                else pointer.key
+            last(codes[-1], True)
+            time.sleep(max(hold_s, 0.01))  # hold_ms: games, walking
+            last(codes[-1], False)
+        except Exception as e:
+            return err_result("key press failed (%s)." % e)
+        finally:
+            for code in reversed(held):
+                try:
+                    pointer.key(code, False)
+                except Exception:
+                    pass
+        if modifiers:
+            note_focus(ctx)
+        if look_after:
+            return finish(ctx, look_after, "done.")
+        return {"content": [{"type": "text", "text": "pressed %s." % keys}]}
     argv = ["wtype"]
     wt = {"super": "logo"}  # wtype calls the Super/Windows key "logo"
     for mod in modifiers:
@@ -1653,9 +2633,7 @@ def tool_press(args, ctx):
     if failure:
         return failure
     if look_after:
-        record_delay(ctx, "settle_ms")
-        time.sleep(ms(ctx, "settle_ms"))
-        return tool_look({}, ctx)
+        return finish(ctx, look_after, "done.")
     return {"content": [{"type": "text", "text": "pressed %s." % keys}]}
 
 
@@ -1693,11 +2671,25 @@ def tool_elements(args, ctx):
 # tool table (keyboard/stop tools come in later pieces)
 # --------------------------------------------------------------------------
 
+LOOK_AFTER_PROP = {
+    "type": ["boolean", "string"],
+    "description": "true (default): wait for the screen, then a picture; "
+                   "\"small\": a small one; \"changed\": only the part "
+                   "that changed; false: text only.",
+}
+HOLD_PROP = {"type": "number",
+             "description": "ms to hold before releasing (default 15 for "
+                            "clicks, 30 for keys; longer for games)."}
+
+
 TOOLS = [
     {
         "name": "look",
-        "description": "Screenshot of the screen (or of a region of the "
-                       "last picture, given in that picture's pixels). "
+        "description": "Screenshot of the whole screen, or of a region of "
+                       "the last picture (given in that picture's pixels) "
+                       "to zoom in. look() with no region always zooms "
+                       "back out to the whole screen; pictures after "
+                       "actions keep the current zoom. "
                        "Returns the picture and the focused window. With "
                        "marks, numbers every element on the picture and "
                        "lists the numbers. With small, the picture is "
@@ -1729,6 +2721,17 @@ TOOLS = [
                                    "for a 16:9 screen); works together "
                                    "with marks and region (default false).",
                 },
+                "window": {
+                    "type": "boolean",
+                    "description": "when true, shows only the focused "
+                                   "window, at full detail.",
+                },
+                "wait_change_ms": {
+                    "type": "number",
+                    "description": "first wait up to this many ms for the "
+                                   "screen to change (a download, a "
+                                   "reply, an opponent's move), then look.",
+                },
             },
         },
     },
@@ -1744,30 +2747,20 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "id": {"type": "integer", "description": "window id"},
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "look_after": LOOK_AFTER_PROP,
             },
             "required": ["id"],
         },
     },
     {
         "name": "open_app",
-        "description": "Start a program detached, e.g. \"firefox\".",
+        "description": "Start a program detached, e.g. \"firefox\". Returns once its window appears (the reply names it), at most 6 s.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string",
                             "description": "program to run"},
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "look_after": LOOK_AFTER_PROP,
             },
             "required": ["command"],
         },
@@ -1789,12 +2782,9 @@ TOOLS = [
     },
     {
         "name": "click",
-        "description": "Click one or more points in order, gliding between "
-                       "them, or one element by name or by mark number "
-                       "from the last look(marks=True). With look_after "
-                       "(the default), waits for the screen to settle and "
-                       "returns the same kind of picture as look(), with "
-                       "the same region as the last picture.",
+        "description": "Click one or more points in order, gliding between them, or "
+                       "one element by name or by mark number from the last "
+                       "look(marks=True). Returns a picture (see look_after).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1830,12 +2820,8 @@ TOOLS = [
                     "description": "clicks per point; 2 is a double-click "
                                    "(default 1).",
                 },
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "hold_ms": HOLD_PROP,
+                "look_after": LOOK_AFTER_PROP,
             },
         },
     },
@@ -1858,12 +2844,9 @@ TOOLS = [
     },
     {
         "name": "drag",
-        "description": "Press a button at one pixel of the last picture, "
-                       "glide to another pixel and release it. The glide "
-                       "follows the current speed. With look_after (the "
-                       "default), waits for the screen to settle and "
-                       "returns the same kind of picture as look(), with "
-                       "the same region as the last picture.",
+        "description": "Press a button at one pixel of the last picture, glide to "
+                       "another pixel and release it. The glide follows the current "
+                       "speed. Returns a picture (see look_after).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1893,24 +2876,16 @@ TOOLS = [
                     "description": "which button to drag with "
                                    "(default left).",
                 },
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "look_after": LOOK_AFTER_PROP,
             },
             "required": ["x1", "y1", "x2", "y2"],
         },
     },
     {
         "name": "scroll",
-        "description": "Move the pointer to a pixel of the last picture "
-                       "and scroll there: a positive amount scrolls down, "
-                       "a negative amount up, in wheel notches. With "
-                       "look_after (the default), waits for the screen to "
-                       "settle and returns the same kind of picture as "
-                       "look(), with the same region as the last picture.",
+        "description": "Move the pointer to a pixel of the last picture and scroll "
+                       "there: a positive amount scrolls down, a negative amount up,"
+                       " in wheel notches. Returns a picture (see look_after).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1929,12 +2904,7 @@ TOOLS = [
                     "description": "wheel notches; positive scrolls down, "
                                    "negative scrolls up.",
                 },
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "look_after": LOOK_AFTER_PROP,
             },
             "required": ["x", "y", "amount"],
         },
@@ -1961,10 +2931,9 @@ TOOLS = [
     },
     {
         "name": "type_text",
-        "description": "Type text with the keyboard. Newlines in the text "
-                       "press Return between the lines. With look_after "
-                       "(the default), waits for the screen to settle and "
-                       "returns the same kind of picture as look().",
+        "description": "Type text with the keyboard. Newlines in the text press "
+                       "Return between the lines. Returns a picture (see "
+                       "look_after).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1972,23 +2941,16 @@ TOOLS = [
                     "type": "string",
                     "description": "the text to type.",
                 },
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "look_after": LOOK_AFTER_PROP,
             },
             "required": ["text"],
         },
     },
     {
         "name": "press",
-        "description": "Press a key or a modifier combo, e.g. \"Return\", "
-                       "\"ctrl+l\" or \"ctrl+shift+s\". Known modifiers: "
-                       "ctrl, shift, alt, super. With look_after (the "
-                       "default), waits for the screen to settle and "
-                       "returns the same kind of picture as look().",
+        "description": "Press a key or a modifier combo, e.g. \"Return\", \"ctrl+l\" or "
+                       "\"ctrl+shift+s\". Known modifiers: ctrl, shift, alt, super. "
+                       "Returns a picture (see look_after).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1997,20 +2959,520 @@ TOOLS = [
                     "description": "a key or modifier combo, joined with "
                                    "\"+\", e.g. \"ctrl+shift+s\".",
                 },
-                "look_after": {
-                    "type": "boolean",
-                    "description": "when true (the default), waits for the "
-                                   "screen to settle, then returns a "
-                                   "picture of the same region.",
-                },
+                "hold_ms": HOLD_PROP,
+                "look_after": LOOK_AFTER_PROP,
             },
             "required": ["keys"],
         },
     },
+    {
+        "name": "run_actions",
+        "description": "Actions run in order; {\"tool\": \"wait\", \"args\": {\"ms\": 2000, \"until_change\": true}} waits (ending early once the screen changed when until_change is set). Run several actions in ONE call, in order, then "
+                       "return one picture. Use it whenever you already "
+                       "know the next steps, e.g. every safe click at once. "
+                       "All coordinates refer to the picture you have now. "
+                       "Stops at the first action that fails and says which. "
+                       "Between actions it waits for the screen only where "
+                       "needed (after a click, open_app, focus, Return or a "
+                       "key combo, or when the kind of action changes); add "
+                       "\"settle\": true or false to an action to choose.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "actions": {
+                    "type": "array",
+                    "description": "list of {\"tool\": NAME, \"args\": {...}}; "
+                                   "NAME is click, move, drag, scroll, "
+                                   "type_text, press, focus or open_app, and "
+                                   "args are that tool's arguments. "
+                                   "Example: [{\"tool\": \"click\", \"args\": "
+                                   "{\"points\": [[120, 80]]}}, {\"tool\": "
+                                   "\"type_text\", \"args\": {\"text\": \"hi\"}}]",
+                    "items": {"type": "object"},
+                },
+                "look_after": LOOK_AFTER_PROP,
+            },
+            "required": ["actions"],
+        },
+    },
+    {
+        "name": "run_code",
+        "description": "Run a short Python program that looks, decides and "
+                       "acts in a loop, for repetitive work (many clicks, "
+                       "reading a grid, retrying until something appears). "
+                       "It runs in a sandbox with an `api` object; inside "
+                       "it, coordinates are SCREEN pixels. Functions: "
+                       "api.grab(region=[x, y, w, h]) -> {'image': Pillow "
+                       "image, 'x', 'y', 'w', 'h'}; api.click(points=[[x, y]], "
+                       "button='left'); api.move(x=, y=); api.drag(x1=, y1=, "
+                       "x2=, y2=); api.scroll(x=, y=, amount=); "
+                       "api.type_text(text=); api.press(keys='ctrl+s'); "
+                       "api.windows(); api.focus(id=); api.elements(); "
+                       "api.settle() (wait for the screen to settle); "
+                       "api.wait(ms=). A failed call raises SandboxError. "
+                       "print() what you want to read back (first 4000 "
+                       "characters). api.grab pictures are exact pixels "
+                       "(lossless). No network, no files outside its work "
+                       "folder. The user can stop it at any time. After "
+                       "the program it returns a picture like look() "
+                       "(look_after=false to skip it). Save a program that "
+                       "works with save_as=NAME (start it with a # comment "
+                       "saying what it does, and read inputs from the "
+                       "`args` dict), then run it later with skill=NAME and "
+                       "args={...} instead of writing it again; skills can "
+                       "import each other. Pass "
+                       "`window` (an id from windows()) to focus it first; "
+                       "if focus moves to another window while the "
+                       "program runs, the program is stopped so keys "
+                       "never land in the wrong app.\n"
+                       "Example:\n"
+                       "g = api.grab(region=[100, 100, 400, 300])\n"
+                       "img = g['image']\n"
+                       "print(img.getpixel((10, 10)))\n"
+                       "api.click(points=[[g['x'] + 10, g['y'] + 10]])",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string",
+                         "description": "the Python program."},
+                "window": {"type": "integer",
+                           "description": "window id to focus before "
+                                          "the program starts."},
+                "timeout_s": {"type": "number",
+                              "description": "wall-clock limit in seconds "
+                                             "(default 60, at most 600)."},
+                "save_as": {"type": "string",
+                            "description": "save the program as a skill "
+                                           "with this name (a-z, 0-9, _) "
+                                           "when it runs without error."},
+                "skill": {"type": "string",
+                          "description": "run a saved skill instead of "
+                                         "code."},
+                "args": {"type": "object",
+                         "description": "inputs for the program, readable "
+                                        "inside it as the dict `args`."},
+                "look_after": LOOK_AFTER_PROP,
+            },
+        },
+    },
 ]
 
+BATCH_TOOLS = ("click", "move", "drag", "scroll", "type_text", "press",
+               "focus", "open_app", "wait")
+LOOK_AFTER_TOOLS = ("click", "drag", "scroll", "type_text", "press",
+                    "focus", "open_app")
+
+
+def scale_note(ctx, rect, pic_w):
+    """One line on where the picture sits on the screen and its scale."""
+    screen = ctx.get("screen")
+    sw = getattr(screen, "width", None)
+    sh = getattr(screen, "height", None)
+    scale = rect[2] / float(pic_w or 1)
+    where = ("the whole %dx%d screen" % (sw, sh)
+             if sw and tuple(rect) == (0, 0, sw, sh)
+             else "screen x %d-%d, y %d-%d" % (rect[0], rect[0] + rect[2],
+                                               rect[1], rect[1] + rect[3]))
+    return "Picture shows %s; 1 picture px = %s screen px." % (
+        where, ("%.2f" % scale).rstrip("0").rstrip("."))
+
+
+def _text_of(result):
+    return "\n".join(c.get("text", "") for c in result.get("content", [])
+                     if c.get("type") == "text")
+
+
+def _settle_after(action, nxt):
+    """Should run_actions wait for the screen after `action`, before `nxt`?
+
+    An explicit "settle": true/false on the action wins. Otherwise it waits
+    after open_app, focus, Return/Escape/Tab and key combos (a launcher, a
+    menu or a page opens), when the next action is of another kind (type
+    after a click), and between clicks or drags (the first may open a menu).
+    It does not wait between plain key presses, between typed texts, between
+    scrolls, or after a move."""
+    if "settle" in action:
+        return bool(action["settle"])
+    tool = action["tool"]
+    if tool in ("move", "wait"):
+        return False
+    if tool in ("open_app", "focus", "click", "drag"):
+        return True
+    if tool == "press":
+        keys = str((action.get("args") or {}).get("keys", "")).lower()
+        if "+" in keys or keys in ("return", "enter", "kp_enter", "escape",
+                                   "esc", "tab"):
+            return True
+    return nxt.get("tool") != tool
+
+
+def batch_wait(args, ctx):
+    """run_actions' wait: {"ms": N} sleeps N ms; with "until_change": true it
+    ends early once the screen changed and settled."""
+    wait_ms = args.get("ms", 500)
+    if isinstance(wait_ms, bool) or not isinstance(wait_ms, (int, float)) or \
+            not 0 <= wait_ms <= 30000:
+        return err_result("wait: ms must be a number from 0 to 30000.")
+    if args.get("until_change"):
+        settle_begin(ctx)
+        changed = settle(ctx, wait_s=wait_ms / 1000.0)
+        return {"content": [{"type": "text", "text":
+                             "changed." if changed else "nothing changed."}]}
+    end = time.monotonic() + wait_ms / 1000.0
+    while time.monotonic() < end and not ctx.get("stopped"):
+        time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+    return {"content": [{"type": "text", "text": "waited."}]}
+
+
+def tool_run_actions(args, ctx):
+    """run_actions(actions, look_after=True): several actions, one picture."""
+    actions = args.get("actions")
+    if not isinstance(actions, list) or not actions:
+        return err_result('actions must be a non-empty list of '
+                          '{"tool": NAME, "args": {...}}.')
+    if len(actions) > 100:
+        return err_result("at most 100 actions per call.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
+    for i, action in enumerate(actions, 1):  # check them all before acting
+        if not isinstance(action, dict) or action.get("tool") not in BATCH_TOOLS:
+            return err_result("action %d: tool must be one of %s; nothing ran."
+                              % (i, ", ".join(BATCH_TOOLS)))
+        if not isinstance(action.get("args") or {}, dict):
+            return err_result("action %d: args must be an object; nothing ran."
+                              % i)
+        if "settle" in action and not isinstance(action["settle"], bool):
+            return err_result("action %d: settle must be true or false; "
+                              "nothing ran." % i)
+    failure = None
+    for i, action in enumerate(actions, 1):
+        if ctx.get("stopped"):
+            return err_result(STOP_MESSAGE)
+        last = i == len(actions)
+        wait = (look_after and not ctx.get("stopped")) if last else \
+            _settle_after(action, actions[i])
+        sub = dict(action.get("args") or {})
+        if action["tool"] in LOOK_AFTER_TOOLS:
+            sub["look_after"] = False
+        cue_key(ctx, action["tool"], sub)
+        if wait:
+            settle_begin(ctx)
+        else:
+            ctx.pop("_nav", None)
+        func = batch_wait if action["tool"] == "wait" else \
+            TOOL_FUNCS[action["tool"]]
+        result = func(sub, ctx)
+        if result.get("isError"):
+            failure = "action %d of %d (%s) failed: %s" % (
+                i, len(actions), action["tool"], _text_of(result))
+            break
+        if wait and not last:
+            settle(ctx)  # a launcher or menu opens before the next key
+            if action["tool"] == "open_app":
+                note_focus(ctx)
+    done = i - 1 if failure else len(actions)
+    text = failure or "ran %d actions." % done
+    if failure and done:
+        text += " The %d before it ran." % done
+    if not look_after or ctx.get("stopped"):
+        return err_result(text) if failure else \
+            {"content": [{"type": "text", "text": text}]}
+    if failure:
+        settle(ctx)
+        picture = tool_look({"small": look_after == "small"}, ctx)
+    else:
+        picture = finish(ctx, look_after, text)
+    if picture.get("content") and picture["content"][0].get("type") == "image":
+        picture["content"].insert(0, {"type": "text", "text": text})
+    if failure:
+        picture["isError"] = True
+    return picture
+
+
+RUN_CODE_NAMES = ("grab", "click", "move", "drag", "scroll", "type_text",
+                  "press", "windows", "focus", "elements", "settle", "wait")
+RUN_CODE_DIR = os.path.join(os.environ["XDG_RUNTIME_DIR"], "qwen-hands-work") \
+    if os.path.isdir(os.environ.get("XDG_RUNTIME_DIR") or "/nonexistent") \
+    else os.path.join(os.path.expanduser("~"), ".local", "share",
+                      "qwen-hands", "work")  # RAM when there is a runtime dir
+
+
+SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".local", "share",
+                          "qwen-hands", "skills")
+SKILL_NAME_RE = r"[a-z0-9_]{1,40}"
+
+
+def list_skills():
+    """[(name, first comment line)] of the saved run_code skills."""
+    import re
+    out = []
+    try:
+        names = sorted(os.listdir(SKILLS_DIR))
+    except OSError:
+        return out
+    for fname in names:
+        name = fname[:-3]
+        if not fname.endswith(".py") or not re.fullmatch(SKILL_NAME_RE, name):
+            continue
+        about = ""
+        try:
+            with open(os.path.join(SKILLS_DIR, fname), encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        if line.lstrip().startswith("#"):
+                            about = line.strip().lstrip("#").strip()[:120]
+                        break
+        except (OSError, UnicodeDecodeError):
+            continue
+        out.append((name, about))
+    return out
+
+
+def skills_text():
+    skills = list_skills()
+    if not skills:
+        return "No skills are saved yet."
+    return "Saved skills: " + "; ".join(
+        "%s (%s)" % (n, a) if a else n for n, a in skills) + "."
+
+
+def tools_for_list():
+    """TOOLS, with the saved skills named in run_code's description."""
+    tools = []
+    for tool in TOOLS:
+        if tool["name"] == "run_code":
+            tool = dict(tool)
+            tool["description"] += "\n" + skills_text()
+        tools.append(tool)
+    return tools
+
+
+def tool_run_code(args, ctx):
+    """run_code(code | skill, args, save_as, window, timeout_s, look_after):
+    a sandboxed program with an `api`."""
+    import re
+    try:
+        import qh_sandbox
+    except ImportError:
+        return err_result("run_code needs qh_sandbox.py next to qwen_hands.py.")
+    code = args.get("code")
+    skill = args.get("skill")
+    save_as = args.get("save_as")
+    inputs = args.get("args", {})
+    if skill is not None:
+        if code is not None:
+            return err_result("give code or skill, not both.")
+        if not isinstance(skill, str) or not re.fullmatch(SKILL_NAME_RE, skill):
+            return err_result("skill must be a saved skill's name. "
+                              + skills_text())
+        try:
+            with open(os.path.join(SKILLS_DIR, skill + ".py"),
+                      encoding="utf-8") as f:
+                code = f.read()
+        except OSError:
+            return err_result("no skill named %r. %s" % (skill, skills_text()))
+    if not isinstance(code, str) or not code.strip():
+        return err_result("code must be a non-empty string of Python.")
+    if len(code) > 20000:
+        return err_result("code is too long (at most 20000 characters).")
+    if save_as is not None and (not isinstance(save_as, str) or
+                                not re.fullmatch(SKILL_NAME_RE, save_as)):
+        return err_result("save_as must be 1-40 characters of a-z, 0-9 or _.")
+    if not isinstance(inputs, dict):
+        return err_result("args must be an object.")
+    try:
+        args_line = "args = __import__('json').loads(%r)\n" % json.dumps(inputs)
+    except (TypeError, ValueError):
+        return err_result("args must be plain JSON values.")
+    timeout_s = args.get("timeout_s", 60)
+    if not isinstance(timeout_s, (int, float)) or not 1 <= timeout_s <= 600:
+        return err_result("timeout_s must be a number from 1 to 600.")
+    look_after = look_after_arg(args)
+    if look_after is None:
+        return err_result(LOOK_AFTER_ERROR)
+    window = args.get("window")
+    if window is not None:
+        if not isinstance(window, int) or isinstance(window, bool):
+            return err_result("window must be a window id from windows().")
+        r = tool_focus({"id": window, "look_after": False}, ctx)
+        if r.get("isError"):
+            return r
+    fake = ctx["fake"]
+    screen = ctx["screen"]
+    map_ = ctx["map"]
+    screen.ensure()
+    saved = (map_.rect, map_.img_w, map_.img_h)
+    start_win = focused_window(ctx, fresh=True) or {}
+    guard = {"moved": None}
+    os.makedirs(RUN_CODE_DIR, exist_ok=True)
+
+    def check_focus():
+        """Stop the program if focus left the window it started in."""
+        if guard["moved"]:
+            raise RuntimeError(guard["moved"])
+        now = focused_window(ctx) or {}
+        if now.get("id") != start_win.get("id"):
+            now = focused_window(ctx, fresh=True) or {}  # not a stale event
+        same_app = now.get("id") is not None and (
+            (now.get("pid") and now.get("pid") == start_win.get("pid")) or
+            (now.get("app_id") and now.get("app_id") == start_win.get("app_id")))
+        if same_app:  # a dialog of the program's own app: follow it
+            start_win.clear()
+            start_win.update(now)
+        elif now.get("id") != start_win.get("id"):
+            guard["moved"] = ("focus moved from %r to %r; program stopped so "
+                              "its input does not land in the wrong window. "
+                              "Focus the right window and run it again."
+                              % (start_win.get("title"), now.get("title")))
+            raise RuntimeError(guard["moved"])
+
+    def screen_map():  # picture coordinates == screen pixels inside run_code
+        map_.rect = (0, 0, screen.width, screen.height)
+        map_.img_w, map_.img_h = screen.width, screen.height
+
+    def handler(name, a):
+        screen_map()
+        if name == "wait":
+            time.sleep(min(max(float(a.get("ms", 100)), 0), 10000) / 1000.0)
+            return None
+        if name == "settle":
+            settle(ctx)
+            return None
+        if name == "grab":
+            region = a.get("region") or [0, 0, screen.width, screen.height]
+            if not (isinstance(region, list) and len(region) == 4 and
+                    all(isinstance(v, (int, float)) for v in region)):
+                raise ValueError("region must be [x, y, w, h] in screen pixels")
+            x, y, w, h = [int(round(v)) for v in region]
+            x, y = max(0, x), max(0, y)
+            w, h = min(w, screen.width - x), min(h, screen.height - y)
+            if w < 1 or h < 1:
+                raise ValueError("region is outside the screen")
+            raw = capture(ctx, x, y, w, h)
+            # lossless: the raw capture goes through the shared work folder
+            ext = ".ppm" if raw[:2] == b"P6" else ".png"
+            with open(os.path.join(RUN_CODE_DIR, ".grab" + ext), "wb") as f:
+                f.write(raw)
+            return {"image_path": "/work/.grab" + ext,
+                    "x": x, "y": y, "w": w, "h": h}
+        if name in ("click", "drag", "scroll", "type_text", "press"):
+            check_focus()
+        sub = dict(a)
+        if name in LOOK_AFTER_TOOLS:
+            sub["look_after"] = False
+        cue_key(ctx, name, sub)
+        ctx.pop("_nav", None)
+        result = TOOL_FUNCS[name](sub, ctx)
+        if name == "focus" and not result.get("isError"):
+            start_win.clear()
+            start_win.update(focused_window(ctx, fresh=True) or {})
+        if result.get("isError"):
+            raise RuntimeError(_text_of(result))
+        return _text_of(result)
+
+    ctx["_in_code"] = True
+    try:
+        res = qh_sandbox.run(args_line + code, handler, RUN_CODE_NAMES,
+                             RUN_CODE_DIR, timeout_s=float(timeout_s),
+                             stopped=lambda: bool(ctx.get("stopped") or
+                                                  guard["moved"]),
+                             skills=SKILLS_DIR)
+    finally:
+        ctx.pop("_in_code", None)
+        map_.rect, map_.img_w, map_.img_h = saved
+    note_focus(ctx)
+    text = "run_code: %s in %.1f s, %d api calls.\n%s" % (
+        res["reason"], res["seconds"], res["calls"], res["output"])
+    if guard["moved"]:
+        text = guard["moved"] + "\n" + text
+    if save_as and res["ok"]:
+        try:
+            os.makedirs(SKILLS_DIR, exist_ok=True)
+            path = os.path.join(SKILLS_DIR, save_as + ".py")
+            replaced = os.path.exists(path)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(code.rstrip() + "\n")
+            text += "\n%s skill %r: run it with skill=%r." % (
+                "Replaced the old" if replaced else "Saved as", save_as,
+                save_as)
+        except OSError as e:
+            text += "\nCould not save the skill (%s)." % e
+    elif save_as:
+        text += "\nNot saved as a skill: the program did not finish cleanly."
+    text = text.rstrip()
+    if not look_after or ctx.get("stopped"):
+        return {"content": [{"type": "text", "text": text}],
+                "isError": not res["ok"]}
+    settle(ctx)
+    picture = tool_look({"small": look_after == "small"}, ctx)
+    if picture.get("isError"):
+        return {"content": [{"type": "text", "text": text}],
+                "isError": not res["ok"]}
+    picture["content"].insert(0, {"type": "text", "text": text})
+    picture["isError"] = not res["ok"]
+    return picture
+
+
+def focused_window_rect(ctx):
+    """(screen rect of the focused window, None) or (None, error text)."""
+    win = focused_window(ctx, fresh=True)
+    if not win:
+        return None, "no window has the focus."
+    size = (win.get("layout") or {}).get("window_size")
+    if not (isinstance(size, (list, tuple)) and len(size) == 2):
+        return None, "the focused window's size is unknown; use region."
+    ox, oy, error = window_origin(ctx, win)
+    if error:
+        return None, error
+    screen = ctx["screen"]
+    x0, y0 = max(0, int(ox)), max(0, int(oy))
+    x1 = min(screen.width, int(ox + size[0]))
+    y1 = min(screen.height, int(oy + size[1]))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None, "the focused window is not on the screen."
+    return (x0, y0, x1 - x0, y1 - y0), None
+
+
+def tool_look_screen(args, ctx):
+    """The look tool: with no region it shows the whole screen again (a
+    zoomed region is never sticky). The picture after an action uses
+    tool_look directly and keeps the current region."""
+    map_ = ctx["map"]
+    before = (map_.rect, map_.img_w, map_.img_h)
+    window = args.get("window", False)
+    if not isinstance(window, bool):
+        return err_result("window must be true or false.")
+    wait_ms = args.get("wait_change_ms")
+    if wait_ms is not None and (isinstance(wait_ms, bool) or
+                                not isinstance(wait_ms, (int, float)) or
+                                not 0 < wait_ms <= 30000):
+        return err_result("wait_change_ms must be a number from 1 to 30000.")
+    note = None
+    if wait_ms is not None and not ctx.get("stopped"):
+        settle_begin(ctx)
+        start = time.monotonic()
+        changed = settle(ctx, wait_s=wait_ms / 1000.0)
+        note = ("The screen changed after %.1f s." % (time.monotonic() - start)
+                if changed else "Nothing changed in %d ms." % wait_ms)
+    ctx.pop("_auto_crop", None)
+    if window and not ctx.get("stopped"):
+        rect, error = focused_window_rect(ctx)
+        if error:
+            return err_result(error)
+        ctx["_look_rect"] = rect
+    elif args.get("region") is None and not ctx.get("stopped"):
+        map_.refresh_default()
+    result = tool_look(args, ctx)
+    if note and not result.get("isError"):
+        result["content"][-1]["text"] = note + " " + result["content"][-1]["text"]
+    if result.get("isError"):  # nothing was seen: keep the old map
+        map_.rect, map_.img_w, map_.img_h = before
+    return result
+
+
 TOOL_FUNCS = {
-    "look": tool_look,
+    "look": tool_look_screen,
     "windows": tool_windows,
     "focus": tool_focus,
     "open_app": tool_open_app,
@@ -2022,6 +3484,8 @@ TOOL_FUNCS = {
     "set_speed": tool_set_speed,
     "type_text": tool_type_text,
     "press": tool_press,
+    "run_actions": tool_run_actions,
+    "run_code": tool_run_code,
 }
 
 
@@ -2032,6 +3496,91 @@ TOOL_FUNCS = {
 STOP_WINDOW_S = 0.5       # double-Escape / mouse-move window (SPEC)
 STOP_MOVE_COUNTS = 80     # total mouse movement within the window (SPEC)
 WATCHER_RESCAN_S = 2.0    # how often to look for newly plugged devices
+STOP_REARM_QUIET_S = 3.0  # Enter re-arms only once the AI has been refused nothing this long
+STOP_ON_KEYS = os.environ.get("QWEN_HANDS_STOP_ON_KEYS", "1") != "0"
+
+
+class StopLatch:
+    """The user-takeover rules, fed with input events by the watcher
+    thread (and by tests, with their own clock and `active`).
+
+    While the bubble is up (a task is under way), mouse movement over
+    STOP_MOVE_COUNTS within STOP_WINDOW_S or Escape twice stops it. While a
+    tool is running, so does a key, a mouse button, the wheel or a touch
+    (QWEN_HANDS_STOP_ON_KEYS=0 leaves keys out). Typing a message to the
+    model between its actions does not stop it, and while it is idle
+    nothing latches, so your own clicks never block the next task. Enter clears a
+    stop, but only once no tool has been refused for STOP_REARM_QUIET_S:
+    a model still retrying after the stop cannot be re-armed by an Enter
+    you press in another window."""
+
+    def __init__(self, ctx, active=None, clock=time.monotonic, on_stop=None,
+                 busy=None):
+        self.ctx = ctx
+        self.active = active or ai_active      # the bubble is up
+        self.busy = busy or active or tool_running  # a tool is running
+        self.clock = clock
+        self.on_stop = on_stop or (lambda: cue_stopped(ctx))
+        self.moves = []
+        self.last_esc = None
+
+    def stop(self):
+        if not self.ctx.get("stopped"):
+            self.ctx["stopped"] = True
+            self.ctx["stopped_at"] = self.clock()
+            self.on_stop()
+
+    def on_input(self):
+        """A key, button, wheel or touch from the user."""
+        if self.busy():
+            self.stop()
+
+    def on_key(self, name):
+        now = self.clock()
+        if name == "enter":
+            if self.ctx.get("stopped"):
+                quiet_since = max(self.ctx.get("stopped_at", 0),
+                                  self.ctx.get("refused_at", 0))
+                if now - quiet_since >= STOP_REARM_QUIET_S:
+                    self.ctx["stopped"] = False
+                return
+        if name == "esc":
+            if self.last_esc is not None and now - self.last_esc <= STOP_WINDOW_S:
+                self.last_esc = None
+                if self.active():
+                    self.stop()
+                return
+            self.last_esc = now
+        if STOP_ON_KEYS:
+            self.on_input()
+
+    def on_move(self, amount):
+        now = self.clock()
+        self.moves = [(t, c) for (t, c) in self.moves if now - t <= STOP_WINDOW_S]
+        self.moves.append((now, abs(amount)))
+        if sum(c for (_, c) in self.moves) > STOP_MOVE_COUNTS and self.active():
+            self.stop()
+
+
+def tool_running():
+    return _cue["running"] > 0
+
+
+def ai_active():
+    """True while a tool runs or the bubble is up (the AI is driving)."""
+    return _cue["running"] > 0 or \
+        (_cue["last"] and time.monotonic() - _cue["last"] < CUE_IDLE_S)
+
+
+def watcher_ready(ctx, wait_s=1.5):
+    """True once the stop watcher watches at least one real device. Real
+    mode refuses to act without it (QWEN_HANDS_ALLOW_NO_STOP=1 allows)."""
+    if ctx.get("fake") is not None or os.environ.get("QWEN_HANDS_ALLOW_NO_STOP"):
+        return True
+    end = time.monotonic() + wait_s
+    while not ctx.get("watching") and time.monotonic() < end:
+        time.sleep(0.05)
+    return bool(ctx.get("watching"))
 
 
 def start_evdev_watcher(ctx):
@@ -2046,31 +3595,27 @@ def start_evdev_watcher(ctx):
 
 
 def _evdev_watcher(ctx):
-    """Watch real input devices; flip ctx["stopped"] on user takeover.
+    """Watch real input devices and feed a StopLatch.
 
-    Stop: Escape pressed twice within 0.5 s, or a real mouse moving more
-    than 80 counts in total within 0.5 s. Clear: Enter pressed. The
-    thread only looks at Escape, Enter and mouse movement; it never
-    stores or logs other keys (REL_WHEEL and friends are ignored).
+    The thread only reads which kind of event arrived (a key, a button,
+    movement, the wheel, a touch); it never stores or logs which keys.
+    ctx["watching"] is True while at least one device is watched.
     """
     try:
         import evdev
     except ImportError:
-        sys.stderr.write("qwen-hands: the evdev package is not installed; "
-                         "the stop watcher is not running\n")
-        sys.stderr.flush()
+        log("the evdev package is not installed; the stop watcher is not "
+            "running, so acting tools refuse to work")
         return
+    ec = evdev.ecodes
+    latch = StopLatch(ctx)
     devices = {}     # path -> open InputDevice
     failed = set()   # paths we may not open: logged once, never retried
-    last_esc = None  # time of the last Escape press
-    moves = []       # (monotonic time, |dx| + |dy|) in the rolling window
     next_scan = 0.0
-
-    def note(msg):
-        sys.stderr.write("qwen-hands: %s\n" % msg)
-        sys.stderr.flush()
-
     sel = selectors.DefaultSelector()
+    wheels = {getattr(ec, n) for n in ("REL_WHEEL", "REL_HWHEEL",
+                                       "REL_WHEEL_HI_RES", "REL_HWHEEL_HI_RES")
+              if hasattr(ec, n)}
 
     def drop(dev):
         try:
@@ -2082,6 +3627,7 @@ def _evdev_watcher(ctx):
             dev.close()
         except OSError:
             pass
+        ctx["watching"] = bool(devices)
 
     while True:
         try:
@@ -2096,8 +3642,7 @@ def _evdev_watcher(ctx):
                         dev = evdev.InputDevice(path)
                     except OSError:
                         failed.add(path)
-                        note("cannot open %s for watching; skipping it"
-                             % path)
+                        log("cannot open %s for watching; skipping it" % path)
                         continue
                     try:
                         if dev.name == "qwen-hands":
@@ -2114,13 +3659,11 @@ def _evdev_watcher(ctx):
                             dev.close()
                         except OSError:
                             pass
+                ctx["watching"] = bool(devices)
             # block until an event or the next rescan is due
             timeout = max(0.0, next_scan - time.monotonic())
             for key, _mask in sel.select(timeout=timeout):
                 dev = key.data
-                now = time.monotonic()
-                moves = [(t, c) for (t, c) in moves
-                         if now - t <= STOP_WINDOW_S]
                 try:
                     events = dev.read()
                 except OSError:
@@ -2129,32 +3672,22 @@ def _evdev_watcher(ctx):
                     drop(dev)
                     continue
                 for ev in events:
-                    if ev.type == evdev.ecodes.EV_KEY and \
-                            ev.code == evdev.ecodes.KEY_ESC:
-                        if ev.value == 1:  # press (repeat: value 2)
-                            if last_esc is not None and \
-                                    now - last_esc <= STOP_WINDOW_S:
-                                ctx["stopped"] = True
-                                cue_stopped(ctx)
-                                last_esc = None  # a third press starts over
-                            else:
-                                last_esc = now
-                    elif ev.type == evdev.ecodes.EV_KEY and \
-                            ev.code == evdev.ecodes.KEY_ENTER:
-                        if ev.value == 1 and ctx["stopped"]:
-                            ctx["stopped"] = False
-                            cue(ctx, "idle")
-                    elif ev.type == evdev.ecodes.EV_REL and \
-                            ev.code in (evdev.ecodes.REL_X,
-                                        evdev.ecodes.REL_Y):
-                        # Only mouse movement counts; wheels etc. are
-                        # ignored on purpose (SPEC: the thread only
-                        # looks at Escape, Enter and movement).
-                        moves.append((now, abs(ev.value)))
-                        total = sum(c for (_, c) in moves)
-                        if total > STOP_MOVE_COUNTS and not ctx["stopped"]:
-                            ctx["stopped"] = True
-                            cue_stopped(ctx)
+                    if ev.type == ec.EV_KEY:
+                        if ev.value != 1:  # releases and repeats
+                            continue
+                        if ev.code == ec.KEY_ESC:
+                            latch.on_key("esc")
+                        elif ev.code in (ec.KEY_ENTER, ec.KEY_KPENTER):
+                            latch.on_key("enter")
+                        elif ev.code >= 0x100:  # buttons: mouse, touch, pad
+                            latch.on_input()
+                        else:
+                            latch.on_key("other")
+                    elif ev.type == ec.EV_REL:
+                        if ev.code in (ec.REL_X, ec.REL_Y):
+                            latch.on_move(ev.value)
+                        elif ev.code in wheels:
+                            latch.on_input()
         except Exception as e:  # a device error must never kill the watcher
             log("stop watcher error: %r" % e)
             time.sleep(WATCHER_RESCAN_S)  # pace a persistently failing loop
@@ -2166,7 +3699,7 @@ def _evdev_watcher(ctx):
 
 CUE_IDLE_S = float(os.environ.get("QWEN_HANDS_CUE_IDLE", "30"))  # stays up through reasoning; hides this long after the last action
 ACTING_TOOLS = {"move", "click", "drag", "scroll", "type_text", "press",
-                "open_app", "focus"}
+                "open_app", "focus", "run_actions", "run_code"}
 _cue = {"state": None, "last": 0.0, "running": 0, "thread": None,
         "lock": threading.Lock()}
 
@@ -2186,12 +3719,67 @@ def cue(ctx, state):
             _cue["thread"].start()
             import atexit
             atexit.register(lambda: cue(ctx, "idle"))  # never leave it up
+    commands = [["noctalia", "msg", "plugin", "jdan/timeline:timeline",
+                 "all", "hands", state]]
+    # the green qwen-hands cursor while the AI drives, the user's own after
+    if state in ("busy", "idle") and shutil.which("qh-cursor"):
+        commands.append(["qh-cursor", "on" if state == "busy" else "off"])
+    for argv in commands:
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            threading.Thread(target=p.wait, daemon=True).start()  # no zombies
+        except OSError:
+            pass
+
+
+KEY_GLYPHS = {"up": "↑", "down": "↓", "left": "←", "right": "→",
+              "return": "⏎", "enter": "⏎", "backspace": "⌫", "escape": "Esc",
+              "esc": "Esc", "tab": "Tab", "space": "Space", "delete": "Del"}
+
+
+def action_label(name, args):
+    """Short text for the on-screen key caps, or None to show nothing."""
+    try:
+        if name == "press":
+            parts = str(args.get("keys", "")).split("+")
+            return "+".join(KEY_GLYPHS.get(p.lower(), p[:1].upper() + p[1:])
+                            for p in parts if p)
+        if name == "type_text":
+            text = str(args.get("text", "")).replace("\n", "⏎")
+            return "\u201c%s\u201d" % (text if len(text) <= 18 else text[:17] + "…")
+        if name == "click":
+            count = args.get("count", 1)
+            kind = {2: "double click", 3: "triple click"}.get(count, "click")
+            button = args.get("button", "left")
+            return kind if button == "left" else "%s %s" % (button, kind)
+        if name == "scroll":
+            amount = args.get("amount", args.get("notches", 0)) or 0
+            return "scroll " + ("↑" if amount > 0 else "↓")
+        if name in ("drag", "open_app"):
+            return name.replace("_", " ")
+    except (AttributeError, TypeError):
+        pass
+    return None
+
+
+def cue_key(ctx, name, args):
+    """Show the action just sent as a key cap in the bubble (real mode)."""
+    ctx["_acts"] = ctx.get("_acts", 0) + 1
+    if ctx.get("fake") or os.environ.get("QWEN_HANDS_NO_CUE"):
+        return
+    label = action_label(name, args if isinstance(args, dict) else {})
+    now = time.monotonic()
+    if not label or now - _cue.get("key_at", 0) < 0.05:
+        return  # a fast program: at most 20 caps a second
+    _cue["key_at"] = now
     try:
         p = subprocess.Popen(
             ["noctalia", "msg", "plugin", "jdan/timeline:timeline", "all",
-             "hands", state], stdin=subprocess.DEVNULL,
+             "hands-key", label], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        threading.Thread(target=p.wait, daemon=True).start()  # no zombies
+        threading.Thread(target=p.wait, daemon=True).start()
     except OSError:
         pass
 
@@ -2214,6 +3802,22 @@ def cue_stopped(ctx, force=False):
     if force or _cue["state"] == "busy":
         _cue["stopped_at"] = time.monotonic()
         cue(ctx, "idle")  # the user took over: the bubble goes away
+        on_stop_hook(ctx)
+
+
+def on_stop_hook(ctx):
+    """Run QWEN_HANDS_ON_STOP (a shell command) when the user takes over
+    while the AI was acting, e.g. to end a demo recording. Real mode only."""
+    command = os.environ.get("QWEN_HANDS_ON_STOP")
+    if not command or ctx.get("fake"):
+        return
+    try:
+        p = subprocess.Popen(["sh", "-c", command], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        threading.Thread(target=p.wait, daemon=True).start()
+    except OSError as e:
+        log("QWEN_HANDS_ON_STOP failed: %s" % e)
 
 
 def cue_action(ctx, starting):
@@ -2230,6 +3834,41 @@ def cue_action(ctx, starting):
 # protocol
 # --------------------------------------------------------------------------
 
+def start_capture_helper():
+    """The persistent screen-capture helper (capture/qh-capture), or None
+    when it is not built or QWEN_HANDS_CAPTURE=grim."""
+    if os.environ.get("QWEN_HANDS_CAPTURE") == "grim":
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not os.access(os.path.join(here, "capture", "qh-capture"), os.X_OK):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "qh_capture_client", os.path.join(here, "capture", "client.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        env = dict(os.environ)
+        name = primary_output_name()
+        if name:
+            env["QH_CAPTURE_OUTPUT"] = name  # the screen qwen-hands maps to
+        return CaptureAdapter(module.Capture(env=env))
+    except Exception as e:
+        log("capture helper unavailable (%s); using grim" % e)
+        return None
+
+
+class CaptureAdapter:
+    """Gives the helper's raw RGB frames the PPM shape grim returns."""
+
+    def __init__(self, cap):
+        self.cap = cap
+
+    def grab_ppm(self, x, y, w, h):
+        gw, gh, rgb = self.cap.grab(x, y, w, h)
+        return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
+
+
 def make_context(fake_path):
     fake = Fake(fake_path) if fake_path else None
     screen = Screen(fake)
@@ -2237,9 +3876,28 @@ def make_context(fake_path):
            "marks": [], "stopped": False}
     ctx["pointer"] = Pointer(ctx)
     ctx["pointer"].warm_up()
+    if fake is None:
+        name = desktop().name
+        if name == "niri":
+            ctx["niri_watch"] = NiriWatch().start()
+        if name in ("niri", "sway", "hyprland", "generic"):  # wlr-screencopy
+            ctx["capture"] = start_capture_helper()
     ctx["speed"] = resolve_speed()  # read the speed once at server start
     ctx["_speed_mtime"] = speed_file_mtime(SPEED_FILE)
     return ctx
+
+
+SERVER_INSTRUCTIONS = (
+    "qwen-hands drives the user's real mouse and keyboard. Each model turn "
+    "is slow, so plan several steps per turn: put a known sequence (open "
+    "the launcher, type, press Return, click) in one run_actions call, and "
+    "use run_code for loops or for anything mechanical that needs no "
+    "judgment between steps (pass window= so input cannot land in another "
+    "window). Save a program you will reuse with run_code(save_as=NAME) and "
+    "call it later with run_code(skill=NAME, args={...}). Look only at the "
+    "region you need, and use look_after=\"small\" or false when a full "
+    "picture is not needed. The user stops you by moving the mouse or "
+    "pressing Esc twice.")
 
 
 def handle(msg, ctx):
@@ -2265,6 +3923,7 @@ def handle(msg, ctx):
             "protocolVersion": pv if isinstance(pv, str) else "2024-11-05",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
+            "instructions": SERVER_INSTRUCTIONS,
         }}
 
     if method == "notifications/initialized":
@@ -2283,7 +3942,7 @@ def handle(msg, ctx):
 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id,
-                "result": {"tools": TOOLS}} if is_request else None
+                "result": {"tools": tools_for_list()}} if is_request else None
 
     if method == "tools/call":
         if not is_request:
@@ -2295,6 +3954,7 @@ def handle(msg, ctx):
                 "unknown tool %r; known tools: %s." % (name, known))}
         if ctx.get("stopped") and name != "windows":
             # The user took over: every tool but `windows` refuses.
+            ctx["refused_at"] = time.monotonic()
             cue_stopped(ctx, force=True)
             return {"jsonrpc": "2.0", "id": msg_id,
                     "result": err_result(STOP_MESSAGE)}
@@ -2307,8 +3967,18 @@ def handle(msg, ctx):
                 "correct arguments.")}
         refresh_speed(ctx)  # pick up speed-file changes, once per call
         acting = name in ACTING_TOOLS
+        if acting and not watcher_ready(ctx):
+            return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+                "the stop watcher is not running (no input device can be "
+                "read), so the user could not stop you: refusing to act. "
+                "Tell the user to add themselves to the input group, or to "
+                "set QWEN_HANDS_ALLOW_NO_STOP=1.")}
         if acting:
             cue_action(ctx, True)
+            cue_key(ctx, name, arguments)
+            if name not in ("run_actions", "run_code", "move") and \
+                    look_after_arg(arguments):
+                settle_begin(ctx)  # so settle() knows what "no change" is
         try:
             result = TOOL_FUNCS[name](arguments, ctx)
         except Exception as e:  # never crash on bad input

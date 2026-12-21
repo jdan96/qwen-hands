@@ -167,7 +167,7 @@ class HandshakeTests(unittest.TestCase):
         self.assertEqual(names, ["look", "windows", "focus", "open_app",
                                  "move", "click", "elements", "drag",
                                  "scroll", "set_speed", "type_text",
-                                 "press"])
+                                 "press", "run_actions", "run_code"])
         for tool in resp["result"]["tools"]:
             self.assertIn("inputSchema", tool)
 
@@ -1267,8 +1267,9 @@ class KeyboardTests(unittest.TestCase):
                     result = s.call_tool("type_text", {"text": "hi",
                                                        "look_after": False})
                     self.assertFalse(result.get("isError"), result)
+                    flag = ["-d", delay] if delay != "0" else []  # wtype rejects -d 0
                     self.assertEqual(self.wtyes(s),
-                                     [["wtype", "-d", delay, "--", "hi"]])
+                                     [["wtype"] + flag + ["--", "hi"]])
                 finally:
                     s.close()
 
@@ -1504,13 +1505,17 @@ class KeyboardTests(unittest.TestCase):
         self.assertFalse(result.get("isError"), result)
         self.assertEqual(self.wtyes(), [["wtype", "-d", "3", "--", text]])
 
-    def test_type_text_very_long_text_is_one_chunk(self):
+    def test_type_text_very_long_text_goes_in_short_pieces(self):
+        # short wtype calls, so a stop lands between them
         text = "x" * 5000
         self.s.clear_actions()
         result = self.s.call_tool("type_text", {"text": text,
                                                 "look_after": False})
         self.assertFalse(result.get("isError"), result)
-        self.assertEqual(self.wtyes(), [["wtype", "-d", "3", "--", text]])
+        calls = self.wtyes()
+        self.assertTrue(all(c[:4] == ["wtype", "-d", "3", "--"] for c in calls))
+        self.assertEqual("".join(c[4] for c in calls), text)
+        self.assertTrue(all(len(c[4]) <= 20 for c in calls))
         self.assertEqual(result["content"][0]["text"],
                          "typed 5000 character(s).")
 

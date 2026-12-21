@@ -1,0 +1,321 @@
+"""Tests for the second review's fixes: window matching, settle with
+animations, the stop rules, mixed-layout typing, the focus guard, the
+changed-part crop and the sandbox output tail."""
+
+import io
+import os
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+import qh_sandbox
+import qwen_hands as q
+
+
+def png(arr):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class MatchWindowTests(unittest.TestCase):
+    def test_high_contrast_window_is_found(self):
+        # int16 squares overflowed on black/white pictures
+        import numpy as np
+        screen = np.zeros((360, 640, 3), dtype=np.uint8)
+        rng = np.random.default_rng(1)
+        win = (rng.integers(0, 2, (90, 160, 3)) * 255).astype(np.uint8)
+        screen[123:213, 301:461] = win
+        x, y = q._match_window(png(screen), png(win), np)
+        self.assertEqual((x, y), (301, 123))
+
+
+class FakeCapture:
+    """A screen whose tiles change on a timetable: `events` maps a tile
+    index to a function of the time since start -> a version number."""
+
+    def __init__(self, rect, events):
+        self.rect, self.events, self.t0 = rect, events, time.monotonic()
+
+    def grab_ppm(self, x, y, w, h):
+        now = time.monotonic() - self.t0
+        tiles = q._tile_rects(self.rect, w, h, w)
+        body = bytearray(w * h * 3)
+        for i, (x0, y0, x1, y1) in enumerate(tiles):
+            f = self.events.get(i)
+            v = f(now) % 250 + 1 if f else 0
+            for row in range(y0, y1):
+                start = (row * w + x0) * 3
+                body[start:start + (x1 - x0) * 3] = bytes([v]) * ((x1 - x0) * 3)
+        return b"P6\n%d %d\n255\n" % (w, h) + bytes(body)
+
+
+class SettleTests(unittest.TestCase):
+    def ctx(self, events):
+        rect = (0, 0, 320, 400)
+        m = mock.Mock()
+        m.rect = rect
+        ctx = {"map": m, "speed": "fast", "capture": FakeCapture(rect, events)}
+        return ctx
+
+    def run_settle(self, events, baseline=True):
+        ctx = self.ctx(events)
+        with mock.patch.object(q, "desktop", return_value=types.SimpleNamespace(name="niri")), \
+                mock.patch.object(q, "focused_window", return_value={}):
+            if baseline:
+                q.settle_begin(ctx)
+            start = time.monotonic()
+            result = q.settle(ctx)
+            return result, time.monotonic() - start, ctx
+
+    def test_action_with_animation_at_5_to_20_hz_settles_fast(self):
+        for hz in (5, 10, 15, 20):
+            with self.subTest(hz=hz):
+                events = {3: lambda t, hz=hz: int(t * hz),        # a spinner
+                          20: lambda t: 1 if t > 0.03 else 0}     # the action
+                result, took, ctx = self.run_settle(events)
+                self.assertTrue(result)
+                self.assertLess(took, 0.75)
+
+    def test_only_an_animation_is_not_a_change(self):
+        result, took, _ = self.run_settle({3: lambda t: int(t * 12)})
+        self.assertIsNone(result)  # unsure: a picture is sent
+        self.assertLess(took, 0.9)
+
+    def test_nothing_changes(self):
+        result, took, _ = self.run_settle({})
+        self.assertIs(result, False)
+
+    def test_changed_box_covers_the_changed_tile(self):
+        result, _, ctx = self.run_settle({20: lambda t: 1 if t > 0.03 else 0})
+        self.assertTrue(result)
+        box = ctx["_changed_box"]
+        tiles = q._tile_rects((0, 0, 320, 400), 320, 400, 320)
+        x0, y0, x1, y1 = tiles[20]
+        self.assertEqual(box, (x0, y0, x1 - x0, y1 - y0))
+
+    def test_wait_for_a_late_change(self):
+        events = {20: lambda t: 1 if t > 0.6 else 0}
+        ctx = self.ctx(events)
+        with mock.patch.object(q, "desktop", return_value=types.SimpleNamespace(name="niri")), \
+                mock.patch.object(q, "focused_window", return_value={}):
+            q.settle_begin(ctx)
+            start = time.monotonic()
+            self.assertTrue(q.settle(ctx, wait_s=2.0))
+            self.assertLess(time.monotonic() - start, 1.2)
+
+    def test_url_bar_band_beside_the_bubble_is_watched(self):
+        tiles = q._tile_rects((0, 0, 2560, 1440), 2560, 1440, 2560)
+        band = [t for t in tiles if t[1] == q.SETTLE_BAR_H]
+        self.assertEqual(len(band), 2)  # left and right of the bubble
+        self.assertTrue(all(t[3] == q.SETTLE_SKIP_TOP for t in band))
+
+
+class StopLatchTests(unittest.TestCase):
+    def setUp(self):
+        self.now = [100.0]
+        self.active = [True]
+        self.ctx = {"stopped": False}
+        self.latch = q.StopLatch(self.ctx, active=lambda: self.active[0],
+                                 clock=lambda: self.now[0], on_stop=lambda: None)
+
+    def test_typing_while_active_stops(self):
+        self.latch.on_key("other")
+        self.assertTrue(self.ctx["stopped"])
+
+    def test_buttons_and_wheel_stop(self):
+        self.latch.on_input()
+        self.assertTrue(self.ctx["stopped"])
+
+    def test_nothing_latches_while_idle(self):
+        self.active[0] = False
+        self.latch.on_move(500)
+        self.latch.on_key("other")
+        self.latch.on_key("esc")
+        self.latch.on_key("esc")
+        self.assertFalse(self.ctx["stopped"])
+
+    def test_small_moves_do_not_stop(self):
+        for _ in range(5):
+            self.latch.on_move(10)
+        self.assertFalse(self.ctx["stopped"])
+        self.latch.on_move(50)
+        self.assertTrue(self.ctx["stopped"])
+
+    def test_enter_rearms_only_after_quiet(self):
+        self.latch.on_input()
+        self.now[0] += 1
+        self.ctx["refused_at"] = self.now[0]  # the model is still trying
+        self.latch.on_key("enter")
+        self.assertTrue(self.ctx["stopped"])
+        self.now[0] += q.STOP_REARM_QUIET_S + 0.1
+        self.latch.on_key("enter")
+        self.assertFalse(self.ctx["stopped"])
+
+    def test_typing_between_actions_does_not_stop(self):
+        # the bubble is up but no tool runs: the user writes to the model
+        latch = q.StopLatch(self.ctx, active=lambda: True,
+                            busy=lambda: False, clock=lambda: self.now[0],
+                            on_stop=lambda: None)
+        for key in ("other", "other", "enter"):
+            latch.on_key(key)
+        latch.on_input()
+        self.assertFalse(self.ctx["stopped"])
+        latch.on_move(500)  # but taking the mouse does
+        self.assertTrue(self.ctx["stopped"])
+
+
+class TypingTests(unittest.TestCase):
+    def test_runs_split_mixed_text(self):
+        chars = {c: 1 for c in "abc ."}
+        self.assertEqual(q._runs("ab—c.✓\nab", chars),
+                         [(True, "ab"), (False, "—"), (True, "c."),
+                          (False, "✓"), (True, "\nab")])
+
+    def test_runs_without_a_layout_are_one_wtype_run(self):
+        self.assertEqual(q._runs("hello", {}), [(False, "hello")])
+
+
+class FocusGuardTests(unittest.TestCase):
+    def test_moved_focus_refuses(self):
+        ctx = {"fake": None, "_seen_focus": (1, "Editor")}
+        with mock.patch.object(q, "focused_window",
+                               return_value={"id": 2, "title": "Chat"}):
+            r = q.focus_guard(ctx)
+        self.assertTrue(r and r.get("isError"))
+        self.assertIn("Chat", r["content"][0]["text"])
+
+    def test_same_focus_passes(self):
+        ctx = {"fake": None, "_seen_focus": (1, "Editor")}
+        with mock.patch.object(q, "focused_window",
+                               return_value={"id": 1, "title": "Editor*"}):
+            self.assertIsNone(q.focus_guard(ctx))
+
+    def test_inside_run_code_its_own_guard_rules(self):
+        ctx = {"fake": None, "_seen_focus": (1, "E"), "_in_code": True}
+        with mock.patch.object(q, "focused_window", return_value={"id": 2}):
+            self.assertIsNone(q.focus_guard(ctx))
+
+
+class HoldTests(unittest.TestCase):
+    def test_hold_values(self):
+        self.assertEqual(q.hold_arg({}, {"fake": None}, 15), (0.015, None))
+        self.assertEqual(q.hold_arg({"hold_ms": 500}, {"fake": None}, 15)[0], 0.5)
+        self.assertTrue(q.hold_arg({"hold_ms": -1}, {}, 15)[1]["isError"])
+        self.assertTrue(q.hold_arg({"hold_ms": True}, {}, 15)[1]["isError"])
+
+
+class ScaleNoteTests(unittest.TestCase):
+    def test_whole_screen_and_crop(self):
+        ctx = {"screen": mock.Mock(width=2560, height=1440)}
+        self.assertEqual(q.scale_note(ctx, (0, 0, 2560, 1440), 1280),
+                         "Picture shows the whole 2560x1440 screen; "
+                         "1 picture px = 2 screen px.")
+        self.assertIn("screen x 100-500, y 200-400; 1 picture px = 1 screen px",
+                      q.scale_note(ctx, (100, 200, 400, 200), 400))
+
+
+class SandboxTailTests(unittest.TestCase):
+    def test_the_end_of_long_output_is_kept(self):
+        work = tempfile.mkdtemp()
+        r = qh_sandbox.run(
+            "for i in range(20000): print('line', i)\nraise SystemExit('the end')",
+            lambda name, a: None, [], work, timeout_s=20)
+        self.assertIn("line 0", r["output"])
+        self.assertIn("line 19999", r["output"])
+        self.assertIn("output cut", r["output"])
+        self.assertLess(len(r["output"]), qh_sandbox.OUTPUT_LIMIT + 200)
+
+
+class OpenAppWaitTests(unittest.TestCase):
+    def watch(self):
+        w = q.NiriWatch()
+        w.apply({"WindowsChanged": {"windows": [
+            {"id": 1, "app_id": "org.kde.konsole", "is_focused": True}]}})
+        return w
+
+    def later(self, watch, ev, delay=0.15):
+        import threading
+        threading.Timer(delay, watch.apply, [ev]).start()
+
+    def test_returns_when_the_window_opens(self):
+        w = self.watch()
+        ctx = {"niri_watch": w}
+        before = q._windows_snapshot(ctx)
+        self.later(w, {"WindowOpenedOrChanged": {"window": {
+            "id": 7, "app_id": "org.gnome.Mines", "title": "Mines",
+            "is_focused": True}}})
+        start = time.monotonic()
+        win = q._wait_new_window(ctx, before, 3)
+        self.assertEqual(win["id"], 7)
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_focus_moving_to_an_old_window_counts(self):
+        w = self.watch()
+        w.apply({"WindowOpenedOrChanged": {"window": {
+            "id": 2, "app_id": "org.gnome.Mines", "is_focused": False}}})
+        ctx = {"niri_watch": w}
+        before = q._windows_snapshot(ctx)
+        self.later(w, {"WindowFocusChanged": {"id": 2}})
+        self.assertEqual(q._wait_new_window(ctx, before, 3)["id"], 2)
+
+    def test_gives_up_after_the_timeout(self):
+        w = self.watch()
+        ctx = {"niri_watch": w}
+        start = time.monotonic()
+        self.assertIsNone(q._wait_new_window(ctx, q._windows_snapshot(ctx), 0.3))
+        self.assertLess(time.monotonic() - start, 0.6)
+
+    def test_a_stop_ends_the_wait(self):
+        w = self.watch()
+        ctx = {"niri_watch": w}
+        import threading
+        threading.Timer(0.1, ctx.__setitem__, ["stopped", True]).start()
+        start = time.monotonic()
+        self.assertIsNone(q._wait_new_window(ctx, q._windows_snapshot(ctx), 5))
+        self.assertLess(time.monotonic() - start, 0.6)
+
+    def test_app_has_window(self):
+        wins = [{"app_id": "org.gnome.Mines"}]
+        self.assertTrue(q._app_has_window(["gnome-mines"], wins))
+        self.assertTrue(q._app_has_window(["flatpak", "run", "org.gnome.Mines"], wins))
+        self.assertFalse(q._app_has_window(["kwrite"], wins))
+
+
+class OtherDesktopWaitTests(unittest.TestCase):
+    def test_kde_new_window_found_with_cheap_polls(self):
+        import zlib
+        calls = []
+        state = {"n": 0}
+
+        def runner(argv, **kw):
+            calls.append(argv[1])
+            if argv[1] == "search":
+                state["n"] += 1
+                return "{aaa}\n{bbb}\n" if state["n"] >= 3 else "{aaa}\n"
+            if argv[1] == "getactivewindow":
+                return "{bbb}" if state["n"] >= 3 else "{aaa}"
+            if argv[1] == "getwindowgeometry":
+                return "Position: 0,0\nGeometry: 800x600\n"
+            if argv[1] == "getwindowname":
+                return "Mines"
+            return ""
+        import qh_desktop
+        d = qh_desktop.KDE(runner=runner)
+        with mock.patch.object(q, "desktop", return_value=d), \
+                mock.patch("shutil.which", return_value="/usr/bin/kdotool"):
+            ctx = {}
+            before = q._windows_snapshot(ctx)
+            win = q._wait_new_window(ctx, before, 2)
+        self.assertEqual(win["id"], zlib.crc32(b"{bbb}") & 0x7FFFFFFF)
+        self.assertEqual(win["title"], "Mines")
+        # per poll only search + getactivewindow, never a call per window
+        polls = calls[:calls.index("getwindowgeometry")]
+        self.assertEqual(set(polls), {"search", "getactivewindow"})
+
+
+if __name__ == "__main__":
+    unittest.main()

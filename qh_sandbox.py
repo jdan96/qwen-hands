@@ -30,13 +30,13 @@ import time
 
 OUTPUT_LIMIT = 4000          # characters of print() output returned
 DEFAULT_TIMEOUT_S = 60.0     # wall clock for one run
-DEFAULT_MAX_CALLS = 500      # api calls per run
+DEFAULT_MAX_CALLS = 1000000  # api calls per run (the time limit and the stop key are the real limits)
 MEMORY_LIMIT = 1 << 30       # 1 GiB address space
 FILE_LIMIT = 16 << 20        # 16 MiB per written file
 
 # Runs inside the box: connects `api` to the socket, then runs the program.
 BOOTSTRAP = r'''
-import base64, io, json, socket, sys
+import base64, io, json, os, socket, sys
 _sock = socket.socket(fileno=%(fd)d)
 _rfile = _sock.makefile("r", encoding="utf-8")
 _next_id = [0]
@@ -56,6 +56,17 @@ def _call(name, args):
     return _decode(reply.get("result"))
 
 def _decode(result):
+    if isinstance(result, dict) and "image_path" in result:
+        try:
+            from PIL import Image
+        except ImportError:
+            return result
+        img = Image.open(result["image_path"])
+        img.load()  # lossless: the exact screen pixels
+        out = dict(result)
+        del out["image_path"]
+        out["image"] = img
+        return out
     if isinstance(result, dict):
         for key in ("png_b64", "jpeg_b64"):
             if key in result:
@@ -83,6 +94,8 @@ class _Api:
         return fn
 
 api = _Api(%(names)r)
+if os.path.isdir("/skills"):
+    sys.path.insert(0, "/skills")  # saved skills import each other
 _code = sys.stdin.read()
 _globals = {"__name__": "__main__", "api": api, "SandboxError": SandboxError}
 exec(compile(_code, "<run_code>", "exec"), _globals)
@@ -94,8 +107,9 @@ def available():
     return shutil.which("bwrap") is not None
 
 
-def bwrap_argv(workdir, python="/usr/bin/python3"):
-    """The bwrap command line for one run, with `workdir` writable as /work."""
+def bwrap_argv(workdir, python="/usr/bin/python3", skills=None):
+    """The bwrap command line for one run, with `workdir` writable as /work
+    and the `skills` folder, when given, read-only as /skills."""
     argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", "/usr", "/usr"]
     for name in ("lib", "lib64", "bin", "sbin"):  # merged-/usr systems
@@ -105,6 +119,8 @@ def bwrap_argv(workdir, python="/usr/bin/python3"):
             argv += ["--ro-bind", "/" + name, "/" + name]
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
              "--bind", workdir, "/work", "--chdir", "/work",
+             ] + (["--ro-bind", skills, "/skills"]
+                  if skills and os.path.isdir(skills) else []) + [
              "--setenv", "HOME", "/work", "--setenv", "PATH", "/usr/bin",
              "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
              "--setenv", "PYTHONIOENCODING", "utf-8",
@@ -129,7 +145,7 @@ def _kill(proc):
 
 
 def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
-        max_calls=DEFAULT_MAX_CALLS, stopped=lambda: False):
+        max_calls=DEFAULT_MAX_CALLS, stopped=lambda: False, skills=None):
     """Run `code` in the box. `handler(name, args)` serves each api call and
     returns something JSON-serializable (or raises to report an error).
     `names` lists the api functions the program may call. `stopped()` is
@@ -149,7 +165,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     parent, child = socket.socketpair()
     # the child's end keeps its number through bwrap (pass_fds)
     boot = BOOTSTRAP % {"fd": child.fileno(), "names": names}
-    argv = bwrap_argv(os.path.abspath(workdir)) + [boot]
+    argv = bwrap_argv(os.path.abspath(workdir),
+                      skills=os.path.abspath(skills) if skills else None) + [boot]
 
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -182,8 +199,11 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
                     if not chunk:
                         poller.unregister(fd)
                         stdout_open = False
-                    elif len(out) < OUTPUT_LIMIT * 4:
+                    else:
                         out += chunk
+                        if len(out) > OUTPUT_LIMIT * 8:  # keep head and tail
+                            out = out[:OUTPUT_LIMIT * 2] + \
+                                b"\n\x00CUT\x00\n" + out[-OUTPUT_LIMIT * 2:]
                     continue
                 chunk = parent.recv(65536)
                 if not chunk:
@@ -218,8 +238,12 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
         proc.stdout.close()
 
     text = out.decode("utf-8", errors="replace")
-    if len(text) > OUTPUT_LIMIT:
-        text = text[:OUTPUT_LIMIT] + "\n[output cut at %d characters]" % OUTPUT_LIMIT
+    if "\x00CUT\x00" in text or len(text) > OUTPUT_LIMIT:
+        head, _, tail = text.partition("\n\x00CUT\x00\n")
+        tail = tail or head
+        text = (head[:OUTPUT_LIMIT // 2] +
+                "\n[... output cut: the first and last %d characters ...]\n"
+                % (OUTPUT_LIMIT // 2) + tail[-OUTPUT_LIMIT // 2:])
     if not reason:
         reason = "done" if proc.returncode == 0 else "error"
     notes = {"timeout": "stopped: the program ran longer than %gs." % timeout_s,
