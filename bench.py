@@ -10,6 +10,7 @@ Usage:
     python3 bench.py                  # full run
     python3 bench.py --quick          # short run (fewer iterations)
     python3 bench.py --json out.json  # also write machine-readable results
+    python3 bench.py --real           # the real screen; only tools that look
 
 Prints p50 / p95 / min / max per measurement in milliseconds. The
 round-trip includes the server's deliberate sleeps (glide, click gap,
@@ -58,12 +59,20 @@ MEASUREMENTS = [
 ]
 
 
+# --real: nothing is clicked or typed, and only times are kept
+REAL_MEASUREMENTS = [
+    ("look", "look", {}),
+    ("look small", "look", {"small": True}),
+    ("windows", "windows", {}),
+]
+
+
 class BenchServer:
     """Starts qwen_hands.py as a subprocess in fake mode (like the test
     Server class, but standalone). Times one request/response round-trip
     per call."""
 
-    def __init__(self, speed, tmp):
+    def __init__(self, speed, tmp, real=False):
         self.log_path = os.path.join(tmp, "actions.jsonl")
         self.image_path = os.path.join(tmp, "picture.png")
         self.elements_path = os.path.join(tmp, "elements.json")
@@ -82,6 +91,11 @@ class BenchServer:
         env.pop("QWEN_HANDS_FAKE_IMAGE_", None)
         env["HOME"] = self.home
         env["QWEN_HANDS_SPEED"] = speed
+        if real:
+            for name in ("QWEN_HANDS_FAKE", "QWEN_HANDS_FAKE_IMAGE",
+                         "QWEN_HANDS_FAKE_ELEMENTS"):
+                del env[name]
+            env["HOME"] = os.path.expanduser("~")
         self.proc = subprocess.Popen(
             [sys.executable, SERVER],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -167,13 +181,14 @@ def summarize(name, samples_ms):
     }
 
 
-def run_bench(iterations, speed):
+def run_bench(iterations, speed, real=False):
     results = {}
     with tempfile.TemporaryDirectory(prefix="qwen-hands-bench-") as tmp:
-        server = BenchServer(speed, tmp)
+        server = BenchServer(speed, tmp, real)
         try:
             server.handshake()
-            for name, tool, arguments in MEASUREMENTS:
+            for name, tool, arguments in \
+                    REAL_MEASUREMENTS if real else MEASUREMENTS:
                 sys.stderr.write("measuring %s ...\n" % name)
                 samples = server.measure(tool, arguments, iterations)
                 results[name] = summarize(name, samples)
@@ -182,19 +197,22 @@ def run_bench(iterations, speed):
     return results
 
 
-def print_table(results, iterations, speed):
+def print_table(results, iterations, speed, real=False):
     print("qwen-hands latency bench")
-    print("path: stdio subprocess (real MCP path) | fake mode | speed: %s"
-          " | fixture picture: %dx%d | %d iterations per measurement"
-          % (speed, IMAGE_SIZE[0], IMAGE_SIZE[1], iterations))
-    print("round-trip = send request -> receive response (includes"
-          " deliberate sleeps, no real device)\n")
+    if real:
+        print("path: stdio subprocess (real MCP path) | the real screen | %d "
+              "iterations per measurement\n" % iterations)
+    else:
+        print("path: stdio subprocess (real MCP path) | fake mode | speed: %s"
+              " | fixture picture: %dx%d | %d iterations per measurement"
+              % (speed, IMAGE_SIZE[0], IMAGE_SIZE[1], iterations))
+        print("round-trip = send request -> receive response (includes"
+              " deliberate sleeps, no real device)\n")
     header = ("%-28s %4s %9s %9s %9s %9s"
               % ("measurement", "n", "p50 ms", "p95 ms", "min ms", "max ms"))
     print(header)
     print("-" * len(header))
-    for name, _tool, _args in MEASUREMENTS:
-        r = results[name]
+    for name, r in results.items():
         print("%-28s %4d %9.1f %9.1f %9.1f %9.1f"
               % (name, r["n"], r["p50_ms"], r["p95_ms"],
                  r["min_ms"], r["max_ms"]))
@@ -209,6 +227,9 @@ def main(argv=None):
                         help="override the iteration count")
     parser.add_argument("--speed", default="fast",
                         help="QWEN_HANDS_SPEED value to bench (default: fast)")
+    parser.add_argument("--real", action="store_true",
+                        help="the real screen instead of fake mode; only "
+                             "tools that look, nothing is clicked or typed")
     parser.add_argument("--json", metavar="FILE", default=None,
                         help="also write machine-readable results to FILE")
     args = parser.parse_args(argv)
@@ -220,13 +241,13 @@ def main(argv=None):
     if iterations < 1:
         parser.error("--iterations must be >= 1")
 
-    results = run_bench(iterations, args.speed)
-    print_table(results, iterations, args.speed)
+    results = run_bench(iterations, args.speed, args.real)
+    print_table(results, iterations, args.speed, args.real)
 
     payload = {
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
         "path": "stdio subprocess (real MCP path)",
-        "mode": "fake",
+        "mode": "real" if args.real else "fake",
         "speed": args.speed,
         "image": list(IMAGE_SIZE),
         "iterations": iterations,

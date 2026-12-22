@@ -2,12 +2,13 @@
 
 # qwen-hands
 
-**Give any AI model a mouse and a keyboard on your real Linux desktop.**
+**Give any AI model a mouse and a keyboard on your real Linux or Mac desktop.**
 
 It sees your screen, clicks, types, drags and opens apps. You take over by moving the mouse.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)
 ![Linux](https://img.shields.io/badge/Linux-niri%20%7C%20KDE%20Plasma%20%7C%20Sway-ffbc00)
+![macOS](https://img.shields.io/badge/macOS-14%2B-999999?logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-6b4fbb)
 ![Tests](https://img.shields.io/badge/tests-250%20passing-2ea44f)
 
@@ -20,13 +21,13 @@ It sees your screen, clicks, types, drags and opens apps. You take over by movin
 ## Why you might like it
 
 - **Works with the model you already use.** Claude Code, Qwen Code, Codex or any other MCP client, with a cloud model or one on your own GPU. It only has to read pictures.
-- **Your real desktop.** Your apps, windows and browser, on Wayland. No virtual machine and no browser plugin.
+- **Your real desktop.** Your apps, windows and browser, on Wayland or macOS. No virtual machine and no browser plugin.
 - **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry many clicks, so the model spends fewer turns.
 - **You stay in charge.** Move the mouse or press Esc twice and it stops at once.
 
 ## Quick start
 
-On CachyOS, Arch and other systems with pacman:
+On CachyOS, Arch and other systems with pacman, or on a [Mac](#macos):
 
 ```bash
 git clone https://github.com/jdan96/qwen-hands
@@ -46,11 +47,11 @@ qwen mcp add qwen-hands python3 "$PWD/qwen_hands.py"
 codex mcp add qwen-hands -- python3 "$PWD/qwen_hands.py"
 ```
 
-Log out and back in, open your AI app and ask:
+On a Mac, use `"$PWD/.venv/bin/python"` in place of `python3`, and give your terminal the [permissions](#macos) it needs. On Linux, log out and back in. Then open your AI app and ask:
 
 > Open a text editor and write a haiku about my desktop.
 
-Something not working? `./install.sh --check` tells you what is missing and how to fix it.
+Something not working? `./install.sh --check` (on a Mac, `.venv/bin/python check.py`) tells you what is missing and how to fix it.
 
 ## You stay in charge
 
@@ -84,9 +85,35 @@ Every action can return a fresh picture in the same call, so the model doesn't h
 | KDE Plasma 6 | New. Pictures, windows and the popup work in a test session; mouse and typing haven't been tried on a real one yet. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
 | Sway | Pictures, windows and elements work in a test session |
 | Hyprland, X11 | Written, not tried on a real one yet |
-| macOS | On its way: [pull request #1](https://github.com/jdan96/qwen-hands/pull/1) |
+| macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac. A second display and other Spaces haven't been tried |
 
-It works with one screen, the one at the top left of your layout. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
+It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
+
+## macOS
+
+You need Python 3 and Apple's command line tools (`xcode-select --install`). `./install.sh` writes only inside this folder.
+
+macOS gives permissions to the app the server runs in, so to your terminal, and every program in that app gets them too. In System Settings > Privacy & Security, allow it and restart it:
+
+| Permission | Without it |
+|---|---|
+| Accessibility | No mouse, keyboard, `focus` or `elements` |
+| Input Monitoring | It can't see you take over, so it refuses to act |
+| Screen & System Audio Recording | No pictures and no window titles |
+
+`.venv/bin/python check.py --ask` lets macOS ask for them.
+
+<details>
+<summary><b>What is different on a Mac</b></summary>
+
+- `super` is Command and `alt` is Option, so copy is `super+c`. `open_app` takes an app's name, such as `Safari`.
+- Coordinates are points; zoomed pictures use all the pixels of a Retina display.
+- A menu bar icon shows that the screen is recorded, until 30 s after the last picture.
+- While a password field has the focus, or your terminal's Secure Keyboard Entry is on, macOS hides the keyboard from the stop watcher. Moving the mouse still stops the AI, but Esc doesn't, and Enter can't allow it again.
+- `run_code` uses Apple's `sandbox-exec`, and the program can't start other programs.
+- [docs/mac-live-test.md](docs/mac-live-test.md) is a five-minute test of the rest.
+
+</details>
 
 ## How it works
 
@@ -158,7 +185,7 @@ Environment variables for the server:
 <summary><b>Development</b></summary>
 
 ```bash
-python3 -m unittest test_qwen_hands test_batch_and_code test_qh_desktop test_qh_sandbox test_review2
+python3 -m unittest test_qwen_hands test_batch_and_code test_qh_desktop test_qh_sandbox test_review2 test_qh_macos
 python3 bench.py    # how long each tool takes
 ```
 

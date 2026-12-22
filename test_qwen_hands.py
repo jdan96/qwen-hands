@@ -20,6 +20,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "qwen_hands.py")
 
 sys.path.insert(0, HERE)
+if sys.platform == "darwin":  # these are Linux tests: never the real Mac
+    os.environ.setdefault("QWEN_HANDS_DESKTOP", "generic")
 import qwen_hands  # noqa: E402  (for the fixture PNG helper)
 from PIL import Image  # noqa: E402  (for the fullscreen timing proxy)
 

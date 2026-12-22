@@ -81,7 +81,7 @@ class RunActionsTests(unittest.TestCase):
         self.assertNotIn("button", self.kinds())
 
 
-@unittest.skipUnless(qh_sandbox.available(), "bwrap not installed")
+@unittest.skipUnless(qh_sandbox.available(), "no sandbox tool")
 class RunCodeTests(unittest.TestCase):
     def setUp(self):
         self.s = Server(self, speed="instant")

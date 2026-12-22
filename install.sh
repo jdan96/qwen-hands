@@ -1,11 +1,29 @@
 #!/bin/bash
-# Sets up qwen-hands on Arch-based systems (CachyOS, Arch, EndeavourOS...).
+# Sets up qwen-hands on Arch-based systems (CachyOS, Arch, EndeavourOS...)
+# and on a Mac (there it only writes inside this folder).
 # It shows what it will do and asks once. Run it as your normal user.
 #   ./install.sh          set up, then check
 #   ./install.sh --check  only check (nothing is changed)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 HERE=$PWD
+if [ "$(uname)" = Darwin ]; then
+    if [ "${1:-}" != --check ]; then
+        xcrun --find swiftc >/dev/null || { echo "First run: xcode-select --install"; exit 1; }
+        [ -x .venv/bin/python ] || python3 -m venv .venv
+        .venv/bin/python -m pip install --quiet --disable-pip-version-check pillow numpy
+        sh capture/build.sh
+    fi
+    .venv/bin/python check.py || true
+    [ "${1:-}" = --check ] || cat <<DONE
+
+For Claude Code:
+  claude mcp add --scope user qwen-hands -- "$HERE/.venv/bin/python" "$HERE/qwen_hands.py"
+Let macOS ask for missing permissions:  .venv/bin/python check.py --ask
+Test the mouse too (it moves the pointer):  .venv/bin/python check.py --mouse
+DONE
+    exit
+fi
 [ "${1:-}" = --check ] && exec python3 check.py
 [ "$(id -u)" = 0 ] && { echo "Run this as your normal user, not root."; exit 1; }
 

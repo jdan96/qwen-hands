@@ -21,6 +21,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -60,7 +61,8 @@ SETTLE_UNCHANGED_CLICK_S = 0.5  # ...after a click or Return, which can act late
 SETTLE_NAV_TITLE_STABLE_S = 0.15  # a browser whose title changed: the load began
 SHOT_FRESH_S = 1.0       # a settle capture this young, with no action since, serves look()
 BROWSER_APPS = ("brave", "chrom", "firefox", "librewolf", "vivaldi", "opera",
-                "zen", "edge", "epiphany", "qutebrowser", "floorp")
+                "zen", "edge", "epiphany", "qutebrowser", "floorp", "safari",
+                "thebrowser")
 
 
 def _settle_off(ctx):
@@ -294,19 +296,25 @@ def _probe(ctx, rect, store=True):
 def take_shot(ctx, rect):
     """The settle capture of `rect` if it is fresh and nothing acted since."""
     shot = ctx.pop("_shot", None)
+    if getattr(ctx.get("capture"), "fine", False):
+        return None  # a Retina display has more pixels than settle looked at
     if shot and shot[0] == tuple(rect) and shot[3] == ctx.get("_acts", 0) \
             and time.monotonic() - shot[2] < SHOT_FRESH_S:
         return shot[1]
     return None
 
 
-def capture(ctx, x, y, w, h):
+def capture(ctx, x, y, w, h, side=None):
     """PPM (real) or PNG (fake) bytes of a screen rectangle: the persistent
-    capture helper when it runs, grim otherwise."""
+    capture helper when it runs, grim otherwise. `side` asks a "fine" helper
+    (macOS) for all the pixels of a Retina display, scaled down to that
+    longest side; without it a picture has one pixel per screen pixel."""
     fake = ctx.get("fake")
     if fake:
         return fake.grim(x, y, w, h)
     cap = ctx.get("capture")
+    if getattr(cap, "fine", False):
+        return cap.grab_ppm(x, y, w, h, side)  # there is nothing to fall back to
     if cap is not None:
         try:
             return cap.grab_ppm(x, y, w, h)
@@ -653,11 +661,21 @@ def real_elements(ctx):
         return None, "AT-SPI not available: %s." % e
 
 
+def mac_elements():
+    """The same from a Mac's own accessibility tree, with the same role
+    names and with boxes in screen coordinates."""
+    try:
+        return desktop().elements(MAX_ELEMENTS), None
+    except (OSError, RuntimeError) as e:
+        return None, "accessibility not available: %s." % e
+
+
 def find_elements(ctx):
     """The focused window's elements; (elements, error), one is None."""
     if ctx.get("fake") is not None:
         return load_fake_elements()
-    elements, error = real_elements(ctx)
+    elements, error = mac_elements() if desktop().name == "macos" \
+        else real_elements(ctx)
     if not error:
         ctx["_elements"] = (time.monotonic(), ctx.get("_acts", 0), elements)
     return elements, error
@@ -876,7 +894,7 @@ def picture_mime(data):
 
 def desktop():
     """The desktop backend (qh_desktop): niri, sway, hyprland, x11, kde,
-    gnome or generic, picked once from the session."""
+    gnome, macos or generic, picked once from the session."""
     import qh_desktop
     return qh_desktop.current()
 
@@ -949,6 +967,9 @@ def real_clipboard_set(mime, data):
 def real_spawn(argv):
     """Start a program detached: through niri (niri msg action spawn), or
     directly on other desktops. Raises when it cannot be started."""
+    if desktop().name == "macos":
+        desktop().spawn(argv)
+        return
     if desktop().name != "niri":
         if shutil.which(argv[0]) is None and not os.path.exists(argv[0]):
             raise RuntimeError("%s is not installed" % argv[0])
@@ -967,6 +988,9 @@ def real_wtype(argv):
     desktop without wtype (X11, KDE, GNOME) its backend's typing command
     does the same, or it fails saying why."""
     d = desktop()
+    if d.name == "macos":
+        d.wtype(argv)
+        return
     if d.name not in ("niri", "sway", "hyprland", "generic"):
         argv = translate_wtype(d, argv)
     p = subprocess.run(argv, capture_output=True, text=True,
@@ -1025,7 +1049,9 @@ class Screen:
         self.height = 0
 
     def ensure(self):
-        if self.width and self.height:
+        # a Mac's main display changes when a laptop is docked: ask each time
+        if self.width and self.height and \
+                (self.fake or desktop().name != "macos"):
             return
         out = json.loads(self.fake.niri("msg", "-j", "outputs")
                          if self.fake else real_niri("msg", "-j", "outputs"))
@@ -1137,6 +1163,8 @@ class Pointer:
     move is recorded as a `pointer` {x, y} event and every press or
     release as a `button` {button, down} event.
     """
+
+    ENTER, TAB = 28, 15  # what key_code() takes for these two keys
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -1274,6 +1302,59 @@ class Pointer:
         self.move(x, y)  # land exactly on target
 
 
+class MacPointer(Pointer):
+    """The same on a Mac: events made by capture/qh-mac (real mode only)."""
+
+    ENTER, TAB = 36, 48  # macOS virtual key codes
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.down = None  # the button held now
+
+    def warm_up(self):
+        """Nothing to create: the helper starts with the first action, so an
+        idle server on a Mac is only this process."""
+
+    def _create(self):
+        self.ui = desktop()
+
+    def move(self, x, y):
+        self.ensure()
+        self.x, self.y = int(round(x)), int(round(y))
+        self.ui.do("move %d %d" % (self.x, self.y))
+
+    def button(self, name, down):
+        self.ensure()
+        if name not in POINTER_BUTTONS:
+            raise ValueError("button must be one of %s"
+                             % ", ".join(POINTER_BUTTONS))
+        self.ui.hold("button %d" % POINTER_BUTTONS.index(name), down)
+        self.down = name if down else None
+
+    def key(self, key_name, down):
+        self.ensure()
+        code = self.ui.key_number(key_name)
+        self.ui.key(code, down)
+
+    def key_code(self, code, down):
+        self.ensure()
+        self.ui.key(code, down)
+
+    def wheel(self, notches):
+        self.ensure()
+        self.ui.do("wheel %d" % int(notches))
+
+    def glide(self, x, y, duration):
+        """A Mac follows a drag only when it moves in steps, with a short
+        rest at both ends; a single jump is ignored."""
+        if self.down is None:
+            super().glide(x, y, duration)
+            return
+        time.sleep(0.03)
+        super().glide(x, y, max(duration, 0.15))
+        time.sleep(0.05)
+
+
 # --------------------------------------------------------------------------
 # tool: look
 # --------------------------------------------------------------------------
@@ -1396,7 +1477,8 @@ def tool_look(args, ctx):
         png = take_shot(ctx, grab) if region is None or \
             look_rect is not None else None
         if png is None:
-            png = capture(ctx, gx, gy, gw, gh)
+            png = capture(ctx, gx, gy, gw, gh,
+                          SMALL_SIDE if small_wanted else MAX_SIDE)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         return err_result("screenshot failed (%s); try again, or call "
                           "windows() to check the session." % e)
@@ -1652,6 +1734,8 @@ def _is_number(value):
 def window_origin(ctx, win):
     if ctx.get("fake") is None and desktop().name == "x11":
         return 0, 0, None  # X11 accessibility boxes are screen pixels already
+    if ctx.get("fake") is None and desktop().name == "macos":
+        return win["screen_pos"][0], win["screen_pos"][1], None  # never cached
     return _window_origin(ctx, win)
 
 
@@ -1950,7 +2034,8 @@ def _windows_snapshot(ctx):
     try:
         if d.name != "niri":
             ids, focused = d.window_ids()
-            return ids, focused, d.windows() if d.name in ("sway", "hyprland") \
+            return ids, focused, d.windows() if d.name in ("sway", "hyprland",
+                                                          "macos") \
                 else []  # app ids only where listing is cheap
         wins = json.loads(real_niri("msg", "-j", "windows"))
     except Exception:
@@ -2336,6 +2421,10 @@ def layout_char_map(ctx=None):
     group = key[1] if key else 0
     result = {}
     try:
+        if desktop().name == "macos":
+            result = desktop().char_map()
+            _LAYOUT["key"], _LAYOUT["map"] = key, result
+            return result
         import ctypes
         text = desktop().keymap()
         if not text:
@@ -2411,9 +2500,9 @@ def type_uinput(text, ctx):
         if ctx.get("stopped"):
             return
         if ch == "\n":
-            code, mods = 28, []
+            code, mods = pointer.ENTER, []
         elif ch == "\t":
-            code, mods = 15, []
+            code, mods = pointer.TAB, []
         else:
             code, mods = chars[ch]
         held = []
@@ -3201,6 +3290,23 @@ RUN_CODE_DIR = os.path.join(os.environ["XDG_RUNTIME_DIR"], "qwen-hands-work") \
                       "qwen-hands", "work")  # RAM when there is a runtime dir
 
 
+if sys.platform == "darwin":  # this user's temporary folder, not the home
+    RUN_CODE_DIR = os.path.join(tempfile.gettempdir(), "qwen-hands-work")
+
+
+def write_new(path, data):
+    """Write a new file. The program in the sandbox can put a link or a pipe
+    at `path`: never follow it, or its target would be overwritten."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".local", "share",
                           "qwen-hands", "skills")
 SKILL_NAME_RE = r"[a-z0-9_]{1,40}"
@@ -3355,8 +3461,7 @@ def tool_run_code(args, ctx):
             raw = capture(ctx, x, y, w, h)
             # lossless: the raw capture goes through the shared work folder
             ext = ".ppm" if raw[:2] == b"P6" else ".png"
-            with open(os.path.join(RUN_CODE_DIR, ".grab" + ext), "wb") as f:
-                f.write(raw)
+            write_new(os.path.join(RUN_CODE_DIR, ".grab" + ext), raw)
             return {"image_path": "/work/.grab" + ext,
                     "x": x, "y": y, "w": w, "h": h}
         if name in ("click", "drag", "scroll", "type_text", "press"):
@@ -3384,6 +3489,12 @@ def tool_run_code(args, ctx):
     finally:
         ctx.pop("_in_code", None)
         map_.rect, map_.img_w, map_.img_h = saved
+        if sys.platform == "darwin":  # on disk there, not in RAM: no traces
+            for ext in (".ppm", ".png"):
+                try:
+                    os.unlink(os.path.join(RUN_CODE_DIR, ".grab" + ext))
+                except OSError:
+                    pass
     note_focus(ctx)
     text = "run_code: %s in %.1f s, %d api calls.\n%s" % (
         res["reason"], res["seconds"], res["calls"], res["output"])
@@ -3580,6 +3691,11 @@ def watcher_ready(ctx, wait_s=1.5):
     mode refuses to act without it (QWEN_HANDS_ALLOW_NO_STOP=1 allows)."""
     if ctx.get("fake") is not None or os.environ.get("QWEN_HANDS_ALLOW_NO_STOP"):
         return True
+    if desktop().name == "macos" and not ctx.get("mac_watcher"):
+        # only now: a server that never acts never watches the keyboard
+        ctx["mac_watcher"] = threading.Thread(target=_mac_watcher, args=(ctx,),
+                                              daemon=True)
+        ctx["mac_watcher"].start()
     end = time.monotonic() + wait_s
     while not ctx.get("watching") and time.monotonic() < end:
         time.sleep(0.05)
@@ -3696,6 +3812,54 @@ def _evdev_watcher(ctx):
             time.sleep(WATCHER_RESCAN_S)  # pace a persistently failing loop
 
 
+MAC_SILENCE_S = 3.5  # qh-mac watch gives a sign of life every second
+
+
+def _mac_watcher(ctx):
+    """The same on a Mac: `qh-mac watch` prints one word per input event of
+    the user (never which key, and nothing for events qwen-hands made)."""
+    latch = StopLatch(ctx)
+    while True:
+        p = None
+        try:
+            p = subprocess.Popen([desktop().path(), "watch"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+            watch_words(ctx, latch, p.stdout)
+        except Exception as e:  # nothing may end the watcher
+            log("stop watcher error: %r" % e)
+        ctx["watching"] = False  # acting tools refuse until it is back
+        if p is not None:
+            p.kill()
+            p.wait()
+            p.stdin.close()
+            p.stdout.close()
+        time.sleep(WATCHER_RESCAN_S)
+
+
+def watch_words(ctx, latch, pipe):
+    """Feed the latch from `qh-mac watch` until it ends or falls silent."""
+    import select
+    buf = b""
+    while select.select([pipe], [], [], MAC_SILENCE_S)[0]:
+        chunk = os.read(pipe.fileno(), 65536)
+        if not chunk:
+            return
+        *lines, buf = (buf + chunk).split(b"\n")
+        for line in lines:
+            word, _, amount = line.decode().partition(" ")
+            if word == "move":
+                latch.on_move(int(amount))
+            elif word in ("esc", "enter"):
+                latch.on_key(word)
+            elif word == "key":
+                latch.on_key("other")
+            elif word == "input":
+                latch.on_input()
+            elif word in ("watching", "blind"):
+                ctx["watching"] = word == "watching"
+
+
 # --------------------------------------------------------------------------
 # on-screen cue: a bubble at the top centre (Noctalia plugin jdan/timeline)
 # --------------------------------------------------------------------------
@@ -3721,12 +3885,18 @@ class Popup:
         self.proc = None
         self.count = self.serial = 0
         self.label = ""
-        self.path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
+        self.path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or
+                                 (os.environ.get("TMPDIR") if sys.platform ==
+                                  "darwin" else None) or "/tmp",
                                  "qwen-hands-popup-%d" % os.getpid())
 
     @staticmethod
     def command():
-        """The qml runner, or None when the popup cannot be shown."""
+        """The qml runner (on a Mac: qh-mac), or None when the popup cannot
+        be shown."""
+        if desktop().name == "macos":
+            path = desktop().path()
+            return path if os.access(path, os.X_OK) else None
         if not os.environ.get("WAYLAND_DISPLAY") or not any(
                 os.path.isdir(os.path.join(d, "org/kde/layershell")) for d in
                 ("/usr/lib/qt6/qml", "/usr/lib64/qt6/qml",
@@ -3755,7 +3925,8 @@ class Popup:
                         return
                     self._write()
                     self.proc = subprocess.Popen(
-                        [qml, os.path.join(os.path.dirname(os.path.abspath(
+                        [qml, "popup", self.path] if desktop().name == "macos"
+                        else [qml, os.path.join(os.path.dirname(os.path.abspath(
                             __file__)), "bubble.qml"), "--", self.path],
                         env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
                                  QT_QPA_PLATFORM="wayland"),
@@ -3968,6 +4139,18 @@ def start_kwin_helper():
         return None
 
 
+class MacCamera:
+    """qh-mac's pictures. "fine": it can give every pixel of a Retina
+    display, scaled to the picture the model gets."""
+    fine = True
+
+    def grab_ppm(self, x, y, w, h, side=None):
+        return desktop().capture(x, y, w, h, side)
+
+    def wait(self, x, y, w, h, timeout_ms):
+        return desktop().camera().wait(x, y, w, h, timeout_ms)
+
+
 class CaptureAdapter:
     """Gives the helper's raw RGB frames the PPM shape grim returns."""
 
@@ -3987,7 +4170,8 @@ def make_context(fake_path):
     screen = Screen(fake)
     ctx = {"fake": fake, "screen": screen, "map": Map(screen, fake),
            "marks": [], "stopped": False}
-    ctx["pointer"] = Pointer(ctx)
+    ctx["pointer"] = MacPointer(ctx) if fake is None and \
+        desktop().name == "macos" else Pointer(ctx)
     ctx["pointer"].warm_up()
     if fake is None:
         name = desktop().name
@@ -3997,6 +4181,8 @@ def make_context(fake_path):
             ctx["capture"] = start_capture_helper()
         elif name == "kde":
             ctx["capture"] = start_kwin_helper()
+        elif name == "macos":
+            ctx["capture"] = MacCamera()
     ctx["speed"] = resolve_speed()  # read the speed once at server start
     ctx["_speed_mtime"] = speed_file_mtime(SPEED_FILE)
     return ctx
@@ -4013,6 +4199,11 @@ SERVER_INSTRUCTIONS = (
     "region you need, and use look_after=\"small\" or false when a full "
     "picture is not needed. The user stops you by moving the mouse or "
     "pressing Esc twice.")
+if sys.platform == "darwin":
+    SERVER_INSTRUCTIONS += (
+        " This is a Mac: super is the Command key and alt is Option, so copy "
+        "is super+c and Spotlight is super+space. open_app takes an app's "
+        "name, e.g. Safari.")
 
 
 def handle(msg, ctx):
@@ -4083,6 +4274,13 @@ def handle(msg, ctx):
         refresh_speed(ctx)  # pick up speed-file changes, once per call
         acting = name in ACTING_TOOLS
         if acting and not watcher_ready(ctx):
+            if desktop().name == "macos":
+                return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+                    "the stop watcher is not running, so the user could not "
+                    "stop you: refusing to act. Tell the user to allow the "
+                    "app this server runs in (their terminal) in System "
+                    "Settings > Privacy & Security > Input Monitoring, and "
+                    "to run check.py.")}
             return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
                 "the stop watcher is not running (no input device can be "
                 "read), so the user could not stop you: refusing to act. "
@@ -4162,7 +4360,8 @@ def main(argv=None):
     if not fake_path:
         # Real mode only: watch real mice/keyboards for a user takeover.
         # Fake mode never touches real devices, so never start it there.
-        start_evdev_watcher(ctx)
+        if desktop().name != "macos":  # there: with the first action
+            start_evdev_watcher(ctx)
 
     out_q = queue.Queue()
     stdout_lock = threading.Lock()

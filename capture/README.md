@@ -4,6 +4,9 @@ Persistent screen-capture helper for qwen-hands on niri (Wayland). It replaces
 one `grim` process per screenshot and the "poll grim checksums until the screen
 stops changing" loop. Capture only: it never sends input events.
 
+(On a Mac the helper is `qh-mac`: the same protocol plus windows, focus, input
+and the stop watcher, listed at the top of `qh-mac.swift`.)
+
 Build: `./build.sh` (gcc, wayland-scanner, wayland-client). The protocol XML is
 in `proto/` (wlr-screencopy-unstable-v1, from wlroots/wlr-protocols).
 

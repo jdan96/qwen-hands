@@ -4,14 +4,17 @@ changed-part crop and the sandbox output tail."""
 
 import io
 import os
+import sys
 import tempfile
 import time
 import types
 import unittest
 from unittest import mock
 
-import qh_sandbox
-import qwen_hands as q
+if sys.platform == "darwin":  # these are Linux tests: never the real Mac
+    os.environ.setdefault("QWEN_HANDS_DESKTOP", "generic")
+import qh_sandbox  # noqa: E402
+import qwen_hands as q  # noqa: E402
 
 
 def png(arr):
