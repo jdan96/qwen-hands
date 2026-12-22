@@ -4,13 +4,16 @@ import base64
 import io
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
 
 import qh_sandbox
 
-needs_bwrap = unittest.skipUnless(qh_sandbox.available(), "bwrap not installed")
+needs_bwrap = unittest.skipUnless(qh_sandbox.available(), "no sandbox tool")
+linux_only = unittest.skipIf(sys.platform == "darwin",
+                             "Linux paths; test_qh_macos.py has the Mac's")
 
 
 @needs_bwrap
@@ -59,7 +62,7 @@ class SandboxTest(unittest.TestCase):
         # a program that bypasses `api` and writes to the socket itself
         r = self.run_code(
             "import os, socket, stat, json\n"
-            "for fd in map(int, os.listdir('/proc/self/fd')):\n"
+            "for fd in range(3, 256):\n"
             " try:\n  st = os.fstat(fd)\n except OSError:\n  continue\n"
             " if stat.S_ISSOCK(st.st_mode):\n"
             "  s = socket.socket(fileno=fd)\n"
@@ -80,6 +83,7 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("blocked", r["output"])
         self.assertNotIn("CONNECTED", r["output"])
 
+    @linux_only
     def test_home_input_devices_and_wayland_are_hidden(self):
         home = os.path.expanduser("~")
         run_dir = "/run/user/%d" % os.getuid()
@@ -92,7 +96,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_writes_only_in_work(self):
         r = self.run_code(
-            "open('/work/ok.txt', 'w').write('hi')\n"
+            "open('ok.txt', 'w').write('hi')\n"
             "try:\n open('/usr/evil.txt', 'w')\nexcept OSError as e:\n print('blocked')")
         self.assertIn("blocked", r["output"])
         with open(os.path.join(self.work, "ok.txt")) as f:
@@ -121,6 +125,7 @@ class SandboxTest(unittest.TestCase):
         self.assertLess(len(r["output"]), qh_sandbox.OUTPUT_LIMIT + 100)
         self.assertIn("output cut", r["output"])
 
+    @linux_only
     def test_child_processes_die_with_the_box(self):
         r = self.run_code(
             "import subprocess\n"

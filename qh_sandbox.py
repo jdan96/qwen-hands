@@ -6,6 +6,14 @@ The program runs as its own process inside `bwrap`:
   - its only way out is a socket back to this process, where every call
     goes through `handler(name, args)` (the qwen-hands tool functions).
 
+On a Mac the box is Apple's sandbox-exec with a deny-everything profile
+(MAC_PROFILE). It gives the same: no network or other sockets, no system
+services (so no window server, input, clipboard or keychain), no devices, and
+files only from macOS itself, Python and the work folder. It cannot hide the
+rest behind other paths or give the program its own process list, so there
+the program may not start processes at all, and the work folder keeps its
+real name instead of /work.
+
 The server keeps control: it checks the stop flag before every call, counts
 calls, enforces a wall-clock timeout and kills the whole box (process group
 and PID namespace) when any limit is hit. Nothing here imports qwen_hands.
@@ -26,6 +34,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 OUTPUT_LIMIT = 4000          # characters of print() output returned
@@ -57,6 +66,8 @@ def _call(name, args):
 
 def _decode(result):
     if isinstance(result, dict) and "image_path" in result:
+        if result["image_path"].startswith("/work/"):  # a Mac's real folder
+            result["image_path"] = %(work)r + result["image_path"][5:]
         try:
             from PIL import Image
         except ImportError:
@@ -94,17 +105,114 @@ class _Api:
         return fn
 
 api = _Api(%(names)r)
-if os.path.isdir("/skills"):
-    sys.path.insert(0, "/skills")  # saved skills import each other
+if os.path.isdir(%(skills)r):
+    sys.path.insert(0, %(skills)r)  # saved skills import each other
+sys.path += %(packages)r
+if sys.platform == "darwin":
+    try:
+        open("/etc/hosts").close()
+    except OSError:
+        pass
+    else:
+        raise SystemExit("the sandbox is not working: nothing was run")
 _code = sys.stdin.read()
 _globals = {"__name__": "__main__", "api": api, "SandboxError": SandboxError}
 exec(compile(_code, "<run_code>", "exec"), _globals)
 '''
 
 
+MAC = sys.platform == "darwin"
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+# Everything not named here is refused: network, mach services, IOKit, shared
+# memory, fork, signals to others. "deny default" alone still lets a program
+# read other processes' arguments and environment: the second line stops that.
+MAC_PROFILE = """(version 1)
+(deny default)
+(deny file-map-executable iokit-get-properties process-info* nvram*
+  dynamic-code-generation)
+(allow process-exec (literal %(python)s))
+(allow signal (target self))
+(allow process-info* (target self))
+(allow sysctl-read (sysctl-name "hw.ncpu") (sysctl-name "hw.logicalcpu")
+  (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat")
+  (sysctl-name "hw.memsize") (sysctl-name "hw.optional.arm64")
+  (sysctl-name-prefix "hw.optional.") (sysctl-name "hw.cachelinesize")
+  (sysctl-name "hw.cputype") (sysctl-name "hw.cpufamily")
+  (sysctl-name "kern.osversion") (sysctl-name "kern.osrelease")
+  (sysctl-name "kern.osproductversion") (sysctl-name "kern.ostype")
+  (sysctl-name "kern.version") (sysctl-name "hw.machine")
+  (sysctl-name "kern.hostname"))
+(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/zero")
+  (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-write-data (literal "/dev/null"))
+(allow file-read* file-map-executable %(system)s)
+(allow file-read-metadata %(parents)s)
+(allow file-read* (subpath %(skills)s))
+(allow file-read* file-write* (subpath %(work)s))
+"""
+
+
 def available():
-    """True when bubblewrap is installed."""
+    """True when the sandbox tool (bubblewrap, sandbox-exec) is there."""
+    if MAC:
+        return os.access(SANDBOX_EXEC, os.X_OK)
     return shutil.which("bwrap") is not None
+
+
+def mac_packages():
+    """The folders Pillow and numpy are in, for a Python in a venv."""
+    import importlib.util
+    found = []
+    for name in ("PIL", "numpy"):
+        spec = importlib.util.find_spec(name)
+        if spec and spec.origin:
+            found.append(os.path.dirname(os.path.dirname(
+                os.path.realpath(spec.origin))))
+    return sorted(set(found))
+
+
+def mac_argv(workdir, skills=None):
+    """The sandbox-exec command line for one run."""
+    prefix = os.path.realpath(sys.base_prefix)
+    # a framework Python starts itself again as this program: name it directly
+    python = os.path.join(prefix, "Resources/Python.app/Contents/MacOS/Python")
+    if not os.path.exists(python):
+        python = os.path.realpath(getattr(sys, "_base_executable", None)
+                                  or sys.executable)
+    system = ["/usr/lib", "/usr/share", "/System/Library",
+              "/System/Volumes/Preboot/Cryptexes", prefix]
+    for brew in ("/opt/homebrew", "/usr/local"):
+        if prefix.startswith(brew + "/"):  # Python's own libraries; not etc, var
+            system += [brew + "/Cellar", brew + "/opt"]
+    packages = mac_packages()
+    system += packages
+    parents = set()  # Python looks at each folder on the way, not inside them
+    for path in system + [workdir, python] + ([skills] if skills else []):
+        while path != "/":
+            path = os.path.dirname(path)
+            parents.add(path)
+    q = json.dumps  # the profile's strings are quoted like JSON's
+    profile = MAC_PROFILE % {
+        "python": q(python), "work": q(workdir),
+        "skills": q(skills or workdir),
+        "system": " ".join("(subpath %s)" % q(p) for p in system),
+        "parents": " ".join("(literal %s)" % q(p) for p in sorted(parents))}
+    return [SANDBOX_EXEC, "-p", profile, python, "-I", "-c"]
+
+
+def _mac_memory_guard(proc, killed):
+    """macOS ignores RLIMIT_AS: look 50 times a second, kill over the limit."""
+    import ctypes
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+    info = (ctypes.c_uint64 * 64)()  # rusage_info_v0: uuid, 7 numbers, footprint
+    while proc.poll() is None:
+        if lib.proc_pid_rusage(proc.pid, 0, ctypes.byref(info)) == 0 and \
+                info[9] > MEMORY_LIMIT:
+            killed.append(True)
+            _kill(proc)
+            return
+        time.sleep(0.02)
 
 
 def bwrap_argv(workdir, python="/usr/bin/python3", skills=None):
@@ -130,7 +238,10 @@ def bwrap_argv(workdir, python="/usr/bin/python3", skills=None):
 
 def _limits(cpu_s):
     def apply():
-        resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+        if MAC:
+            signal.alarm(cpu_s)  # also ends it when this server was killed
+        else:
+            resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
         resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -158,21 +269,39 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     result = {"ok": False, "output": "", "calls": 0, "seconds": 0.0,
               "reason": "unavailable"}
     if not available():
-        result["output"] = "run_code needs bubblewrap (bwrap), which is not installed."
+        result["output"] = "run_code needs %s, which is not installed." % (
+            SANDBOX_EXEC if MAC else "bubblewrap (bwrap)")
         return result
     os.makedirs(workdir, exist_ok=True)
     names = sorted(set(names))
     parent, child = socket.socketpair()
     # the child's end keeps its number through bwrap (pass_fds)
-    boot = BOOTSTRAP % {"fd": child.fileno(), "names": names}
-    argv = bwrap_argv(os.path.abspath(workdir),
-                      skills=os.path.abspath(skills) if skills else None) + [boot]
+    fields = {"fd": child.fileno(), "names": names, "work": "/work",
+              "skills": "/skills", "packages": []}
+    extra = {}
+    if MAC:
+        workdir = os.path.realpath(workdir)
+        skills = os.path.realpath(skills) if skills else None
+        fields.update(work=workdir, skills=skills or "/nonexistent",
+                      packages=mac_packages())
+        argv = mac_argv(workdir, skills)
+        extra = {"cwd": workdir, "env": {
+            "HOME": workdir, "TMPDIR": workdir, "PATH": "/usr/bin",
+            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}}
+    else:
+        argv = bwrap_argv(os.path.abspath(workdir),
+                          skills=os.path.abspath(skills) if skills else None)
+    argv.append(BOOTSTRAP % fields)
 
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, pass_fds=(child.fileno(),),
-        preexec_fn=_limits(int(timeout_s) + 5), start_new_session=True)
+        preexec_fn=_limits(int(timeout_s) + 5), start_new_session=True, **extra)
     child.close()
+    too_big = []
+    if MAC:
+        threading.Thread(target=_mac_memory_guard, args=(proc, too_big),
+                         daemon=True).start()
     proc.stdin.write(code.encode("utf-8"))
     proc.stdin.close()
 
@@ -249,6 +378,9 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     notes = {"timeout": "stopped: the program ran longer than %gs." % timeout_s,
              "stopped": "stopped: the user took over.",
              "budget": "stopped: more than %d api calls." % max_calls}
+    if too_big:
+        reason = "error"
+        notes["error"] = "stopped: more than %d MiB of memory." % (MEMORY_LIMIT >> 20)
     if reason in notes:
         text = (text + "\n" if text else "") + notes[reason]
     result.update(ok=(reason == "done"), output=text, calls=min(calls, max_calls),
