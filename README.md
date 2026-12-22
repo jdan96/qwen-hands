@@ -78,7 +78,6 @@ Treat it like handing someone your keyboard: the model can reach whatever you ca
 | `elements` | Finds buttons and fields by name and numbers them on the picture |
 | `run_actions` | Does several actions in one call and returns one picture at the end |
 | `run_code` | Runs a short Python program the model wrote, in a sandbox without network or access to your home folder. Good ones can be saved and reused |
-| `replay` | Saves the steps of a task that worked and does them again in one call, without the model thinking. It checks every place before it clicks and stops if the screen looks different |
 | `set_speed` | From `instant` to `slow`, which glides so you can follow it |
 
 Every action can return a fresh picture in the same call, so the model doesn't have to ask for one.

@@ -168,7 +168,7 @@ class HandshakeTests(unittest.TestCase):
         names = [t["name"] for t in resp["result"]["tools"]]
         self.assertEqual(names, ["look", "windows", "focus", "open_app",
                                  "move", "click", "elements", "drag",
-                                 "scroll", "replay", "set_speed", "type_text",
+                                 "scroll", "set_speed", "type_text",
                                  "press", "run_actions", "run_code"])
         for tool in resp["result"]["tools"]:
             self.assertIn("inputSchema", tool)
@@ -597,7 +597,7 @@ class WindowTests(unittest.TestCase):
 
 
 class ResponsivenessTests(unittest.TestCase):
-    """Times from SPEC.md "Speed and Responsiveness" for piece 1.
+    """Times the server promises for its first tools.
 
     Fake mode does not capture a real screen, so the whole-screen look
     budget is measured on the Pillow pipeline alone (scale + PNG encode

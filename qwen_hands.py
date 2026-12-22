@@ -2595,7 +2595,6 @@ def tool_click(args, ctx):
                 targets.append(map_.check(p[0], p[1]))
             except ValueError as e:
                 return err_result(str(e))
-    note_spots(ctx, targets)
 
     glide_s = ms(ctx, "glide_ms")
     gap_s = ms(ctx, "click_gap_ms")
@@ -2687,9 +2686,6 @@ def tool_drag(args, ctx):
         sx2, sy2 = map_.check(x2, y2)
     except ValueError as e:
         return err_result(str(e))
-    note_spots(ctx, [(sx1, sy1)])
-    if ctx.get("_recording") is not None:
-        ctx["_recording"]["to"] = [int(sx2), int(sy2)]
 
     glide_s = ms(ctx, "glide_ms")
 
@@ -2745,7 +2741,6 @@ def tool_scroll(args, ctx):
     except ValueError as e:
         return err_result(str(e))
 
-    note_spots(ctx, [(sx, sy)])
     pointer.move(sx, sy)
     pointer.wheel(-amount)  # SPEC: positive amount = down; wheel: + is up
     if look_after:
@@ -3475,35 +3470,6 @@ TOOLS = [
         },
     },
     {
-        "name": "replay",
-        "description": "Do a task again without thinking it through again. "
-                       "After it worked once, replay(save=NAME) saves what "
-                       "you did since the last open_app. replay(name=NAME) "
-                       "repeats it in one call: before each click it checks "
-                       "that the place looks as it did, waits for it or finds "
-                       "it elsewhere on the screen, and stops with a picture "
-                       "when it is not there. Not for tasks where the next "
-                       "step depends on what is shown, and never for steps "
-                       "that type a password: the text is saved.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "save": {"type": "string",
-                         "description": "save the steps under this name."},
-                "skip": {"type": "array", "items": {"type": "integer"},
-                         "description": "with save: numbers of steps to "
-                                        "leave out."},
-                "name": {"type": "string",
-                         "description": "the saved steps to do again."},
-                "texts": {"type": "array", "items": {"type": "string"},
-                          "description": "with name: other texts to type, one "
-                                         "for each type_text step."},
-                "look_after": {"type": ["boolean", "string"],
-                               "description": "as in run_actions."},
-            },
-        },
-    },
-    {
         "name": "set_speed",
         "description": "Set the speed of every pointer delay (glides, "
                        "click gaps, settle waits) and save it to the "
@@ -3871,10 +3837,6 @@ def tools_for_list():
             tool["description"] += "\n" + (
                 "Saved skills: %s." % ", ".join(names) if names
                 else "No skills are saved yet.")
-        elif tool["name"] == "replay":
-            tool = dict(tool)
-            tool["description"] += "\nSaved: %s." % (
-                ", ".join(list_replays()) or "nothing yet")
         tools.append(tool)
     return tools
 
@@ -4150,343 +4112,7 @@ def in_window(func):
     return run
 
 
-# --------------------------------------------------------------------------
-# replay: steps that worked once, again without the model
-# --------------------------------------------------------------------------
-
-REPLAYS_DIR = os.path.join(os.path.expanduser("~"), ".local", "share",
-                           "qwen-hands", "replays")
-RECORDED = ("click", "drag", "scroll", "type_text", "press", "focus",
-            "open_app", "run_code")
-RECORD_MAX = 100      # steps kept in memory
-SPOT_SIDE = 96        # the piece of screen around a click that is compared
-SPOT_SAME = 0.05      # share of its pixels that may look different
-SPOT_WAIT_S = 10.0    # how long a replay waits for it to look right
-
-
-def note_spots(ctx, points):
-    """Keep what the screen looks like where a click is about to land, for
-    replay. Never fails the action."""
-    recording = ctx.get("_recording")
-    if recording is None or recording["tool"] == "run_code":
-        return  # a program is one step, whatever it clicks
-    try:
-        recording["spots"] = [spot_at(ctx, x, y) for x, y in points] \
-            if len(points) < 3 else _spots_of(ctx, points)
-    except Exception as e:
-        recording["spots"] = None
-        log("replay: cannot keep this step (%r)" % e)
-
-
-def _spot_box(ctx, x, y):
-    screen, half = ctx["screen"], SPOT_SIDE // 2
-    x0, y0 = max(0, int(x) - half), max(0, int(y) - half)
-    return (x0, y0, min(screen.width, int(x) + half),
-            min(screen.height, int(y) + half))
-
-
-def spot_at(ctx, x, y):
-    x0, y0, x1, y1 = _spot_box(ctx, x, y)
-    return {"x": int(x), "y": int(y), "dx": int(x) - x0, "dy": int(y) - y0,
-            "image": _rgb(capture(ctx, x0, y0, x1 - x0, y1 - y0))}
-
-
-def _spots_of(ctx, points):
-    """Many places: one picture of the whole screen is quicker."""
-    full = _rgb(capture(ctx, 0, 0, ctx["screen"].width, ctx["screen"].height))
-    spots = []
-    for x, y in points:
-        box = _spot_box(ctx, x, y)
-        spots.append({"x": int(x), "y": int(y), "dx": int(x) - box[0],
-                      "dy": int(y) - box[1], "image": full.crop(box)})
-    return spots
-
-
-def recorded(name, func):
-    """The tool, remembering each call that worked, for replay(save=...)."""
-    @functools.wraps(func)
-    def run(args, ctx):
-        if ctx.get("_in_code") or ctx.get("_replaying") or \
-                ctx.get("_recording") is not None or \
-                (ctx.get("fake") is not None and not ctx.get("_record_fake")):
-            return func(args, ctx)
-        step = ctx["_recording"] = {
-            "tool": name, "app": (focused_window(ctx) or {}).get("app_id")}
-        try:
-            result = func(args, ctx)
-        finally:
-            ctx["_recording"] = None
-        if result.get("isError") or ctx.get("stopped"):
-            return result
-        step["args"] = {k: v for k, v in args.items() if k not in
-                        ("look_after", "points", "element", "mark", "window",
-                         "id", "save_as")}
-        if name == "run_code" and args.get("save_as"):
-            step["args"].pop("code", None)
-            step["args"]["skill"] = args["save_as"]
-        if name == "focus" or args.get("window") is not None:
-            win = focused_window(ctx, fresh=True) or {}
-            step["app"], step["go_to"] = win.get("app_id"), True
-        steps = ctx.setdefault("_steps", [])
-        steps.append(step)
-        del steps[:-RECORD_MAX]
-        return result
-    return run
-
-
-def step_text(step):
-    """One line on a step, for the model."""
-    args = step["args"]
-    if step["tool"] == "open_app":
-        return "open_app " + clean(args.get("command"), 60)
-    if step["tool"] == "type_text":
-        return "type_text %r" % clean(args.get("text"), 40)
-    if step["tool"] == "press":
-        return "press " + clean(args.get("keys"), 40)
-    if step["tool"] == "run_code":
-        return "run_code " + clean(args.get("skill") or "(a program)", 40)
-    if step["tool"] == "focus":
-        return "focus %s" % clean(step.get("app"), 40)
-    places = len(step.get("spots") or ())
-    return step["tool"] + (" at %d places" % places if places > 1 else "")
-
-
-def replay_path(name):
-    return os.path.join(REPLAYS_DIR, name + ".json")
-
-
-def list_replays():
-    try:
-        return sorted(f[:-5] for f in os.listdir(REPLAYS_DIR)
-                      if f.endswith(".json") and
-                      re.fullmatch(SKILL_NAME_RE, f[:-5]))
-    except OSError:
-        return []
-
-
-def save_replay(ctx, name, skip):
-    steps = ctx.get("_steps") or []
-    for i in range(len(steps) - 1, -1, -1):  # the task began with its app
-        if steps[i]["tool"] == "open_app":
-            steps = steps[i:]
-            break
-    lines = ["%d. %s" % (i, step_text(s)) for i, s in enumerate(steps, 1)]
-    kept = [s for i, s in enumerate(steps, 1) if i not in skip]
-    if not kept:
-        return err_result("there are no steps to save yet: do the task once, "
-                          "then save it.")
-    out = []
-    for step in kept:
-        if step["tool"] in ("click", "drag", "scroll") and \
-                not step.get("spots"):
-            return err_result("step \"%s\" cannot be saved: there was no "
-                              "picture of its place." % step_text(step))
-        step = dict(step)
-        spots = []
-        for spot in step.get("spots") or ():
-            buf = io.BytesIO()
-            spot["image"].save(buf, format="PNG")
-            spots.append(dict(spot, image=base64.b64encode(
-                buf.getvalue()).decode("ascii")))
-        step["spots"] = spots
-        out.append(step)
-    os.makedirs(REPLAYS_DIR, mode=0o700, exist_ok=True)
-    path = replay_path(name)
-    fd, new = tempfile.mkstemp(dir=REPLAYS_DIR)  # only this user can read it
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "steps": out}, f)
-    os.replace(new, path)
-    return {"content": [{"type": "text", "text":
-        "Saved %r with %d steps:\n%s\nWere some of them detours? Save it "
-        "again with skip=[their numbers]." % (name, len(out), "\n".join(
-            line + (" (left out)" if i in skip else "")
-            for i, line in enumerate(lines, 1)))}]}
-
-
-def load_replay(name):
-    with open(replay_path(name), encoding="utf-8") as f:
-        steps = json.load(f)["steps"]
-    for step in steps:
-        if step["tool"] not in RECORDED:
-            raise ValueError("unknown step")
-        for spot in step["spots"]:
-            spot["image"] = _rgb(base64.b64decode(spot["image"]))
-    return steps
-
-
-def find_spot(ctx, spot, elsewhere):
-    """Where the saved piece of screen is now, as the (x, y) to click, or
-    None. The same place first; with `elsewhere` the whole screen."""
-    import numpy as np
-    want = np.asarray(spot["image"]).astype(np.int16)
-    h, w = want.shape[:2]
-
-    def same(picture):
-        got = np.asarray(picture)
-        return got.shape == want.shape and float(
-            (np.abs(got - want).max(axis=2) > 24).mean()) < SPOT_SAME
-
-    screen = ctx["screen"]
-    x0, y0 = spot["x"] - spot["dx"], spot["y"] - spot["dy"]
-    if x0 + w <= screen.width and y0 + h <= screen.height and \
-            same(_rgb(capture(ctx, x0, y0, w, h))):
-        return spot["x"], spot["y"]
-    if not elsewhere:
-        return None
-    full = capture(ctx, 0, 0, screen.width, screen.height)
-    buf = io.BytesIO()
-    spot["image"].save(buf, format="PPM")
-    try:
-        x, y = _match_window(full, buf.getvalue(), np)
-    except ValueError:  # nowhere, or in two places
-        return None
-    if not same(_rgb(full).crop((x, y, x + w, y + h))):
-        return None
-    return x + spot["dx"], y + spot["dy"]
-
-
-def wait_for_spots(ctx, spots):
-    """The places to click once they all look as they did, else None."""
-    start = time.monotonic()
-    search_at = start + 1.0  # an app may still be opening: wait first
-    while not ctx.get("stopped"):
-        now = time.monotonic()
-        search = now >= search_at
-        places = []
-        for spot in spots:
-            place = find_spot(ctx, spot, search)
-            if place is None:
-                break
-            places.append(place)
-        else:
-            return places
-        if search:
-            search_at = time.monotonic() + 1.5
-        if now - start > SPOT_WAIT_S or pause(ctx, 0.05):
-            return None
-    return None
-
-
-def wait_for_app(ctx, step):
-    """True once the step's app has the focus (brought there if the step
-    named its window)."""
-    app = step.get("app")
-    if not app:
-        return True
-    end = time.monotonic() + SPOT_WAIT_S
-    while not ctx.get("stopped"):
-        if (focused_window(ctx, fresh=True) or {}).get("app_id") == app:
-            return True
-        if step.get("go_to"):
-            wins = json.loads(_text_of(tool_windows({}, ctx)))
-            ids = [w["id"] for w in wins if w.get("app") == app]
-            if len(ids) == 1:
-                tool_focus({"id": ids[0], "look_after": False}, ctx)
-        if time.monotonic() > end or pause(ctx, 0.1):
-            return False
-    return False
-
-
-def replay_step(ctx, step):
-    """Do one saved step; an error text, or None when it ran."""
-    args = dict(step["args"])
-    if step["tool"] in LOOK_AFTER_TOOLS or step["tool"] == "run_code":
-        args["look_after"] = False
-    # also for clicks: an empty spot looks the same in every app
-    if step["tool"] not in ("open_app", "run_code"):
-        if not wait_for_app(ctx, step):
-            return "%s does not have the focus" % clean(step.get("app"), 40)
-        note_focus(ctx)
-        if step["tool"] == "focus":
-            return None
-    places = wait_for_spots(ctx, step["spots"]) if step["spots"] else []
-    if places is None:
-        return "the place to click does not look as it did when this was saved"
-    if step["tool"] == "click":
-        args["points"] = [list(p) for p in places]
-    elif step["tool"] == "scroll":
-        args["x"], args["y"] = places[0]
-    elif step["tool"] == "drag":
-        (args["x1"], args["y1"]), first = places[0], step["spots"][0]
-        args["x2"] = step["to"][0] + places[0][0] - first["x"]
-        args["y2"] = step["to"][1] + places[0][1] - first["y"]
-    cue_key(ctx, step["tool"], args)
-    result = TOOL_FUNCS[step["tool"]](args, ctx)
-    return _text_of(result) if result.get("isError") else None
-
-
-def tool_replay(args, ctx):
-    """replay(name) does saved steps again; replay(save=NAME) saves them."""
-    save, name = args.get("save"), args.get("name")
-    if (save is None) == (name is None):
-        return err_result("pass save=NAME to save the steps you just did, or "
-                          "name=NAME to do saved ones again.")
-    if not isinstance(save or name, str) or             not re.fullmatch(SKILL_NAME_RE, save or name):
-        return err_result("a name is 1-40 characters of a-z, 0-9 or _.")
-    if save is not None:
-        skip = args.get("skip") or []
-        if not isinstance(skip, list) or \
-                not all(isinstance(n, int) for n in skip):
-            return err_result("skip must be a list of step numbers.")
-        return save_replay(ctx, save, skip)
-    look_after = look_after_arg(args)
-    if look_after is None:
-        return err_result(LOOK_AFTER_ERROR)
-    try:
-        steps = load_replay(name)
-    except (OSError, ValueError, KeyError, TypeError):
-        return err_result("no saved steps named %r; there are: %s." % (
-            name, ", ".join(list_replays()) or "none"))
-    texts = args.get("texts")
-    typed = [s for s in steps if s["tool"] == "type_text"]
-    if texts is not None:
-        if not isinstance(texts, list) or len(texts) != len(typed) or \
-                not all(isinstance(t, str) and t for t in texts):
-            return err_result("texts must be a list of %d strings, one for "
-                              "each text it types." % len(typed))
-        for step, text in zip(typed, texts):
-            step["args"]["text"] = text
-    map_, start, failure = ctx["map"], time.monotonic(), None
-    ctx["_replaying"] = True
-    ctx["marks"] = []  # they belong to the picture from before
-    try:
-        for i, step in enumerate(steps, 1):
-            ctx["screen"].ensure()
-            # places are saved in screen pixels
-            map_.rect = (0, 0, ctx["screen"].width, ctx["screen"].height)
-            map_.img_w, map_.img_h = map_.rect[2:]
-            wait = i < len(steps) and _settle_after(step, steps[i])
-            if wait or i == len(steps):
-                settle_begin(ctx)
-            failure = replay_step(ctx, step)
-            if ctx.get("stopped"):
-                return err_result(STOP_MESSAGE)
-            if failure:
-                break
-            if wait:
-                settle(ctx)
-    finally:
-        ctx.pop("_replaying", None)
-        map_.refresh_default()
-    if not failure:
-        text = "replayed %r: %d steps in %.1f s." % (
-            name, len(steps), time.monotonic() - start)
-        note_focus(ctx)
-        result = finish(ctx, look_after, text, may_skip=False)
-        if result["content"][0].get("type") == "image":
-            result["content"].insert(0, {"type": "text", "text": text})
-        return result
-    text = ("replay %r stopped at step %d of %d (%s): %s. The steps before it "
-            "ran. Go on from here yourself." % (
-                name, i, len(steps), step_text(steps[i - 1]), failure))
-    picture = tool_look({}, ctx)
-    picture["content"].insert(0, {"type": "text", "text": text})
-    picture["isError"] = True
-    return picture
-
-
 TOOL_FUNCS = {
-    "replay": tool_replay,
     "look": tool_look_screen,
     "windows": tool_windows,
     "focus": tool_focus,
@@ -4502,8 +4128,6 @@ TOOL_FUNCS = {
     "run_actions": tool_run_actions,
     "run_code": tool_run_code,
 }
-for _name in RECORDED:
-    TOOL_FUNCS[_name] = recorded(_name, TOOL_FUNCS[_name])
 
 
 # --------------------------------------------------------------------------
@@ -4896,7 +4520,7 @@ def watch_words(ctx, latch, pipe):
 
 CUE_IDLE_S = float(os.environ.get("QWEN_HANDS_CUE_IDLE", "30"))  # stays up through reasoning; hides this long after the last action
 ACTING_TOOLS = {"move", "click", "drag", "scroll", "type_text", "press",
-                "open_app", "focus", "run_actions", "run_code", "replay"}
+                "open_app", "focus", "run_actions", "run_code"}
 _cue = {"state": None, "last": 0.0, "running": 0, "thread": None,
         "lock": threading.Lock()}
 
@@ -5274,9 +4898,7 @@ SERVER_INSTRUCTIONS = (
     "use run_code for loops or for anything mechanical that needs no "
     "judgment between steps (pass window= so input cannot land in another "
     "window). Save a program you will reuse with run_code(save_as=NAME) and "
-    "call it later with run_code(skill=NAME, args={...}). When the user will "
-    "want the same task again, save it with replay(save=NAME) once it "
-    "worked; replay(name=NAME) then does it without you. Skip preparations: "
+    "call it later with run_code(skill=NAME, args={...}). Skip preparations: "
     "no set_speed or windows call first, because open_app returns the new "
     "window's id and every picture names the focused window. Use focus only "
     "when that is the wrong one. To work inside one window, use "
@@ -5396,8 +5018,7 @@ def handle(msg, ctx):
             if acting:
                 cue_action(ctx, True)
                 cue_key(ctx, name, arguments)
-                if name not in ("run_actions", "run_code", "move",
-                                "replay") and \
+                if name not in ("run_actions", "run_code", "move") and \
                         look_after_arg(arguments):
                     settle_begin(ctx)  # so settle() knows what "no change" is
             result = TOOL_FUNCS[name](arguments, ctx)
