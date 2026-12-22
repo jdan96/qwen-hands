@@ -226,4 +226,4 @@ On a Mac: remove it from your AI app, delete this folder, and switch the three p
 
 ## License
 
-MIT
+MIT. The banner's font, [Outfit](https://github.com/Outfitio/Outfit-Fonts), has its own open licence in `font/OFL.txt`.

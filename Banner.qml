@@ -27,6 +27,8 @@ Item {
         return s ? [s[0].charAt(0).toUpperCase() + s[0].slice(1), s[1]] : ["", "AI is using your mouse"];
     }
     width: 500; height: 60
+    FontLoader { id: face; source: "font/Outfit-Regular.ttf" }   // licence: font/OFL.txt
+    FontLoader { source: "font/Outfit-Light.ttf" }
 
     function say() {
         const next = one.front ? two : one, last = one.front ? one : two;
@@ -94,14 +96,14 @@ Item {
                 visible: text !== ""
                 text: parent.quiet; textFormat: Text.PlainText
                 color: "#8b9094"
-                font { family: "Adwaita Sans"; pixelSize: 16 }
+                font { family: face.name; pixelSize: 15; weight: Font.Light }
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {   // it comes from the AI: never as markup
                 text: parent.clear; textFormat: Text.PlainText
                 color: "#f6f7f7"; elide: Text.ElideRight
                 width: Math.min(implicitWidth, hint.x - 58 - (verb.visible ? verb.width + 7 : 0))
-                font { family: "Adwaita Sans"; pixelSize: 16; weight: Font.Medium }
+                font { family: face.name; pixelSize: 15; letterSpacing: 0.1 }
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
@@ -121,7 +123,7 @@ Item {
             text: banner.stopped ? banner.why : "Esc twice to stop"
             textFormat: Text.PlainText
             color: "#8b9094"
-            font { family: "Adwaita Sans"; pixelSize: 12 }
+            font { family: face.name; pixelSize: 11; letterSpacing: 0.1 }
         }
 
         Rectangle {   // how far the plan is
