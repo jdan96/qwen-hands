@@ -462,12 +462,13 @@ class SessionVariablesTests(unittest.TestCase):
 
 class SettleMaskTests(unittest.TestCase):
     def test_a_toolbar_at_the_top_counts_without_the_noctalia_bar(self):
-        with mock.patch.object(q, "noctalia_popup", return_value=False):
+        with mock.patch.object(q, "noctalia_popup", return_value=False), \
+                mock.patch.object(q, "banner_top", return_value=0):
             tiles = q._tile_rects((0, 0, 1920, 1080), 1920, 1080, 1920)
             half = q._tile_rects((0, 0, 1920, 1080), 960, 540, 1920)
         self.assertTrue(any(t[1] <= 20 and t[2] >= 500 for t in tiles))
-        self.assertEqual(min(t[1] for t in tiles if t[0] == 0 and t[1] > 0), 56)
-        self.assertEqual(min(t[1] for t in half if t[0] == 0 and t[1] > 0), 28)
+        self.assertEqual(min(t[1] for t in tiles if t[0] == 0 and t[1] > 0), 60)
+        self.assertEqual(min(t[1] for t in half if t[0] == 0 and t[1] > 0), 30)
 
 
 class ProtocolTests(unittest.TestCase):

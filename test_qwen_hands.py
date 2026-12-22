@@ -168,7 +168,7 @@ class HandshakeTests(unittest.TestCase):
         names = [t["name"] for t in resp["result"]["tools"]]
         self.assertEqual(names, ["look", "windows", "focus", "open_app",
                                  "move", "click", "elements", "drag",
-                                 "scroll", "set_speed", "type_text",
+                                 "scroll", "replay", "set_speed", "type_text",
                                  "press", "run_actions", "run_code"])
         for tool in resp["result"]["tools"]:
             self.assertIn("inputSchema", tool)
@@ -597,7 +597,7 @@ class WindowTests(unittest.TestCase):
 
 
 class ResponsivenessTests(unittest.TestCase):
-    """Times the server promises for its first tools.
+    """Times from SPEC.md "Speed and Responsiveness" for piece 1.
 
     Fake mode does not capture a real screen, so the whole-screen look
     budget is measured on the Pillow pipeline alone (scale + PNG encode
@@ -1740,7 +1740,7 @@ class ElementTests(unittest.TestCase):
         self.assertIn("elements()", result["content"][0]["text"])
         self.assertEqual(self.s.actions(), [])
 
-    def test_click_element_duplicate_names_clicks_the_first(self):
+    def test_click_element_duplicate_names_clicks_none(self):
         dup = [
             {"role": "push button", "name": "OK",
              "x": 100, "y": 100, "width": 20, "height": 20},
@@ -1752,9 +1752,10 @@ class ElementTests(unittest.TestCase):
         s.request("initialize", {"protocolVersion": "2024-11-05"})
         result = s.call_tool("click", {"element": "OK",
                                        "look_after": False})
-        self.assertFalse(result.get("isError"), result)
-        # first match wins: centre of the first box, not the second
-        self.assertEqual(self.pointers(s), [(110, 110)])
+        # which one is meant is the model's choice, not a guess
+        self.assertTrue(result.get("isError"))
+        self.assertIn("2 elements", result["content"][0]["text"])
+        self.assertEqual(self.pointers(s), [])
 
     def test_click_points_and_element_together_is_an_error(self):
         self.s.clear_actions()

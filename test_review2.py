@@ -127,7 +127,7 @@ class SettleTests(unittest.TestCase):
         tiles = q._tile_rects((0, 0, 2560, 1440), 2560, 1440, 2560)
         band = [t for t in tiles if t[1] == q.SETTLE_BAR_H]
         self.assertEqual(len(band), 2)  # left and right of the bubble
-        self.assertTrue(all(t[3] == q.SETTLE_SKIP_TOP for t in band))
+        self.assertTrue(all(t[3] == q.settle_mask()[0] for t in band))
 
 
 class StopLatchTests(unittest.TestCase):
@@ -372,7 +372,9 @@ class PopupTests(unittest.TestCase):
             first = open(p.path).read().split("\n")
             p.beat()
             second = open(p.path).read().split("\n")
-            p.show(False)
+            p.show(False)  # it fades out by itself...
+            self.assertEqual(open(p.path).read().split("\n")[3], "gone")
+            p.end()  # ...and is ended if it does not
         self.assertEqual(first[1:3], ["ctrl+l", "1"])
         self.assertNotEqual(first[0], second[0])  # the heartbeat moves
         self.assertFalse(os.path.exists(p.path))

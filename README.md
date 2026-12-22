@@ -21,7 +21,8 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 
 - **Works with the model you already use.** Claude Code, Qwen Code, Codex or any other MCP client, with a cloud model or one on your own GPU. It has to read pictures and call tools.
 - **Your real desktop.** Your apps, windows and browser, on Wayland or macOS. No virtual machine and no browser plugin.
-- **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry many clicks, so the model spends fewer turns.
+- **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry a whole plan, so the model spends fewer turns.
+- **It clicks by name.** The model can say `click "Continue"` for a button it hasn't seen yet. qwen-hands waits until that button is there, reads the screen and clicks it. On a test desktop, one call books a trip across several pages: 19 steps in about 10 seconds.
 - **You stay in charge.** Move the mouse or press Esc twice and it stops at once.
 
 ## Quick start
@@ -63,7 +64,7 @@ Something not working? `./install.sh --check` tells you what is missing and how 
 > [!IMPORTANT]
 > **Move the mouse or press Esc twice** and it stops. While an action is running, any key, click or scroll of yours stops it too. It stays stopped until you press **Enter** in the AI app, at least 3 seconds after its last refused try.
 
-Your own mouse and keyboard keep working the whole time. A popup shows while the AI has control, with its last key or click, and says when you stopped it. It does not show while the AI only looks at the screen.
+Your own mouse and keyboard keep working the whole time. A small banner shows while the AI has control, with the step it is on (on a Mac: its last key or click), and says when you stopped it. It does not show while the AI only looks at the screen.
 
 Treat it like handing someone your keyboard: the model can reach whatever you can, and a web page can contain text that tries to trick it. With a cloud model, the pictures of your screen leave your computer. Close what you don't want it to see, and stay near for anything you couldn't undo.
 
@@ -72,12 +73,13 @@ Treat it like handing someone your keyboard: the model can reach whatever you ca
 | Tool | What it does |
 |---|---|
 | `look` | Takes a picture of the screen or the focused window, or zooms into a region |
-| `click` / `move` / `drag` / `scroll` | Uses the mouse. One `click` call can click many places |
-| `type_text` / `press` | Types text or presses keys like `ctrl+l` |
+| `click` / `move` / `drag` / `scroll` | Uses the mouse. `click` takes the words on a button, or one or many places |
+| `type_text` / `press` | Types text, into a field by its label if you like, or presses keys like `ctrl+l` |
 | `open_app` / `windows` / `focus` | Starts apps, lists windows and switches between them |
 | `elements` | Finds buttons and fields by name and numbers them on the picture |
 | `run_actions` | Does several actions in one call and returns one picture at the end |
 | `run_code` | Runs a short Python program the model wrote, in a sandbox without network or access to your home folder. Good ones can be saved and reused |
+| `replay` | Saves the steps of a task that worked and does them again without the model. It finds each button by its label, and stops if that label isn't there |
 | `set_speed` | From `instant` to `slow`, which glides so you can follow it |
 
 Every action can return a fresh picture in the same call, so the model doesn't have to ask for one.
@@ -115,6 +117,7 @@ macOS gives permissions to the app the server runs in, so to your terminal, and 
 - Coordinates are points; zoomed pictures use all the pixels of a Retina display.
 - A menu bar icon shows that the screen is recorded, until 30 s after the last picture.
 - While a password field has the focus, or your terminal's Secure Keyboard Entry is on, macOS hides the keyboard from the stop watcher. Moving the mouse still stops the AI, but Esc doesn't, and Enter can't allow it again.
+- Clicking by name and `replay` need Tesseract (`brew install tesseract`). Neither has been tried on a Mac yet.
 - `run_code` uses Apple's `sandbox-exec`, and the program can't start other programs.
 - [docs/mac-live-test.md](docs/mac-live-test.md) is a five-minute test of the rest.
 
@@ -140,6 +143,7 @@ Install your distro's versions of these, then run `SKIP_PACKAGES=1 ./install.sh`
 - KDE Plasma: the libsystemd development files, and `spectacle` as a fallback
 - X11: `xdotool`
 - `bubblewrap` for `run_code`
+- `tesseract` and its English language data, for clicking by name and `replay`. Other languages work too if you install their data
 - `qml6` and `layer-shell-qt` for the popup
 - `python-gobject` and `at-spi2-core` for `elements`
 
@@ -184,6 +188,8 @@ Environment variables for the server:
 | `QWEN_HANDS_MAX_SIDE` | Longest side of a picture in pixels, 1280 by default |
 | `QWEN_HANDS_CUE_IDLE` | Seconds the popup stays after the last action, 30 by default |
 | `QWEN_HANDS_NO_CUE=1` | No popup |
+| `QWEN_HANDS_SHOW=1` | For demos: outlines what is clicked next and moves the pointer slowly enough to follow |
+| `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |
 | `QWEN_HANDS_TIMING` | Path of a file that gets one line per call: how long it took and on what |
 | `QWEN_HANDS_FAKE` | Path of a log file. Nothing real happens; every action is written there |
 
@@ -193,11 +199,11 @@ Environment variables for the server:
 <summary><b>Development</b></summary>
 
 ```bash
-python3 runtests.py # all tests, about 30 seconds
+python3 runtests.py # all tests, a minute or two
 python3 bench.py    # how long each tool takes
 ```
 
-The tests never touch your mouse. To add a desktop, add one class to `qh_desktop.py`. `gym/` starts a hidden Sway session where a model can practise while you keep using your computer; it isn't connected to the server yet.
+The tests never touch your mouse. To add a desktop, add one class to `qh_desktop.py`. `gym/simdesk.py` is a pretend desktop with real windows, so a model can work in it while you keep using your computer. `python3 gym/ask.py results` lets Claude do five everyday tasks there and measures time and mistakes (it needs PySide6 and uses your Claude plan).
 
 </details>
 

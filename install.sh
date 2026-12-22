@@ -88,7 +88,8 @@ case "${XDG_CURRENT_DESKTOP:-}" in
         esac ;;
 esac
 PKGS=(python python-evdev python-pillow python-numpy python-gobject at-spi2-core
-      bubblewrap libxkbcommon gcc pkgconf qt6-declarative layer-shell-qt)
+      bubblewrap libxkbcommon gcc pkgconf qt6-declarative layer-shell-qt
+      tesseract tesseract-data-eng)
 if [ $KIND = kwin ]; then PKGS+=(spectacle systemd-libs); else PKGS+=(grim wtype wayland wl-clipboard); fi
 if [ "${XDG_SESSION_TYPE:-}" = x11 ]; then PKGS+=(xdotool); fi
 case "${XDG_CURRENT_DESKTOP:-}" in *GNOME*) PKGS+=(gnome-screenshot) ;; esac

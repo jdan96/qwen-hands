@@ -104,6 +104,11 @@ def main():
     line(bool(popup) or None, "popup", popup or "none: nothing on screen will "
          "show that the AI is driving", "it needs layer-shell-qt and "
          "qt6-declarative, and a desktop with layer-shell (not GNOME or X11)")
+    import qh_text
+    wrong = qh_text.Reader().error()
+    line(not wrong or None, "words", wrong or "can be read from the screen",
+         "without it the AI clicks by coordinates only, and replay does not "
+         "save")
     if shutil.which("bwrap"):
         attempt("run_code sandbox", sandbox, "your system may not allow "
                 "unprivileged user namespaces, which bubblewrap needs")
