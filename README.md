@@ -11,9 +11,9 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 ![macOS](https://img.shields.io/badge/macOS-14%2B-999999?logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-6b4fbb)
 
-<img src="docs/mines-20s.gif" width="480" alt="An AI wins a game of Minesweeper in 20 seconds through qwen-hands, shown in real time">
+<img src="docs/mines-9s.gif" width="480" alt="An AI wins a game of Minesweeper in 9 seconds through qwen-hands, shown in real time">
 
-<sub>Claude Haiku 5.5 wins Minesweeper in 20 seconds. Real time, made from the pictures the AI took while playing. The rings are its clicks; the clock and the end card are added.</sub>
+<sub>Claude Opus 5.6 wins Minesweeper in 9 seconds. Real screen recording, not sped up.</sub>
 
 </div>
 
