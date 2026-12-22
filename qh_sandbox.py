@@ -42,10 +42,16 @@ DEFAULT_TIMEOUT_S = 60.0     # wall clock for one run
 DEFAULT_MAX_CALLS = 1000000  # api calls per run (the time limit and the stop key are the real limits)
 MEMORY_LIMIT = 1 << 30       # 1 GiB address space
 FILE_LIMIT = 16 << 20        # 16 MiB per written file
+REQUEST_LIMIT = 4 << 20      # 4 MiB for one api call's arguments
 
 # Runs inside the box: connects `api` to the socket, then runs the program.
 BOOTSTRAP = r'''
 import base64, io, json, os, socket, sys
+if %(limits)r:  # hard limits: the program cannot raise them again
+    import resource
+    for _what, _most in %(limits)r:
+        resource.setrlimit(getattr(resource, _what), (_most, _most))
+    del resource, _what, _most
 _sock = socket.socket(fileno=%(fd)d)
 _rfile = _sock.makefile("r", encoding="utf-8")
 _next_id = [0]
@@ -105,9 +111,11 @@ class _Api:
         return fn
 
 api = _Api(%(names)r)
-if os.path.isdir(%(skills)r):
-    sys.path.insert(0, %(skills)r)  # saved skills import each other
 sys.path += %(packages)r
+if os.path.isdir(%(skills)r):  # saved skills import each other; last, so
+    sys.path.append(%(skills)r)  # none can take the place of a real module
+import builtins
+builtins.api, builtins.SandboxError = api, SandboxError  # for those skills
 if sys.platform == "darwin":
     try:
         open("/etc/hosts").close()
@@ -192,7 +200,8 @@ def mac_argv(workdir, skills=None):
         while path != "/":
             path = os.path.dirname(path)
             parents.add(path)
-    q = json.dumps  # the profile's strings are quoted like JSON's
+    def q(path):  # quoted like JSON's strings, but it has no \\u
+        return json.dumps(path, ensure_ascii=False)
     profile = MAC_PROFILE % {
         "python": q(python), "work": q(workdir),
         "skills": q(skills or workdir),
@@ -218,7 +227,7 @@ def _mac_memory_guard(proc, killed):
 def bwrap_argv(workdir, python="/usr/bin/python3", skills=None):
     """The bwrap command line for one run, with `workdir` writable as /work
     and the `skills` folder, when given, read-only as /skills."""
-    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+    argv = ["bwrap", "--unshare-all", "--hostname", "box", "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", "/usr", "/usr"]
     for name in ("lib", "lib64", "bin", "sbin"):  # merged-/usr systems
         if os.path.islink("/" + name):
@@ -237,11 +246,19 @@ def bwrap_argv(workdir, python="/usr/bin/python3", skills=None):
 
 
 def _limits(cpu_s):
+    """Linux: for the bootstrap, which sets them before the program starts.
+    PROCESSES counts inside the box only (it has its own user namespace)."""
+    return [("RLIMIT_AS", MEMORY_LIMIT), ("RLIMIT_FSIZE", FILE_LIMIT),
+            ("RLIMIT_CPU", cpu_s), ("RLIMIT_CORE", 0),
+            ("RLIMIT_NPROC", PROCESSES)]
+
+
+PROCESSES = 256  # numpy starts a thread per core
+
+
+def _mac_limits(cpu_s):
     def apply():
-        if MAC:
-            signal.alarm(cpu_s)  # also ends it when this server was killed
-        else:
-            resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+        signal.alarm(cpu_s)  # also ends it when this server was killed
         resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -277,7 +294,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     parent, child = socket.socketpair()
     # the child's end keeps its number through bwrap (pass_fds)
     fields = {"fd": child.fileno(), "names": names, "work": "/work",
-              "skills": "/skills", "packages": []}
+              "skills": "/skills", "packages": [],
+              "limits": [] if MAC else _limits(int(timeout_s) + 5)}
     extra = {}
     if MAC:
         workdir = os.path.realpath(workdir)
@@ -287,7 +305,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
         argv = mac_argv(workdir, skills)
         extra = {"cwd": workdir, "env": {
             "HOME": workdir, "TMPDIR": workdir, "PATH": "/usr/bin",
-            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}}
+            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"},
+            "preexec_fn": _mac_limits(int(timeout_s) + 5)}
     else:
         argv = bwrap_argv(os.path.abspath(workdir),
                           skills=os.path.abspath(skills) if skills else None)
@@ -296,8 +315,9 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, pass_fds=(child.fileno(),),
-        preexec_fn=_limits(int(timeout_s) + 5), start_new_session=True, **extra)
+        start_new_session=True, **extra)
     child.close()
+    parent.settimeout(5)  # a program that never reads its answers ends
     too_big = []
     if MAC:
         threading.Thread(target=_mac_memory_guard, args=(proc, too_big),
@@ -340,6 +360,9 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
                     socket_open = False
                     continue
                 buf += chunk
+                if len(buf) > REQUEST_LIMIT and b"\n" not in buf:
+                    reason = "too much"
+                    break
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     if stopped():
@@ -350,7 +373,13 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
                         reason = "budget"
                         break
                     reply = _serve(line, handler, names)
-                    parent.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                    try:
+                        parent.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                    except (TimeoutError, socket.timeout):  # two until 3.10
+                        reason = "not reading"
+                        break
+                    except (BrokenPipeError, ConnectionResetError):
+                        break  # it ended without waiting for the answer
                 if reason:
                     break
             if reason:
@@ -377,7 +406,10 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
         reason = "done" if proc.returncode == 0 else "error"
     notes = {"timeout": "stopped: the program ran longer than %gs." % timeout_s,
              "stopped": "stopped: the user took over.",
-             "budget": "stopped: more than %d api calls." % max_calls}
+             "budget": "stopped: more than %d api calls." % max_calls,
+             "too much": "stopped: one api call was larger than %d MiB."
+                         % (REQUEST_LIMIT >> 20),
+             "not reading": "stopped: the program did not read an answer."}
     if too_big:
         reason = "error"
         notes["error"] = "stopped: more than %d MiB of memory." % (MEMORY_LIMIT >> 20)

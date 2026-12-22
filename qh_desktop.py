@@ -65,6 +65,10 @@ def ppm_from_image(img):
     return buf.getvalue()
 
 
+def ours_first(devices):
+    return sorted(devices, key=lambda d: d.get("name") != "qwen-hands")
+
+
 class Backend:
     name = "generic"
     wayland = True
@@ -191,7 +195,8 @@ class Sway(Backend):
         self.msg("[con_id=%d]" % int(wid), "focus")
 
     def keyboard_layouts(self):
-        for dev in json.loads(self.msg("-t", "get_inputs", "-r")):
+        # each keyboard has its own active layout: ours types
+        for dev in ours_first(json.loads(self.msg("-t", "get_inputs", "-r"))):
             if dev.get("type") == "keyboard" and dev.get("xkb_layout_names"):
                 return {"names": dev["xkb_layout_names"],
                         "current_idx": dev.get("xkb_active_layout_index", 0)}
@@ -234,8 +239,10 @@ class Hyprland(Backend):
         self.ctl("dispatch", "focuswindow", "address:0x%x" % int(wid))
 
     def keyboard_layouts(self):
-        for kb in json.loads(self.ctl("-j", "devices")).get("keyboards", []):
-            if kb.get("main", True) and kb.get("layout"):
+        for kb in ours_first(json.loads(self.ctl("-j", "devices")).get(
+                "keyboards", [])):
+            if (kb.get("main", True) or kb.get("name") == "qwen-hands") and \
+                    kb.get("layout"):
                 names = [n.strip() for n in kb["layout"].split(",")]
                 return {"names": names,
                         "current_idx": kb.get("active_layout_index", 0)}
@@ -323,6 +330,7 @@ class X11(Backend):
 class _FullScreenshot(Backend):
     """Desktops without a region capture tool: take the whole screen with
     the desktop's own tool, then cut the rectangle out."""
+    scaled = False  # True when outputs() does not come from the picture
 
     def shot_argv(self, path):
         raise NotImplementedError
@@ -334,7 +342,13 @@ class _FullScreenshot(Backend):
             self.run(self.shot_argv(path))
             img = Image.open(path)
             img.load()
-        return ppm_from_image(img.crop((x, y, x + w, y + h)))
+        # the picture has the screen's real pixels: more than x, y at a scale
+        screens = [o["logical"] for o in self.outputs().values()] \
+            if self.scaled else []
+        s = img.width / float(max(o["x"] + o["width"] for o in screens)) \
+            if screens else 1
+        return ppm_from_image(img.crop(tuple(
+            int(round(v * s)) for v in (x, y, x + w, y + h))))
 
     def outputs(self):
         from PIL import Image
@@ -357,8 +371,12 @@ const out = {active: null, windows: [], screens: [],
              cursor: [workspace.cursorPos.x, workspace.cursorPos.y]};
 const list = workspace.stackingOrder || workspace.windowList();
 for (const w of list) {
+    if (!w.caption && String(w.resourceClass) === "qml") {  // our popup
+        // Plasma 6.7 and later: keep it out of the AI's pictures
+        try { w.excludeFromCapture = true; } catch (e) {}
+        continue;
+    }
     if (!w.normalWindow && !w.dialog) continue;
-    if (!w.caption && String(w.resourceClass) === "qml") continue;  // our popup
     const g = w.clientGeometry || w.frameGeometry;
     const id = String(w.internalId);
     if (w.active) out.active = id;
@@ -428,7 +446,7 @@ class KDE(_FullScreenshot):
                 gw, gh, rgb = self._helper.grab(x, y, w, h)
                 return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
             except Exception:
-                pass  # not allowed yet, or KWin is busy: spectacle
+                self.scaled = True  # not allowed, or busy: spectacle
         return super().capture(x, y, w, h)
 
     def _script(self, text):
@@ -693,6 +711,38 @@ class MacOS(Backend):
 
 BACKENDS = {"niri": Niri, "sway": Sway, "hyprland": Hyprland, "x11": X11,
             "kde": KDE, "gnome": Gnome, "macos": MacOS, "generic": Backend}
+
+
+SESSION_VARS = ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "NIRI_SOCKET",
+                "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE",
+                "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+                "DBUS_SESSION_BUS_ADDRESS")
+
+
+def fill_env(env=None, runner=run):
+    """Some AI apps start servers without the desktop's variables. Take them
+    from the user's systemd session then (only these names)."""
+    env = os.environ if env is None else env
+    if sys.platform == "darwin" or env.get("WAYLAND_DISPLAY") or \
+            env.get("DISPLAY"):
+        return
+    run_dir = env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        out = runner(["systemctl", "--user", "show-environment"])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        out = ""
+    for line in out.splitlines():
+        name, _, value = line.partition("=")
+        if name in SESSION_VARS and value and not value.startswith("$'"):
+            env.setdefault(name, value)
+    if not env.get("WAYLAND_DISPLAY") and not env.get("DISPLAY"):
+        try:
+            found = sorted(n for n in os.listdir(run_dir)
+                           if n.startswith("wayland-") and "." not in n)
+        except OSError:
+            found = []
+        if found:
+            env["WAYLAND_DISPLAY"] = found[0]
 
 
 def detect(env=None):

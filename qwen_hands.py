@@ -10,6 +10,7 @@ External commands (all optional in QWEN_HANDS_FAKE=FILE mode):
 """
 
 import base64
+import functools
 import io
 import json
 import math
@@ -19,6 +20,7 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,7 +56,8 @@ SETTLE_BUBBLE_HALF_W = 640  # centred band is skipped, so a URL bar still counts
 SETTLE_NAV_S = 0.5       # after Return or a click in a browser, a page may start changing this late
 SETTLE_NAV_STABLE_S = 0.3  # ...and a first quick change (a pressed link) is not the load yet
 SETTLE_BUSY_COUNT = 3     # a tile changing this often...
-SETTLE_BUSY_SPAN_S = 0.25  # ...over at least this long animates by itself
+SETTLE_BUSY_SPAN_S = 0.6   # ...over at least this long animates by itself
+SETTLE_BUSY_AGAIN_S = 0.25  # ...sooner when it also did after the last action
 SETTLE_GRID = (8, 6)     # settle watches the screen as 8x6 tiles
 SETTLE_UNCHANGED_S = 0.35  # "did not change" only after this long without a change
 SETTLE_UNCHANGED_CLICK_S = 0.5  # ...after a click or Return, which can act late
@@ -106,6 +109,43 @@ def _in_browser(ctx):
     return any(b in app for b in BROWSER_APPS)
 
 
+_spent = {}  # ms per step of the running call, for QWEN_HANDS_TIMING
+
+
+def timed(name):
+    """Count a function's time under `name` (outermost call only)."""
+    def wrap(func):
+        @functools.wraps(func)
+        def run(*args, **kwargs):
+            start = time.monotonic()
+            before = _spent.get(name, 0)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _spent[name] = before + (time.monotonic() - start) * 1000
+        return run
+    return wrap
+
+
+def write_timing(tool, start, result):
+    """One JSON line per call in the file QWEN_HANDS_TIMING names."""
+    path = os.environ.get("QWEN_HANDS_TIMING")
+    if not path:
+        return
+    line = {"t": round(time.time(), 3), "tool": tool,
+            "ms": round((time.monotonic() - start) * 1000, 1),
+            "error": bool(result.get("isError")),
+            "pictures": sum(c.get("type") == "image"
+                            for c in result.get("content", ()))}
+    line.update({k + "_ms": round(v, 1) for k, v in list(_spent.items())})
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError as e:
+        log("QWEN_HANDS_TIMING: %s" % e)
+
+
+@timed("settle")
 def settle(ctx, wait_s=None):
     """Wait after an action until the screen has settled (S1).
 
@@ -151,6 +191,8 @@ def settle(ctx, wait_s=None):
         first = [None] * n   # when each tile first changed
         last = [None] * n    # when each tile last changed
         count = [0] * n      # how often it changed
+        seen = ctx.get("_busy") or (None, ())
+        again = seen[1] if seen[0] == rect else ()
         while True:
             cur = _probe(ctx, rect)
             now = time.monotonic()
@@ -166,8 +208,11 @@ def settle(ctx, wait_s=None):
             # a tile that keeps changing animates on its own (a terminal
             # spinner, a clock, a video): it is not the action's effect
             busy = [count[t] >= SETTLE_BUSY_COUNT and
-                    last[t] - first[t] >= SETTLE_BUSY_SPAN_S
+                    last[t] - first[t] >= (SETTLE_BUSY_AGAIN_S if t in again
+                                           else SETTLE_BUSY_SPAN_S)
                     for t in range(n)]
+            if any(busy):
+                ctx["_busy"] = (rect, {t for t in range(n) if busy[t]})
             moved = [t for t in range(n) if last[t] is not None and not busy[t]]
             if browser and base_title is not None and \
                     (focused_window(ctx) or {}).get("title") != base_title:
@@ -209,24 +254,36 @@ def _wait_for_change(ctx, rect, seconds):
         log("capture helper wait failed (%s)" % e)
 
 
+def settle_mask():
+    """(height of the popup's band, height of the bar above it, half the
+    popup's width): what settle does not look at. bubble.qml's popup is
+    smaller, and there the top of the screen may be an app's own toolbar."""
+    if noctalia_popup():
+        return SETTLE_SKIP_TOP, SETTLE_BAR_H, SETTLE_BUBBLE_HALF_W
+    return 56, 0, 380
+
+
 def _tile_rects(rect, pw, ph, screen_w=None):
     """The tiles settle watches, as (x0, y0, x1, y1) in the rectangle's own
     pixels: a grid below the bubble's band, plus the parts of that band
     beside the bubble (where a browser's address bar is)."""
     import numpy as np
-    x, y = rect[0], rect[1]
+    s = pw / float(rect[2] or pw)  # picture pixels per screen pixel
+    x, y = int(rect[0] * s), int(rect[1] * s)
+    screen_w = int(screen_w * s) if screen_w else None
+    skip, bar, half = (int(v * s) for v in settle_mask())
     cols, rows = SETTLE_GRID
-    top = SETTLE_SKIP_TOP - y
+    top = skip - y
     top = top if 0 < top and ph > top + 20 else 0
     hs = np.linspace(top, ph, rows + 1).astype(int)
     ws = np.linspace(0, pw, cols + 1).astype(int)
     tiles = [(int(ws[c]), int(hs[r]), int(ws[c + 1]), int(hs[r + 1]))
              for r in range(rows) for c in range(cols)]
-    band0, band1 = max(0, SETTLE_BAR_H - y), top
+    band0, band1 = max(0, bar - y), top
     if band1 - band0 >= 4:
         mid = (screen_w or pw) // 2 - x
-        left = min(pw, max(0, mid - SETTLE_BUBBLE_HALF_W))
-        right = max(0, min(pw, mid + SETTLE_BUBBLE_HALF_W))
+        left = min(pw, max(0, mid - half))
+        right = max(0, min(pw, mid + half))
         if left >= 16:
             tiles.append((0, band0, left, band1))
         if pw - right >= 16:
@@ -304,6 +361,10 @@ def take_shot(ctx, rect):
     return None
 
 
+CAPTURE_RETRY_S = 10
+
+
+@timed("capture")
 def capture(ctx, x, y, w, h, side=None):
     """PPM (real) or PNG (fake) bytes of a screen rectangle: the persistent
     capture helper when it runs, grim otherwise. `side` asks a "fine" helper
@@ -313,25 +374,55 @@ def capture(ctx, x, y, w, h, side=None):
     if fake:
         return fake.grim(x, y, w, h)
     cap = ctx.get("capture")
+    if cap is None and time.monotonic() > ctx.get("capture_retry", float("inf")):
+        cap = ctx["capture"] = ctx["capture_off"]
+        ctx.pop("capture_retry")
     if getattr(cap, "fine", False):
         return cap.grab_ppm(x, y, w, h, side)  # there is nothing to fall back to
     if cap is not None:
         try:
             return cap.grab_ppm(x, y, w, h)
         except Exception as e:
-            log("capture helper failed (%s); using grim" % e)
-            ctx["capture"] = None
+            # the screen sleeps or is locked, maybe: try it again later
+            log("capture helper failed (%s); using grim for a while" % e)
+            ctx["capture"], ctx["capture_off"] = None, cap
+            ctx["capture_retry"] = time.monotonic() + CAPTURE_RETRY_S
     return real_grim(x, y, w, h)
+
+
+def left_view(ctx):
+    """True once, when the pictures stay on one window's place but another
+    window has the focus now."""
+    view = ctx.get("_view")
+    if not view or tuple(ctx["map"].rect or ()) != tuple(view[0]) or \
+            (focused_window(ctx) or {}).get("id") == view[1]:
+        return False
+    ctx.pop("_view", None)
+    return True
 
 
 def finish(ctx, look_after, text, may_skip=True):
     """The end of an acting tool: with look_after, wait for the screen and
     return a picture, or a short text when the screen surely did not change;
     without, return `text`. look_after "small" sends a small picture;
-    "changed" sends only the part of the screen that changed."""
+    "changed" sends only the part of the screen that changed; "window"
+    zooms to the focused window, and later pictures stay there."""
     if not look_after:
         return {"content": [{"type": "text", "text": text}]}
     changed = settle(ctx)
+    view = None
+    if look_after == "window" and not ctx.get("stopped"):
+        view, _ = focused_window_rect(ctx)  # not found: the usual picture
+        if view == ctx["map"].rect:
+            view = None
+    if view:
+        ctx["_view"] = (view, (focused_window(ctx) or {}).get("id"))
+        ctx.pop("_auto_crop", None)
+        ctx["_look_rect"] = view
+        return tool_look({}, ctx)
+    if left_view(ctx):
+        ctx["map"].refresh_default()
+        changed = True  # what the model saw last is not in front any more
     if changed is False and may_skip and not ctx.get("stopped"):
         return {"content": [{"type": "text", "text": text +
                              " The screen below the top bar did not change, "
@@ -364,15 +455,15 @@ CHANGED_MAX_SHARE = 0.5   # a bigger change sends the whole picture
 
 
 def look_after_arg(args):
-    """args["look_after"]: True (default), False, "small" or "changed";
-    else None."""
+    """args["look_after"]: True (default), False, "small", "changed" or
+    "window"; else None."""
     value = args.get("look_after", True)
-    if isinstance(value, bool) or value in ("small", "changed"):
+    if isinstance(value, bool) or value in ("small", "changed", "window"):
         return value
     return None
 
 
-LOOK_AFTER_ERROR = 'look_after must be true, false, "small" or "changed".'
+LOOK_AFTER_ERROR = 'look_after must be true, false, "small", "changed" or "window".'
 
 
 def ms(ctx, key):
@@ -501,8 +592,68 @@ def err_result(message):
 
 
 # The exact message every tool returns while the user has taken over.
-STOP_MESSAGE = ("The user took over. Do nothing more. End your turn and "
-                "say where you stopped.")
+STOP_MESSAGE = ("The user took over. Do nothing more. End your turn, say "
+                "where you stopped, and tell the user to press Enter here, in "
+                "the window where they chat with you, to let you go on.")
+
+
+def say_why(ctx, result):
+    """Put what the user did into a stop message, so that nobody has to guess
+    whether it was a false alarm."""
+    why = ctx.get("stopped_why")
+    for item in result.get("content", ()) if why else ():
+        if item.get("text", "").startswith(STOP_MESSAGE):
+            item["text"] = item["text"].replace(
+                "The user took over.", "The user took over: %s." %
+                why.replace("you ", "they "), 1)
+    return result
+
+
+def pause(ctx, seconds):
+    """Sleep that ends at once when the user takes over. True = stopped."""
+    end = time.monotonic() + seconds
+    while not ctx.get("stopped"):
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.01))
+    return True
+
+
+def is_module(name):
+    """True when Python already has a module of that name."""
+    import importlib.util
+    try:
+        return name in sys.builtin_module_names or \
+            importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return True  # there is something, but it cannot be asked
+
+
+def whole_characters(value):
+    """`value` (parsed JSON) with half characters, which local models send
+    now and then, replaced: no file or pipe takes them."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            return value.encode("utf-16", "surrogatepass").decode(
+                "utf-16", "replace")
+    if isinstance(value, list):
+        return [whole_characters(v) for v in value]
+    if isinstance(value, dict):
+        return {whole_characters(k): whole_characters(v)
+                for k, v in value.items()}
+    return value
+
+
+def clean(text, limit=200):
+    """Text from the screen (a window title, a button's name) on one line, so
+    it cannot pass for lines of our own answer."""
+    text = "".join(c if c.isprintable() else " " for c in str(text or ""))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def num(value, name):
@@ -562,7 +713,7 @@ def load_fake_elements():
         try:
             elements.append({
                 "role": str(item["role"]),
-                "name": str(item["name"]),
+                "name": clean(item["name"]),
                 "x": int_num(item["x"], "x"),
                 "y": int_num(item["y"], "y"),
                 "width": int_num(item["width"], "width"),
@@ -572,6 +723,9 @@ def load_fake_elements():
             return None, ("element fixture %s: element %d is bad (%s)."
                           % (path, i, e))
     return elements, None
+
+
+ELEMENTS_S = 2.0
 
 
 def real_elements(ctx):
@@ -596,6 +750,7 @@ def real_elements(ctx):
         ox, oy, win_err = window_origin(ctx, win)
         if win_err:
             return None, win_err
+        Atspi.set_timeout(300, 1000)  # ms for an answer, for a new app
         desktop = Atspi.get_desktop(0)
         app = None
         for i in range(desktop.get_child_count()):
@@ -619,10 +774,12 @@ def real_elements(ctx):
             return None, ("no AT-SPI application matches the focused "
                           "window; is the toolkit accessibility-aware?")
         elements = []
-        # breadth-first walk: at most 1000 nodes, at most depth 32
+        # breadth-first walk: at most 1000 nodes, depth 32, 200 children each
+        # (a long table) and ELEMENTS_S seconds (an app that hangs)
         queue = [(app, 0)]
-        visited = 0
-        while queue and visited < 1000 and len(elements) < MAX_ELEMENTS:
+        visited, end = 0, time.monotonic() + ELEMENTS_S
+        while queue and visited < 1000 and len(elements) < MAX_ELEMENTS and \
+                time.monotonic() < end and not ctx.get("stopped"):
             node, depth = queue.pop(0)
             if node is None or depth > 32:
                 continue
@@ -652,7 +809,9 @@ def real_elements(ctx):
                                 "width": int(extents.width),
                                 "height": int(extents.height),
                             })
-                for i in range(node.get_child_count()):
+                for i in range(min(200, node.get_child_count())):
+                    if time.monotonic() > end:
+                        break
                     queue.append((node.get_child_at_index(i), depth + 1))
             except Exception:
                 continue  # one bad accessible must not stop the walk
@@ -677,6 +836,8 @@ def find_elements(ctx):
     elements, error = mac_elements() if desktop().name == "macos" \
         else real_elements(ctx)
     if not error:
+        for el in elements:
+            el["name"] = clean(el.get("name"))
         ctx["_elements"] = (time.monotonic(), ctx.get("_acts", 0), elements)
     return elements, error
 
@@ -872,6 +1033,7 @@ def scale_image(raw, cap=None):
     return encode_picture(img), out_w, out_h
 
 
+@timed("encode")
 def encode_picture(img):
     """Encode a Pillow image for the model: JPEG (default) or PNG."""
     buf = io.BytesIO()
@@ -880,7 +1042,8 @@ def encode_picture(img):
     else:
         if img.mode != "RGB":
             img = img.convert("RGB")
-        img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+        img.save(buf, format="JPEG", quality=JPEG_QUALITY,
+                 subsampling=0)  # full colour detail: small coloured text
     return buf.getvalue()
 
 
@@ -955,11 +1118,20 @@ def real_clipboard_get(mime):
     return p.stdout
 
 
+def real_clipboard_clear():
+    try:
+        subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def real_clipboard_set(mime, data):
     """Put `data` on the clipboard as `mime`; best effort, never raises."""
     try:
         subprocess.run(["wl-copy", "--type", mime], input=data,
-                       capture_output=True, timeout=5)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -1040,6 +1212,9 @@ def primary_output_name():
     return entries[0][0] if entries else None
 
 
+SCREEN_RECHECK_S = 5.0  # how often a tool call looks for changed outputs
+
+
 class Screen:
     """Logical screen size from `niri msg -j outputs`."""
 
@@ -1047,10 +1222,28 @@ class Screen:
         self.fake = fake
         self.width = 0
         self.height = 0
+        self.x = self.y = 0    # where this output starts in the whole layout
+        self.layout = (0, 0)   # size of all outputs together
+        self.checked = 0.0
 
-    def ensure(self):
+    def refresh(self):
+        """Read the outputs again now and then: one may have been plugged in,
+        turned off or rescaled. Keeps the old values when that fails."""
+        if self.fake or not self.width or \
+                time.monotonic() - self.checked < SCREEN_RECHECK_S:
+            return
+        try:
+            self.ensure(again=True)
+        except Exception as e:
+            log("could not read the outputs again: %s" % e)
+            self.checked = time.monotonic()
+
+    def place(self):
+        return (self.width, self.height, self.x, self.y, self.layout)
+
+    def ensure(self, again=False):
         # a Mac's main display changes when a laptop is docked: ask each time
-        if self.width and self.height and \
+        if self.width and self.height and not again and \
                 (self.fake or desktop().name != "macos"):
             return
         out = json.loads(self.fake.niri("msg", "-j", "outputs")
@@ -1076,6 +1269,19 @@ class Screen:
             h = int(mode.get("height") or 0)
         if not (w > 0 and h > 0):
             raise RuntimeError("niri outputs has no usable size")
+        boxes = []
+        for entry in entries:
+            box = entry.get("logical") or {}
+            if box.get("width") and box.get("height"):
+                boxes.append([int(box.get(k) or 0)
+                              for k in ("x", "y", "width", "height")])
+        left = min((b[0] for b in boxes), default=0)
+        top = min((b[1] for b in boxes), default=0)
+        self.layout = (max((b[0] + b[2] for b in boxes), default=w) - left,
+                       max((b[1] + b[3] for b in boxes), default=h) - top)
+        self.x = int(logical.get("x") or 0) - left
+        self.y = int(logical.get("y") or 0) - top
+        self.checked = time.monotonic()
         self.width, self.height = w, h
 
 
@@ -1173,16 +1379,24 @@ class Pointer:
         self.ui = None     # evdev.UInput, created lazily by ensure()
         self.x = None      # last known pointer position, screen pixels
         self.y = None
+        self.axes = None   # the layout size the device was made for
         self._ensure_lock = threading.Lock()
 
     def ensure(self):
         """Create the UInput device on first real use (never in fake mode).
         A call during the start-up warm-up waits for it on the lock."""
-        if self.fake or self.ui is not None:
+        if self.fake or (self.ui is not None and self._fits()):
             return
         with self._ensure_lock:  # the start-up warm-up may be creating it now
+            if self.ui is not None and not self._fits():
+                self.ui.close()  # the outputs changed: its axes are wrong now
+                self.ui = self.x = self.y = None
             if self.ui is None:
                 self._create()
+
+    def _fits(self):
+        """The device's axes still span the outputs."""
+        return self.axes is None or self.axes == self.ctx["screen"].layout
 
     def warm_up(self):
         """Real mode: create the device in the background at server start, so
@@ -1201,6 +1415,8 @@ class Pointer:
         self.evdev = evdev
         screen = self.ctx["screen"]
         screen.ensure()
+        # compositors spread an absolute pointer over all outputs together
+        axes = screen.layout
 
         def abs_code(code, maximum):
             info = evdev.AbsInfo(value=0, min=0, max=maximum,
@@ -1208,8 +1424,8 @@ class Pointer:
             return (code, info)
 
         ui = evdev.UInput({
-            evdev.ecodes.EV_ABS: [abs_code(evdev.ecodes.ABS_X, screen.width - 1),
-                           abs_code(evdev.ecodes.ABS_Y, screen.height - 1)],
+            evdev.ecodes.EV_ABS: [abs_code(evdev.ecodes.ABS_X, axes[0] - 1),
+                           abs_code(evdev.ecodes.ABS_Y, axes[1] - 1)],
             evdev.ecodes.EV_KEY: [evdev.ecodes.BTN_LEFT, evdev.ecodes.BTN_RIGHT,
                            evdev.ecodes.BTN_MIDDLE] + sorted(
                 {getattr(evdev.ecodes, "KEY_" + k) for k in
@@ -1217,6 +1433,7 @@ class Pointer:
             evdev.ecodes.EV_REL: [evdev.ecodes.REL_WHEEL],
         }, name="qwen-hands")
         time.sleep(0.5)  # let the compositor pick up the new device, or the first moves are lost
+        self.axes = axes
         self.ui = ui  # only now: ensure() callers wait on the lock until here
 
     def move(self, x, y):
@@ -1227,8 +1444,11 @@ class Pointer:
         if self.ui is None:
             self.fake.record("pointer", x=x, y=y)
             return
-        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_X, x)
-        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_Y, y)
+        screen = self.ctx["screen"]
+        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_X,
+                      screen.x + x)
+        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_Y,
+                      screen.y + y)
         self.ui.syn()
 
     def button(self, name, down):
@@ -1702,14 +1922,20 @@ def focused_window(ctx, fresh=False):
     if watch is not None and not fresh and not fake:
         known, win = watch.focused_window()
         if known:
-            return win
+            return _clean_title(win)
     out = fake.niri("msg", "-j", "focused-window") if fake \
         else real_niri("msg", "-j", "focused-window")
     try:
         win = json.loads(out) if out.strip() else None
     except json.JSONDecodeError:
         win = None
-    return win if isinstance(win, dict) else None
+    return _clean_title(win) if isinstance(win, dict) else None
+
+
+def _clean_title(win):
+    if win and win.get("title"):
+        win["title"] = clean(win["title"])
+    return win
 
 
 def focused_label(ctx):
@@ -1760,10 +1986,15 @@ def _window_origin(ctx, win):
         ctx["win_origins_gen"] = watch.generation  # windows moved: re-find
         ctx.pop("win_origins", None)
     cache = ctx.setdefault("win_origins", {})
-    if key in cache:
+    if key in cache and time.monotonic() < ctx.get("_miss_until", {}).get(
+            key, float("inf")):
         return cache[key]
     origin = _find_window_origin(ctx, fake, win, layout)
     cache[key] = origin
+    misses = ctx.setdefault("_miss_until", {})
+    misses.pop(key, None)
+    if ctx.pop("_not_seen", False):  # looking takes a second: not every time
+        misses[key] = time.monotonic() + 5
     return origin
 
 
@@ -1773,8 +2004,9 @@ def _find_window_origin(ctx, fake, win, layout):
     if isinstance(pos, (list, tuple)) and len(pos) == 2 \
             and _is_number(pos[0]) and _is_number(pos[1]):
         return int(pos[0]), int(pos[1]), None
-    # floating: niri gives the tile's place inside the workspace view
-    if win.get("is_floating"):
+    # niri gives a floating tile's place inside the workspace view, and after
+    # version 26.04 a tiled one's too
+    if win.get("is_floating") or layout.get("tile_pos_in_workspace_view"):
         pos = layout.get("tile_pos_in_workspace_view")
         off = layout.get("window_offset_in_tile")
         if not isinstance(off, (list, tuple)):
@@ -1812,11 +2044,19 @@ def _find_window_origin(ctx, fake, win, layout):
     clip_get = fake.clip_get if fake else real_clipboard_get
     clip_set = fake.clip_set if fake else real_clipboard_set
     try:
+        full = None
+        if screen is not None and not fake:
+            screen.ensure()
+            # before niri's "Screenshot captured" note covers a corner
+            full = capture(ctx, 0, 0, screen.width, screen.height)
         # save the clipboard, take the window's screenshot (which lands on
         # the clipboard), read it back, then put the clipboard as it was
-        saved_mime, saved = "image/png", clip_get("image/png")
-        if saved is None:
-            saved_mime, saved = "text/plain", clip_get("text/plain")
+        # (files first: a file manager offers their names as text too)
+        for saved_mime in ("text/uri-list", "image/png", "text/html",
+                           "text/plain"):
+            saved = clip_get(saved_mime)
+            if saved is not None:
+                break
         try:
             if fake:
                 fake.niri(*cmd)
@@ -1836,6 +2076,8 @@ def _find_window_origin(ctx, fake, win, layout):
         finally:
             if saved is not None:
                 clip_set(saved_mime, saved)
+            elif not fake:
+                real_clipboard_clear()  # it was empty: no picture left behind
         if shot is None:
             return 0, 0, ("cannot locate the window on screen: the window "
                           "screenshot is empty.")
@@ -1843,65 +2085,210 @@ def _find_window_origin(ctx, fake, win, layout):
             return 0, 0, ("cannot locate the window on screen: niri "
                           "reported no screen size.")
         screen.ensure()
-        full = (fake.grim(0, 0, screen.width, screen.height) if fake
-                else real_grim(0, 0, screen.width, screen.height))
-        ox, oy = _match_window(full, shot, np)
+        if fake:
+            full = fake.grim(0, 0, screen.width, screen.height)
+            ox, oy = _match_window(full, shot, np)
+        else:
+            # niri's pictures are in the screen's own pixels: scale 1.5 has
+            # more of them than places to click
+            scale = _rgb(full).width / float(screen.width)
+            shot = _without_shadow(shot, wsize, scale, np)
+            ox, oy, clean = _place_at_rest(
+                full, shot, np,
+                lambda: capture(ctx, 0, 0, screen.width, screen.height))
+            ox, oy = int(round(ox / scale)), int(round(oy / scale))
+            if clean:
+                ctx["_clean"] = (full, time.monotonic(), ctx.get("_acts", 0))
     except (OSError, RuntimeError, subprocess.TimeoutExpired,
             json.JSONDecodeError, ValueError) as e:
+        ctx["_not_seen"] = isinstance(e, WindowNotSeen)
         return 0, 0, "cannot locate the window on screen (%s)." % e
     return ox, oy, None
 
 
+def _rgb(picture):
+    return Image.open(io.BytesIO(picture)).convert("RGB")
+
+
+def _without_shadow(shot, size, scale, np):
+    """The window's picture without the shadow that GTK apps draw around
+    themselves: with it a tall window does not even fit on the screen, and
+    its place is wrong by the shadow's width."""
+    img = Image.open(io.BytesIO(shot))
+    if not (isinstance(size, (list, tuple)) and len(size) == 2 and
+            all(_is_number(v) for v in size)):
+        return shot
+    w, h = (int(round(v * scale)) for v in size)
+    if img.width <= w + 2 and img.height <= h + 2:
+        return shot
+    alpha = np.asarray(img.convert("RGBA"))[..., 3]
+    solid = alpha >= np.median(alpha) * 0.98
+    cols = np.flatnonzero(solid.mean(axis=0) > 0.5)
+    rows = np.flatnonzero(solid.mean(axis=1) > 0.5)
+    x, y = (img.width - w) // 2, (img.height - h) // 2  # when unsure: centred
+    if len(cols) and len(rows) and abs(cols[-1] + 1 - cols[0] - w) <= 2 and \
+            abs(rows[-1] + 1 - rows[0] - h) <= 2:
+        x, y = int(cols[0]), int(rows[0])
+    x, y = max(0, x), max(0, y)
+    buf = io.BytesIO()
+    img.convert("RGB").crop((x, y, min(img.width, x + w),
+                             min(img.height, y + h))).save(buf, format="PPM")
+    return buf.getvalue()
+
+
+class WindowNotSeen(ValueError):
+    """The window's picture is nowhere on the picture of the screen."""
+
+
+def _place_at_rest(first, shot, np, again):
+    """(x, y, clean): where the window `shot` is once it has stopped sliding.
+
+    `first` is a picture of the screen from before the window's screenshot
+    and again() takes a new one. `clean` tells that `first` already shows
+    the window at that place, without niri's "Screenshot captured" note.
+    """
+    want = _rgb(shot)
+    w, h = want.size
+    few = np.asarray(want)[::3, ::3].astype(np.int16)
+
+    def there(picture, place):
+        x, y = place
+        part = np.asarray(_rgb(picture).crop((x, y, x + w, y + h)))[::3, ::3]
+        return float((np.abs(part - few).max(axis=2) > 24).mean()) < 0.08
+
+    def find(picture):
+        try:
+            return _match_window(picture, shot, np)
+        except WindowNotSeen as e:
+            missing.append(e)
+            return None
+
+    missing = []
+    place = find(first)
+    clean = place is not None and there(first, place)
+    for _ in range(3):
+        now = again()
+        if place and there(now, place):
+            break
+        found = find(now)
+        if found == place:
+            break  # not sliding: its content moves, something covers it, or
+            # it is not there to be found
+        place, clean = found, False
+    if place is None:
+        raise missing[-1]
+    return place[0], place[1], clean
+
+
+MATCH_POINTS = 1200   # window pixels compared at each place
+MATCH_FEW = 48        # of them compared first, to rule out most places
+MATCH_FEW_KEEP = 4000
+MATCH_KEEP = 12       # best rough places that get a closer look
+MATCH_AWAY = 16       # a place this many pixels off is another place, and
+MATCH_SURE = 0.7      # the best must differ less than this share of its score
+
+
 def _match_window(full, shot, np):
-    """(x, y) of `shot` inside `full`; coarse 4x pass, then 1x refine."""
-    from PIL import Image
+    """(x, y) of `shot` inside `full`.
+
+    Compares a sample of the window's pixels at every place of a 4x smaller
+    picture, then the best few places pixel by pixel. Half the sample are
+    the pixels with the most contrast (text, edges): a mostly empty window
+    looks the same everywhere else.
+    """
     screen = Image.open(io.BytesIO(full)).convert("RGB")
     window = Image.open(io.BytesIO(shot)).convert("RGB")
     sw, sh = screen.size
     ww, wh = window.size
     if ww > sw or wh > sh:
         raise ValueError("the window picture is larger than the screen")
-    factor = 4
-    cs_w, cs_h = max(1, sw // factor), max(1, sh // factor)
-    cw, ch = max(1, ww // factor), max(1, wh // factor)
-    if cw >= cs_w or ch >= cs_h:
-        factor, cw, ch = 1, ww, wh
-    small_screen = np.asarray(screen.resize((cs_w, cs_h)),
-                              dtype=np.int32) if factor > 1 else None
-    small_window = None
-    if factor > 1:
-        small_window = np.asarray(window.resize((cw, ch)), dtype=np.int32)
-    best, best_xy = None, (0, 0)
-    if small_window is not None:
-        # coarse search: squared difference at every coarse position
-        for y in range(0, cs_h - ch + 1):
-            for x in range(0, cs_w - cw + 1):
-                patch = small_screen[y:y + ch, x:x + cw]
-                diff = int(((patch - small_window) ** 2).sum())
-                if best is None or diff < best:
-                    best, best_xy = diff, (x * factor, y * factor)
-        # refine near the coarse best at full resolution
-        rx0 = max(0, best_xy[0] - factor)
-        ry0 = max(0, best_xy[1] - factor)
-        rx1 = min(sw - ww, best_xy[0] + factor)
-        ry1 = min(sh - wh, best_xy[1] + factor)
-        arr = np.asarray(screen, dtype=np.int32)
-        warr = np.asarray(window, dtype=np.int32)
-        best = None
-        for y in range(ry0, ry1 + 1):
-            for x in range(rx0, rx1 + 1):
-                diff = int(((arr[y:y + wh, x:x + ww] - warr) ** 2).sum())
-                if best is None or diff < best:
-                    best, best_xy = diff, (x, y)
+    rng = np.random.default_rng(0)
+
+    def sample(win):
+        """(ys, xs) of the pixels to compare."""
+        h, w = win.shape[:2]
+        grey = win.sum(axis=2)
+        edge = np.zeros_like(grey)
+        edge[:, 1:] += np.abs(np.diff(grey, axis=1))
+        edge[1:, :] += np.abs(np.diff(grey, axis=0))
+        n = min(MATCH_POINTS // 2, h * w)
+        # among the strongest edges take some from everywhere, not one corner
+        strong = np.argpartition(edge.ravel(), -min(n * 8, h * w))[-min(n * 8, h * w):]
+        picked = np.concatenate([rng.choice(strong, n, replace=False),
+                                 rng.choice(h * w, n, replace=False)])
+        return picked // w, picked % w
+
+    def best_places(scr, win, places):
+        """(places, scores), best first: a few pixels rule out most places,
+        the whole sample ranks the rest."""
+        ys, xs = sample(win)
+        keep = min(MATCH_FEW_KEEP, max(500, len(places) // 8))
+        if len(places) > 2 * keep:
+            few = slice(None, None, max(1, len(ys) // MATCH_FEW))
+            got = scores(scr, win, ys[few], xs[few], places)
+            places = places[np.argpartition(got, keep)[:keep]]
+        got = scores(scr, win, ys, xs, places)
+        order = np.argsort(got, kind="stable")
+        return places[order], got[order]
+
+    def elsewhere(places, y, x, away):
+        """Which places are more than `away` from (y, x)."""
+        return np.abs(places - (y, x)).max(axis=1) > away
+
+    def scores(scr, win, ys, xs, places):
+        """Summed squared difference of those pixels at each (y, x)."""
+        want = win[ys, xs]
+        flat, width = scr.reshape(-1, 3), scr.shape[1]
+        at = ys * width + xs
+        starts = places[:, 0] * width + places[:, 1]
+        out = np.empty(len(starts), dtype=np.int64)
+        for k in range(0, len(starts), 512):
+            got = flat[starts[k:k + 512, None] + at[None, :]]
+            out[k:k + 512] = ((got - want) ** 2).sum(axis=(1, 2))
+        return out
+
+    def grid(y0, y1, x0, x1):
+        yy, xx = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        return np.stack([yy.ravel(), xx.ravel()], axis=1)
+
+    big = np.asarray(screen, dtype=np.int32)
+    win = np.asarray(window, dtype=np.int32)
+    f = 4
+    def around(cells):
+        """Every place of the full picture near these rough ones."""
+        near = [grid(max(0, y * f - f), min(sh - wh, y * f + f),
+                     max(0, x * f - f), min(sw - ww, x * f + f))
+                for y, x in cells]
+        return np.unique(np.concatenate(near), axis=0)
+
+    if ww // f < 8 or wh // f < 8:
+        places = grid(0, sh - wh, 0, sw - ww)
     else:
-        arr = np.asarray(screen, dtype=np.int32)
-        warr = np.asarray(window, dtype=np.int32)
-        for y in range(0, sh - wh + 1):
-            for x in range(0, sw - ww + 1):
-                diff = int(((arr[y:y + wh, x:x + ww] - warr) ** 2).sum())
-                if best is None or diff < best:
-                    best, best_xy = diff, (x, y)
-    return best_xy
+        small = np.asarray(screen.resize((sw // f, sh // f), Image.BOX),
+                           dtype=np.int32)
+        small_win = np.asarray(window.resize((ww // f, wh // f), Image.BOX),
+                               dtype=np.int32)
+        rough, _ = best_places(small, small_win, grid(
+            0, sh // f - wh // f, 0, sw // f - ww // f))
+        cells = rough[:MATCH_KEEP]
+        # and the best one that is somewhere else, to compare with
+        others = rough[elsewhere(rough, *rough[0], MATCH_AWAY // f + 1)]
+        places = around(np.concatenate([cells, others[:2]]))
+
+    def full_score(place):
+        """The last word goes to every pixel, not only the sample."""
+        y, x = place
+        return int(((big[y:y + wh, x:x + ww] - win) ** 2).sum())
+
+    places, _ = best_places(big, win, places)
+    best = min(map(tuple, places[:3]), key=full_score)
+    others = places[elsewhere(places, *best, MATCH_AWAY)]
+    if len(others) and \
+            full_score(best) >= MATCH_SURE * full_score(others[0]):
+        raise WindowNotSeen("the window is partly off the screen, covered, "
+                            "or looks like another one")
+    y, x = best
+    return int(x), int(y)
 
 
 # --------------------------------------------------------------------------
@@ -1931,8 +2318,8 @@ def tool_windows(args, ctx):
             continue
         items.append({
             "id": w.get("id"),
-            "app": app,
-            "title": w.get("title"),
+            "app": app and clean(app, 80),
+            "title": w.get("title") and clean(w["title"]),
             "focused": bool(w.get("is_focused")),
         })
     return {"content": [{"type": "text",
@@ -2220,7 +2607,7 @@ def tool_click(args, ctx):
                 return err_result(STOP_MESSAGE)
             if i > 0:
                 record_delay(ctx, "click_gap_ms")
-                time.sleep(gap_s)  # pause between points
+                pause(ctx, gap_s)  # between points
             pointer.glide(sx, sy, glide_s)
             if ctx.get("stopped"):
                 # the stop landed mid-glide: nothing gets pressed
@@ -2228,11 +2615,13 @@ def tool_click(args, ctx):
             for c in range(count):
                 if c > 0:
                     record_delay(ctx, "click_gap_ms")
-                    time.sleep(gap_s)  # pause between repeats
+                    pause(ctx, gap_s)  # between repeats
+                if ctx.get("stopped"):
+                    return err_result(STOP_MESSAGE)
                 pressed = button
                 pointer.press(button)
                 if hold_s:
-                    time.sleep(hold_s)  # games read input once a frame
+                    pause(ctx, hold_s)  # games read input once a frame
                 pointer.release(button)
                 pressed = None
     finally:
@@ -2402,15 +2791,53 @@ def run_wtype(argv_list, ctx):
     return None
 
 
-_LAYOUT = {"key": None, "map": None, "failed_at": 0.0}
+_LAYOUT = {"key": None, "map": None, "dead": {}, "failed_at": 0.0}
 KEYPAD_CODES = set(range(71, 84)) | {55, 74, 78, 96, 98, 117, 118, 121}
+
+
+# dead keys: X keysym -> the accent it puts on the next letter
+DEAD_KEYS = {0xfe50: "\u0300", 0xfe51: "\u0301", 0xfe52: "\u0302",
+             0xfe53: "\u0303", 0xfe54: "\u0304", 0xfe55: "\u0306",
+             0xfe56: "\u0307", 0xfe57: "\u0308", 0xfe58: "\u030a",
+             0xfe59: "\u030b", 0xfe5a: "\u030c", 0xfe5b: "\u0327",
+             0xfe5c: "\u0328"}
+DEAD_THEN_SPACE = {"\u0300": "`", "\u0302": "^", "\u0303": "~"}
+
+
+def dead_sequences(dead, chars):
+    """{character: [(code, mods), (code, mods)]} for what a dead key and a
+    second key write together, e.g. "á" and "~" on a Spanish keyboard."""
+    import unicodedata
+    found = {}
+    for accent, stroke in dead.items():
+        for ch, second in chars.items():
+            both = unicodedata.normalize("NFC", ch + accent)
+            if ch.isalpha() and len(both) == 1 and both not in chars:
+                found.setdefault(both, [stroke, second])
+        alone = DEAD_THEN_SPACE.get(accent)
+        if alone and alone not in chars and " " in chars:
+            found.setdefault(alone, [stroke, chars[" "]])
+    return found
+
+
+def caps_lock_on():
+    """True when Caps Lock is on (Linux: the light of any keyboard)."""
+    import glob
+    for path in glob.glob("/sys/class/leds/*::capslock/brightness"):
+        try:
+            with open(path) as f:
+                if f.read().strip() not in ("", "0"):
+                    return True
+        except OSError:
+            pass
+    return False
 
 
 def layout_char_map(ctx=None):
     """{character: (evdev code, [modifier evdev codes])} for the keyboard
     layout the compositor is using right now (xkbcli dump-keymap-wayland +
-    libxkbcommon, the active layout's group). Characters that need dead
-    keys, or that are missing, are not in it. Empty dict when anything is
+    libxkbcommon, the active layout's group). Characters that need a dead
+    key are in _LAYOUT["dead"] instead (dead_sequences). Empty dict when anything is
     unavailable; a failure is retried after 30 s."""
     key = keyboard_layout(ctx) if ctx is not None else None
     if _LAYOUT["map"] is not None and _LAYOUT["key"] == key:
@@ -2419,7 +2846,7 @@ def layout_char_map(ctx=None):
             time.monotonic() - _LAYOUT["failed_at"] < 30:
         return {}
     group = key[1] if key else 0
-    result = {}
+    result, _LAYOUT["dead"] = {}, {}
     try:
         if desktop().name == "macos":
             result = desktop().char_map()
@@ -2457,7 +2884,7 @@ def layout_char_map(ctx=None):
             return 0 if i == 0xFFFFFFFF else (1 << i)
         shift = bit(b"Shift")
         altgr = bit(b"Mod5") | bit(b"LevelThree")
-        best = {}
+        best, dead = {}, {}
         for kc in range(x.xkb_keymap_min_keycode(keymap),
                         x.xkb_keymap_max_keycode(keymap) + 1):
             code = kc - 8
@@ -2470,7 +2897,8 @@ def layout_char_map(ctx=None):
                                                       ctypes.byref(syms)) != 1:
                     continue
                 cp = x.xkb_keysym_to_utf32(syms[0])
-                if cp < 32 or cp == 127:
+                accent = DEAD_KEYS.get(syms[0])
+                if accent is None and (cp < 32 or cp == 127):
                     continue
                 masks = (ctypes.c_uint32 * 8)()
                 n = x.xkb_keymap_key_get_mods_for_level(keymap, kc, group,
@@ -2479,10 +2907,12 @@ def layout_char_map(ctx=None):
                     if m & ~(shift | altgr):
                         continue  # needs Ctrl/Alt/NumLock/Lock: skip
                     mods = ([42] if m & shift else []) + ([100] if m & altgr else [])
-                    ch = chr(cp)
-                    if ch not in best or (len(mods), code) < (len(best[ch][1]), best[ch][0]):
-                        best[ch] = (code, mods)
+                    ch, table = (accent, dead) if accent else (chr(cp), best)
+                    if ch not in table or (len(mods), code) < (
+                            len(table[ch][1]), table[ch][0]):
+                        table[ch] = (code, mods)
         result = best
+        _LAYOUT["dead"] = dead_sequences(dead, best)
     except Exception as e:
         log("layout map unavailable (%s); typing goes through wtype" % e)
         _LAYOUT["failed_at"] = time.monotonic()
@@ -2492,26 +2922,49 @@ def layout_char_map(ctx=None):
 
 def type_uinput(text, ctx):
     """Type `text` as real key presses in the user's layout. Every character
-    must be in layout_char_map() (or be a newline or tab)."""
-    chars = layout_char_map(ctx)
+    must be in layout_char_map() or _LAYOUT["dead"] (or be a newline or tab)."""
+    chars, dead = layout_char_map(ctx), _LAYOUT["dead"]
     pointer = ctx["pointer"]
     gap = max(ms(ctx, "type_delay_ms"), 0.002)
+    strokes = []
     for ch in text:
+        strokes += [(pointer.ENTER, [])] if ch == "\n" else \
+            [(pointer.TAB, [])] if ch == "\t" else \
+            [chars[ch]] if ch in chars else dead[ch]
+    caps = desktop().name != "macos" and text.lower() != text.upper() and \
+        caps_lock_on()
+    if caps:  # it would turn the letters around: off while typing
+        _tap(pointer, CAPS_LOCK)
+    try:
+        _type_strokes(strokes, pointer, gap, ctx)
+    finally:
+        if caps:
+            _tap(pointer, CAPS_LOCK)
+
+
+CAPS_LOCK = 58
+
+
+def _tap(pointer, code):
+    try:
+        pointer.key_code(code, True)
+    finally:
+        pointer.key_code(code, False)
+
+
+def _type_strokes(strokes, pointer, gap, ctx):
+    for code, mods in strokes:
         if ctx.get("stopped"):
             return
-        if ch == "\n":
-            code, mods = pointer.ENTER, []
-        elif ch == "\t":
-            code, mods = pointer.TAB, []
-        else:
-            code, mods = chars[ch]
         held = []
         try:
             for m in mods:
                 pointer.key_code(m, True)
                 held.append(m)
-            pointer.key_code(code, True)
-            pointer.key_code(code, False)
+            try:
+                pointer.key_code(code, True)
+            finally:
+                pointer.key_code(code, False)
         finally:
             for m in reversed(held):
                 try:
@@ -2522,11 +2975,11 @@ def type_uinput(text, ctx):
 
 
 def tool_type_text(args, ctx):
-    """type_text(text, look_after=True): type text through wtype.
+    """type_text(text, look_after=True): type text.
 
-    Each character goes out with a per-speed gap (`wtype -d <ms>`).
-    wtype does not handle "\\n" reliably, so the text is split into
-    lines and Return is pressed between the chunks instead.
+    As real key presses in the user's layout; what the layout lacks goes
+    through wtype, which does not handle "\\n" reliably, so that is split
+    into lines with Return pressed between them.
     """
     text = args.get("text")
     if not isinstance(text, str) or not text:
@@ -2544,7 +2997,14 @@ def tool_type_text(args, ctx):
     # (Chromium drops some characters, e.g. ".", from wtype's swapped-in
     # keymap); only the runs it lacks (an emoji, a dash) go through wtype,
     # in short pieces so a stop takes effect between them.
-    for typeable, run in _runs(text, chars):
+    runs = _runs(text, chars)
+    lacking = "".join(sorted({c for ok, run in runs if not ok for c in run}))
+    if lacking and chars and ctx.get("fake") is None and \
+            not desktop().type_command("x"):
+        return err_result("nothing was typed: this keyboard layout has no key "
+                          "for %s, and this desktop has no other way to type "
+                          "it. Leave it out or write it another way." % lacking)
+    for typeable, run in runs:
         if ctx.get("stopped"):
             return err_result(STOP_MESSAGE)
         if typeable:
@@ -2579,8 +3039,9 @@ WTYPE_PIECE = 20  # characters per wtype call: a stop lands between calls
 def _runs(text, chars):
     """Split text into (typeable with uinput, run) pieces, in order."""
     runs = []
+    dead = _LAYOUT["dead"]
     for ch in text:
-        ok = bool(chars) and (ch in chars or ch in "\n\t")
+        ok = bool(chars) and (ch in chars or ch in dead or ch in "\n\t")
         if runs and runs[-1][0] == ok:
             runs[-1][1].append(ch)
         else:
@@ -2699,8 +3160,10 @@ def tool_press(args, ctx):
             last = pointer.key_code if isinstance(codes[-1], int) \
                 else pointer.key
             last(codes[-1], True)
-            time.sleep(max(hold_s, 0.01))  # hold_ms: games, walking
-            last(codes[-1], False)
+            try:
+                pause(ctx, max(hold_s, 0.01))  # hold_ms: games, walking
+            finally:
+                last(codes[-1], False)
         except Exception as e:
             return err_result("key press failed (%s)." % e)
         finally:
@@ -2767,8 +3230,13 @@ LOOK_AFTER_PROP = {
     "type": ["boolean", "string"],
     "description": "true (default): wait for the screen, then a picture; "
                    "\"small\": a small one; \"changed\": only the part "
-                   "that changed; false: text only.",
+                   "that changed; \"window\": the focused window in full "
+                   "detail, and later pictures keep that view; false: "
+                   "text only.",
 }
+WINDOW_PROP = {"type": "integer",
+               "description": "window id: gets the focus first if it does "
+                              "not have it."}
 HOLD_PROP = {"type": "number",
              "description": "ms to hold before releasing (default 15 for "
                             "clicks, 30 for keys; longer for games)."}
@@ -3033,6 +3501,7 @@ TOOLS = [
                     "type": "string",
                     "description": "the text to type.",
                 },
+                "window": WINDOW_PROP,
                 "look_after": LOOK_AFTER_PROP,
             },
             "required": ["text"],
@@ -3052,6 +3521,7 @@ TOOLS = [
                                    "\"+\", e.g. \"ctrl+shift+s\".",
                 },
                 "hold_ms": HOLD_PROP,
+                "window": WINDOW_PROP,
                 "look_after": LOOK_AFTER_PROP,
             },
             "required": ["keys"],
@@ -3059,7 +3529,7 @@ TOOLS = [
     },
     {
         "name": "run_actions",
-        "description": "Actions run in order; {\"tool\": \"wait\", \"args\": {\"ms\": 2000, \"until_change\": true}} waits (ending early once the screen changed when until_change is set). Run several actions in ONE call, in order, then "
+        "description": "Run several actions in ONE call, in order, then "
                        "return one picture. Use it whenever you already "
                        "know the next steps, e.g. every safe click at once. "
                        "All coordinates refer to the picture you have now. "
@@ -3067,7 +3537,10 @@ TOOLS = [
                        "Between actions it waits for the screen only where "
                        "needed (after a click, open_app, focus, Return or a "
                        "key combo, or when the kind of action changes); add "
-                       "\"settle\": true or false to an action to choose.",
+                       "\"settle\": true or false to an action to choose. "
+                       "{\"tool\": \"wait\", \"args\": {\"ms\": 2000, "
+                       "\"until_change\": true}} waits, ending early once "
+                       "the screen changed.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3261,8 +3734,8 @@ def tool_run_actions(args, ctx):
             break
         if wait and not last:
             settle(ctx)  # a launcher or menu opens before the next key
-            if action["tool"] == "open_app":
-                note_focus(ctx)
+            if action["tool"] in ("open_app", "press", "click"):
+                note_focus(ctx)  # it may have opened a window: expected
     done = i - 1 if failure else len(actions)
     text = failure or "ran %d actions." % done
     if failure and done:
@@ -3291,7 +3764,9 @@ RUN_CODE_DIR = os.path.join(os.environ["XDG_RUNTIME_DIR"], "qwen-hands-work") \
 
 
 if sys.platform == "darwin":  # this user's temporary folder, not the home
-    RUN_CODE_DIR = os.path.join(tempfile.gettempdir(), "qwen-hands-work")
+    RUN_CODE_DIR = os.path.join(
+        os.confstr("CS_DARWIN_USER_TEMP_DIR") or tempfile.gettempdir(),
+        "qwen-hands-work")
 
 
 def write_new(path, data):
@@ -3310,6 +3785,11 @@ def write_new(path, data):
 SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".local", "share",
                           "qwen-hands", "skills")
 SKILL_NAME_RE = r"[a-z0-9_]{1,40}"
+
+
+for _tool in TOOLS:  # clients may ask the user less for tools that only look
+    _tool["annotations"] = {"readOnlyHint": _tool["name"] in (
+        "look", "windows", "elements")}
 
 
 def list_skills():
@@ -3343,16 +3823,20 @@ def skills_text():
     if not skills:
         return "No skills are saved yet."
     return "Saved skills: " + "; ".join(
-        "%s (%s)" % (n, a) if a else n for n, a in skills) + "."
+        "%s (%s)" % (n, clean(a, 120)) if a else n for n, a in skills) + "."
 
 
 def tools_for_list():
-    """TOOLS, with the saved skills named in run_code's description."""
+    """TOOLS, with the saved skills named in run_code's description. Only the
+    names: a comment comes from a program, and would be read as our words."""
     tools = []
     for tool in TOOLS:
         if tool["name"] == "run_code":
             tool = dict(tool)
-            tool["description"] += "\n" + skills_text()
+            names = [n for n, _ in list_skills()]
+            tool["description"] += "\n" + (
+                "Saved skills: %s." % ", ".join(names) if names
+                else "No skills are saved yet.")
         tools.append(tool)
     return tools
 
@@ -3388,6 +3872,9 @@ def tool_run_code(args, ctx):
     if save_as is not None and (not isinstance(save_as, str) or
                                 not re.fullmatch(SKILL_NAME_RE, save_as)):
         return err_result("save_as must be 1-40 characters of a-z, 0-9 or _.")
+    if save_as and (save_as == "api" or is_module(save_as)):
+        return err_result("save_as %r is the name of a Python module; choose "
+                          "another." % save_as)
     if not isinstance(inputs, dict):
         return err_result("args must be an object.")
     try:
@@ -3443,7 +3930,7 @@ def tool_run_code(args, ctx):
     def handler(name, a):
         screen_map()
         if name == "wait":
-            time.sleep(min(max(float(a.get("ms", 100)), 0), 10000) / 1000.0)
+            pause(ctx, min(max(float(a.get("ms", 100)), 0), 10000) / 1000.0)
             return None
         if name == "settle":
             settle(ctx)
@@ -3464,17 +3951,25 @@ def tool_run_code(args, ctx):
             write_new(os.path.join(RUN_CODE_DIR, ".grab" + ext), raw)
             return {"image_path": "/work/.grab" + ext,
                     "x": x, "y": y, "w": w, "h": h}
+        # a key call that names its window goes there, like focus()
+        names_window = name in ("type_text", "press") and \
+            a.get("window") is not None
         if name in ("click", "drag", "scroll", "type_text", "press"):
-            check_focus()
+            if not names_window:
+                check_focus()
+            elif guard["moved"]:
+                raise RuntimeError(guard["moved"])
         sub = dict(a)
         if name in LOOK_AFTER_TOOLS:
             sub["look_after"] = False
         cue_key(ctx, name, sub)
         ctx.pop("_nav", None)
         result = TOOL_FUNCS[name](sub, ctx)
-        if name == "focus" and not result.get("isError"):
-            start_win.clear()
-            start_win.update(focused_window(ctx, fresh=True) or {})
+        if names_window or name == "focus" and not result.get("isError"):
+            now = focused_window(ctx, fresh=True) or {}
+            if not names_window or now.get("id") == a["window"]:
+                start_win.clear()
+                start_win.update(now)
         if result.get("isError"):
             raise RuntimeError(_text_of(result))
         return _text_of(result)
@@ -3496,6 +3991,8 @@ def tool_run_code(args, ctx):
                 except OSError:
                     pass
     note_focus(ctx)
+    if guard["moved"] and not ctx.get("stopped"):
+        res["reason"] = "stopped: the focus moved"  # not by the user
     text = "run_code: %s in %.1f s, %d api calls.\n%s" % (
         res["reason"], res["seconds"], res["calls"], res["output"])
     if guard["moved"]:
@@ -3512,6 +4009,8 @@ def tool_run_code(args, ctx):
                 save_as)
         except OSError as e:
             text += "\nCould not save the skill (%s)." % e
+    elif res["ok"] and args.get("skill") is None:
+        text += "\nNot saved: pass save_as=NAME if you will need it again."
     elif save_as:
         text += "\nNot saved as a skill: the program did not finish cleanly."
     text = text.rstrip()
@@ -3545,7 +4044,15 @@ def focused_window_rect(ctx):
     y1 = min(screen.height, int(oy + size[1]))
     if x1 - x0 < 8 or y1 - y0 < 8:
         return None, "the focused window is not on the screen."
-    return (x0, y0, x1 - x0, y1 - y0), None
+    rect = (x0, y0, x1 - x0, y1 - y0)
+    clean, at, acts = ctx.pop("_clean", None) or (None, 0, 0)
+    if clean and time.monotonic() - at < 3 and acts == ctx.get("_acts", 0):
+        img = Image.open(io.BytesIO(clean)).convert("RGB")
+        if img.size == (screen.width, screen.height):
+            buf = io.BytesIO()
+            img.crop((x0, y0, x1, y1)).save(buf, format="PPM")
+            ctx["_shot"] = (rect, buf.getvalue(), time.monotonic(), acts)
+    return rect, None
 
 
 def tool_look_screen(args, ctx):
@@ -3575,6 +4082,7 @@ def tool_look_screen(args, ctx):
         if error:
             return err_result(error)
         ctx["_look_rect"] = rect
+        ctx["_view"] = (rect, (focused_window(ctx) or {}).get("id"))
     elif args.get("region") is None and not ctx.get("stopped"):
         map_.refresh_default()
     result = tool_look(args, ctx)
@@ -3583,6 +4091,25 @@ def tool_look_screen(args, ctx):
     if result.get("isError"):  # nothing was seen: keep the old map
         map_.rect, map_.img_w, map_.img_h = before
     return result
+
+
+def in_window(func):
+    """The tool with a `window` argument: focus that window first. Not for
+    clicks: a window that comes to the front makes old coordinates wrong."""
+    @functools.wraps(func)
+    def run(args, ctx):
+        window = args.get("window")
+        if window is not None:
+            if isinstance(window, bool) or not isinstance(window, int):
+                return err_result("window must be a window id from windows().")
+            if (focused_window(ctx) or {}).get("id") != window:
+                result = tool_focus({"id": window, "look_after": False}, ctx)
+                if result.get("isError"):
+                    return result
+            else:
+                note_focus(ctx)  # the model just said it expects this one
+        return func(args, ctx)
+    return run
 
 
 TOOL_FUNCS = {
@@ -3596,8 +4123,8 @@ TOOL_FUNCS = {
     "drag": tool_drag,
     "scroll": tool_scroll,
     "set_speed": tool_set_speed,
-    "type_text": tool_type_text,
-    "press": tool_press,
+    "type_text": in_window(tool_type_text),
+    "press": in_window(tool_press),
     "run_actions": tool_run_actions,
     "run_code": tool_run_code,
 }
@@ -3625,11 +4152,15 @@ class StopLatch:
     model between its actions does not stop it, and while it is idle
     nothing latches, so your own clicks never block the next task. Enter clears a
     stop, but only once no tool has been refused for STOP_REARM_QUIET_S:
-    a model still retrying after the stop cannot be re-armed by an Enter
-    you press in another window."""
+    a model still retrying after the stop cannot be re-armed by accident.
+    `may_allow()` (enter_is_for_ai) then says whether the Enter was typed in
+    the AI app's own window; it runs in its own thread, because asking the
+    desktop must never hold up the watcher."""
 
     def __init__(self, ctx, active=None, clock=time.monotonic, on_stop=None,
-                 busy=None):
+                 busy=None, may_allow=None):
+        self.lock = ctx.get("cancel_lock") or threading.Lock()
+        self.may_allow = may_allow             # is this Enter meant for the AI?
         self.ctx = ctx
         self.active = active or ai_active      # the bubble is up
         self.busy = busy or active or tool_running  # a tool is running
@@ -3637,43 +4168,131 @@ class StopLatch:
         self.on_stop = on_stop or (lambda: cue_stopped(ctx))
         self.moves = []
         self.last_esc = None
+        self.device = None  # the name of the one that sent the last event
 
-    def stop(self):
-        if not self.ctx.get("stopped"):
-            self.ctx["stopped"] = True
-            self.ctx["stopped_at"] = self.clock()
+    def stop(self, why="you took over"):
+        # a call the client cancelled is stopped too, but not by the user
+        with self.lock:
+            cancelled = self.ctx.pop("cancelled", False)
+            new = cancelled or not self.ctx.get("stopped")
+            if new:
+                self.ctx["stopped"] = True
+                self.ctx["stopped_at"] = self.clock()
+                self.ctx["stopped_why"] = why
+        if new:
+            log("stopped: %s (%s)" % (why, self.device or "unknown device"))
             self.on_stop()
 
     def on_input(self):
         """A key, button, wheel or touch from the user."""
         if self.busy():
-            self.stop()
+            self.stop("you used the mouse or keyboard")
 
     def on_key(self, name):
         now = self.clock()
         if name == "enter":
-            if self.ctx.get("stopped"):
+            if self.ctx.get("stopped") and not self.ctx.get("cancelled"):
                 quiet_since = max(self.ctx.get("stopped_at", 0),
                                   self.ctx.get("refused_at", 0))
                 if now - quiet_since >= STOP_REARM_QUIET_S:
-                    self.ctx["stopped"] = False
+                    if self.may_allow is None:
+                        self.ctx["stopped"] = False
+                    else:
+                        threading.Thread(target=self._allow, daemon=True,
+                                         args=(self.ctx.get("stopped_at"),)
+                                         ).start()
                 return
         if name == "esc":
             if self.last_esc is not None and now - self.last_esc <= STOP_WINDOW_S:
                 self.last_esc = None
                 if self.active():
-                    self.stop()
+                    self.stop("you pressed Esc twice")
                 return
             self.last_esc = now
         if STOP_ON_KEYS:
             self.on_input()
+
+    def _allow(self, stopped_at):
+        try:
+            allowed = self.may_allow()
+        except Exception as e:  # cannot tell: the old rule, any Enter
+            log("could not tell which window Enter was for: %s" % e)
+            allowed = True
+        with self.lock:
+            allowed = allowed and not self.ctx.get("cancelled") and \
+                self.ctx.get("stopped_at") == stopped_at
+            if allowed:
+                self.ctx["stopped"] = False
+        if allowed and _cue["state"] == "stopped":
+            cue(self.ctx, "idle")  # it no longer says how to let it go on
 
     def on_move(self, amount):
         now = self.clock()
         self.moves = [(t, c) for (t, c) in self.moves if now - t <= STOP_WINDOW_S]
         self.moves.append((now, abs(amount)))
         if sum(c for (_, c) in self.moves) > STOP_MOVE_COUNTS and self.active():
-            self.stop()
+            self.stop("you moved the mouse")
+
+
+def parent_pids(pid=None):
+    """This process and all it was started from (the AI app, its terminal)."""
+    pid, found = pid or os.getpid(), set()
+    while pid and pid > 1 and pid not in found:
+        found.add(pid)
+        if sys.platform == "darwin":
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                 capture_output=True, text=True,
+                                 timeout=2).stdout.strip()
+            pid = int(out) if out else 0
+        else:
+            with open("/proc/%d/stat" % pid) as f:  # the name may hold spaces
+                pid = int(f.read().rpartition(")")[2].split()[1])
+    return found
+
+
+def enter_is_for_ai(ctx):
+    """True when the focused window belongs to the AI app this server runs in.
+    When no window does (ssh, tmux, no pids), any window counts."""
+    wins = json.loads(real_niri("msg", "-j", "windows"))
+    ours = parent_pids()
+    if not any(w.get("pid") in ours for w in wins if isinstance(w, dict)):
+        return True
+    return (focused_window(ctx, fresh=True) or {}).get("pid") in ours
+
+
+class AbsMoves:
+    """Movement on a touchpad, a tablet or a virtual machine's pointer, in
+    the counts StopLatch.on_move takes: a full swipe is about 1000."""
+
+    def __init__(self, ranges):
+        self.ranges = ranges  # axis code -> (min, max)
+        self.last = {}
+
+    @classmethod
+    def of(cls, dev, ec):
+        """For an evdev device; None when it is not a pointer (a gamepad's
+        sticks and motion sensors never rest quite still)."""
+        caps = dev.capabilities()
+        keys = set(caps.get(ec.EV_KEY, ()))
+        if not keys & {ec.BTN_TOUCH, ec.BTN_LEFT} or \
+                keys & {ec.BTN_GAMEPAD, ec.BTN_JOYSTICK}:
+            return None
+        ranges = {code: (info.min, info.max)
+                  for code, info in caps.get(ec.EV_ABS, ())
+                  if code in (ec.ABS_X, ec.ABS_Y) and info.max > info.min}
+        return cls(ranges) if ranges else None
+
+    def lifted(self):
+        """A finger came down or left: the next place is not a movement."""
+        self.last.clear()
+
+    def moved(self, code, value):
+        if code not in self.ranges:
+            return 0
+        low, high = self.ranges[code]
+        before = self.last.get(code)
+        self.last[code] = value
+        return 0 if before is None else abs(value - before) * 1000.0 / (high - low)
 
 
 def tool_running():
@@ -3713,12 +4332,24 @@ def start_evdev_watcher(ctx):
     return t
 
 
+def device_kinds(dev, ec):
+    """What the user can stop the AI with on this device: a set of
+    "keyboard" and "pointer"; empty for a gamepad, a power button..."""
+    caps = dev.capabilities()
+    keys, kinds = set(caps.get(ec.EV_KEY, ())), set()
+    if {ec.KEY_ESC, ec.KEY_ENTER} <= keys:
+        kinds.add("keyboard")
+    if ec.REL_X in caps.get(ec.EV_REL, ()) or AbsMoves.of(dev, ec):
+        kinds.add("pointer")
+    return kinds
+
+
 def _evdev_watcher(ctx):
     """Watch real input devices and feed a StopLatch.
 
     The thread only reads which kind of event arrived (a key, a button,
     movement, the wheel, a touch); it never stores or logs which keys.
-    ctx["watching"] is True while at least one device is watched.
+    ctx["watching"] is True while a keyboard and a pointer are watched.
     """
     try:
         import evdev
@@ -3727,9 +4358,11 @@ def _evdev_watcher(ctx):
             "running, so acting tools refuse to work")
         return
     ec = evdev.ecodes
-    latch = StopLatch(ctx)
+    latch = StopLatch(ctx, may_allow=lambda: enter_is_for_ai(ctx))
     devices = {}     # path -> open InputDevice
-    failed = set()   # paths we may not open: logged once, never retried
+    pads = {}        # path -> AbsMoves
+    kinds = {}       # path -> device_kinds()
+    failed = set()   # paths we could not open: logged once, tried again
     next_scan = 0.0
     sel = selectors.DefaultSelector()
     wheels = {getattr(ec, n) for n in ("REL_WHEEL", "REL_HWHEEL",
@@ -3742,11 +4375,16 @@ def _evdev_watcher(ctx):
         except (KeyError, ValueError):
             pass
         devices.pop(dev.path, None)
+        pads.pop(dev.path, None)
+        kinds.pop(dev.path, None)
         try:
             dev.close()
         except OSError:
             pass
-        ctx["watching"] = bool(devices)
+        ctx["watching"] = enough()
+
+    def enough():
+        return {"keyboard", "pointer"} <= set().union(*kinds.values())
 
     while True:
         try:
@@ -3755,14 +4393,16 @@ def _evdev_watcher(ctx):
                 # notice devices plugged in later, every ~2 s
                 next_scan = now + WATCHER_RESCAN_S
                 for path in evdev.list_devices():
-                    if path in devices or path in failed:
+                    if path in devices:
                         continue
                     try:
                         dev = evdev.InputDevice(path)
-                    except OSError:
-                        failed.add(path)
-                        log("cannot open %s for watching; skipping it" % path)
+                    except OSError:  # maybe udev is not done with it yet
+                        if path not in failed:
+                            failed.add(path)
+                            log("cannot open %s for watching yet" % path)
                         continue
+                    failed.discard(path)
                     try:
                         if dev.name == "qwen-hands":
                             dev.close()  # our own virtual device: not a user
@@ -3771,14 +4411,20 @@ def _evdev_watcher(ctx):
                         pass
                     devices[path] = dev
                     try:
+                        pads[path] = AbsMoves.of(dev, ec)
+                        kinds[path] = device_kinds(dev, ec)
+                    except OSError:
+                        pads[path], kinds[path] = None, set()
+                    try:
                         sel.register(dev, selectors.EVENT_READ, dev)
                     except (KeyError, ValueError):
                         devices.pop(path, None)
+                        kinds.pop(path, None)
                         try:
                             dev.close()
                         except OSError:
                             pass
-                ctx["watching"] = bool(devices)
+                ctx["watching"] = enough()
             # block until an event or the next rescan is due
             timeout = max(0.0, next_scan - time.monotonic())
             for key, _mask in sel.select(timeout=timeout):
@@ -3790,8 +4436,16 @@ def _evdev_watcher(ctx):
                     # up again if it comes back
                     drop(dev)
                     continue
+                pad = pads.get(dev.path)
+                latch.device = dev.name
                 for ev in events:
-                    if ev.type == ec.EV_KEY:
+                    if pad and ev.type == ec.EV_ABS:
+                        amount = pad.moved(ev.code, ev.value)
+                        if amount:
+                            latch.on_move(amount)
+                    elif ev.type == ec.EV_KEY:
+                        if pad and ev.code == ec.BTN_TOUCH:
+                            pad.lifted()
                         if ev.value != 1:  # releases and repeats
                             continue
                         if ev.code == ec.KEY_ESC:
@@ -3818,7 +4472,7 @@ MAC_SILENCE_S = 3.5  # qh-mac watch gives a sign of life every second
 def _mac_watcher(ctx):
     """The same on a Mac: `qh-mac watch` prints one word per input event of
     the user (never which key, and nothing for events qwen-hands made)."""
-    latch = StopLatch(ctx)
+    latch = StopLatch(ctx, may_allow=lambda: enter_is_for_ai(ctx))
     while True:
         p = None
         try:
@@ -3871,8 +4525,24 @@ _cue = {"state": None, "last": 0.0, "running": 0, "thread": None,
         "lock": threading.Lock()}
 
 
+NOCTALIA_PLUGIN = os.path.expanduser(
+    "~/.local/share/noctalia/plugins/timeline/hands.luau")
+
+
 def noctalia_popup():
-    return desktop().name == "niri" and shutil.which("noctalia") is not None
+    """A Noctalia plugin draws the popup, when it is installed."""
+    return desktop().name == "niri" and os.path.exists(NOCTALIA_PLUGIN) \
+        and shutil.which("noctalia") is not None
+
+
+def private_tmp():
+    """A folder for temporary files that other users cannot write to."""
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        return os.environ["XDG_RUNTIME_DIR"]
+    if sys.platform == "darwin":
+        return os.confstr("CS_DARWIN_USER_TEMP_DIR") or tempfile.gettempdir()
+    run_dir = "/run/user/%d" % os.getuid()
+    return run_dir if os.path.isdir(run_dir) else tempfile.mkdtemp("-qwen-hands")
 
 
 class Popup:
@@ -3884,10 +4554,10 @@ class Popup:
         self.lock = threading.Lock()
         self.proc = None
         self.count = self.serial = 0
-        self.label = ""
-        self.path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or
-                                 (os.environ.get("TMPDIR") if sys.platform ==
-                                  "darwin" else None) or "/tmp",
+        self.label = self.why = ""
+        self.mode = "acting"   # acting, waiting (the AI thinks) or stopped
+        self.missing = False   # it should be up but cannot be shown
+        self.path = os.path.join(private_tmp(),
                                  "qwen-hands-popup-%d" % os.getpid())
 
     @staticmethod
@@ -3897,7 +4567,8 @@ class Popup:
         if desktop().name == "macos":
             path = desktop().path()
             return path if os.access(path, os.X_OK) else None
-        if not os.environ.get("WAYLAND_DISPLAY") or not any(
+        if not os.environ.get("WAYLAND_DISPLAY") or \
+                desktop().name == "gnome" or not any(  # no layer-shell there
                 os.path.isdir(os.path.join(d, "org/kde/layershell")) for d in
                 ("/usr/lib/qt6/qml", "/usr/lib64/qt6/qml",
                  "/usr/lib/x86_64-linux-gnu/qt6/qml")):
@@ -3910,7 +4581,8 @@ class Popup:
     def _write(self):
         self.count += 1
         with open(self.path + ".new", "w", encoding="utf-8") as f:
-            f.write("%d\n%s\n%d\n" % (self.count, self.label, self.serial))
+            f.write("%d\n%s\n%d\n%s\n%s\n" % (
+                self.count, self.label, self.serial, self.mode, self.why))
         os.replace(self.path + ".new", self.path)
 
     def show(self, on):
@@ -3919,6 +4591,8 @@ class Popup:
                 running = self.proc is not None and self.proc.poll() is None
                 if on and not running:
                     qml = self.command()
+                    # ended by itself before: it cannot be shown here
+                    self.missing = qml is None or self.proc is not None
                     if qml is None:
                         log("no on-screen popup: install layer-shell-qt and "
                             "qt6-declarative")
@@ -3933,27 +4607,40 @@ class Popup:
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL)
                 elif not on and self.proc is not None:
-                    self.proc.terminate()
-                    self.proc.wait(2)
-                    self.proc = None
+                    proc, self.proc = self.proc, None
+                    proc.terminate()
+                    try:
+                        proc.wait(0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(0.5)
+                    self.label = ""
                     os.unlink(self.path)
             except (OSError, subprocess.TimeoutExpired) as e:
                 log("popup: %s" % e)
 
     def key(self, label):
         with self.lock:
-            self.label, self.serial = label.replace("\n", " "), self.serial + 1
+            self.label, self.serial = clean(label, 40), self.serial + 1
             self._refresh()
 
     def beat(self):
         with self.lock:
+            if self.proc is not None:
+                self.missing = self.proc.poll() is not None
             self._refresh()
+
+    def set_mode(self, mode, why=""):
+        with self.lock:
+            if (mode, why) != (self.mode, self.why):
+                self.mode, self.why = mode, why
+                self._refresh()
 
     def _refresh(self):
         if self.proc is not None:
             try:
                 self._write()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
 
@@ -3980,9 +4667,13 @@ def cue(ctx, state):
         commands.append(["noctalia", "msg", "plugin", "jdan/timeline:timeline",
                          "all", "hands", state])
     else:
-        _popup.show(state == "busy")
+        if state == "busy":
+            _popup.set_mode("acting")
+        elif state == "stopped":
+            _popup.set_mode("stopped", ctx.get("stopped_why", ""))
+        _popup.show(state != "idle")
     # the green qwen-hands cursor while the AI drives, the user's own after
-    if state in ("busy", "idle") and desktop().name == "niri" and \
+    if desktop().name == "niri" and \
             shutil.which("qh-cursor"):
         commands.append(["qh-cursor", "on" if state == "busy" else "off"])
     for argv in commands:
@@ -4008,8 +4699,8 @@ def action_label(name, args):
             return "+".join(KEY_GLYPHS.get(p.lower(), p[:1].upper() + p[1:])
                             for p in parts if p)
         if name == "type_text":
-            text = str(args.get("text", "")).replace("\n", "⏎")
-            return "\u201c%s\u201d" % (text if len(text) <= 18 else text[:17] + "…")
+            # not the text itself: it may be a password
+            return "typing %d characters" % len(str(args.get("text", "")))
         if name == "click":
             count = args.get("count", 1)
             kind = {2: "double click", 3: "triple click"}.get(count, "click")
@@ -4051,23 +4742,32 @@ def cue_key(ctx, name, args):
 def _cue_idler(ctx):
     while True:
         time.sleep(0.5)
-        _popup.beat()
-        now = time.monotonic()
-        if _cue["state"] == "busy" and _cue["running"] == 0 and \
-                now - _cue["last"] > CUE_IDLE_S:
-            cue(ctx, "idle")
-        elif _cue["state"] == "stopped" and \
-                now - _cue.get("stopped_at", now) > 30:
-            cue(ctx, "idle")  # hide the red bubble; tools still refuse
+        try:
+            _popup.beat()
+            now = time.monotonic()
+            if _cue["state"] == "busy" and _cue["running"] == 0 and \
+                    now - _cue["last"] > CUE_IDLE_S:
+                cue(ctx, "idle")
+            elif _cue["state"] == "stopped" and \
+                    now - _cue.get("stopped_at", now) > STOPPED_POPUP_S:
+                cue(ctx, "idle")  # hide the popup; tools still refuse
+        except Exception as e:  # nothing else would hide the popup
+            log("popup: %r" % e)
+
+
+STOPPED_POPUP_S = 5  # how long the popup says "Stopped"
 
 
 def cue_stopped(ctx, force=False):
-    """Red bubble, but only if Qwen was acting (or force): moving your
-    mouse while Qwen is idle must not pop anything up."""
+    """Say so in the popup for a moment, with how to let the AI go on, but
+    only if it was acting (or force): moving your mouse while the AI is idle
+    must not pop anything up."""
     if force or _cue["state"] == "busy":
         _cue["stopped_at"] = time.monotonic()
-        cue(ctx, "idle")  # the user took over: the bubble goes away
-        on_stop_hook(ctx)
+        # qh-mac's popup does not know this state yet
+        cue(ctx, "idle" if desktop().name == "macos" else "stopped")
+        if not force:  # not again for every call it still tries
+            on_stop_hook(ctx)
 
 
 def on_stop_hook(ctx):
@@ -4093,6 +4793,8 @@ def cue_action(ctx, starting):
     _cue["last"] = time.monotonic()
     if starting:
         cue(ctx, "busy")
+    if _cue["state"] == "busy":
+        _popup.set_mode("acting" if _cue["running"] else "waiting")
 
 
 # --------------------------------------------------------------------------
@@ -4134,8 +4836,8 @@ def start_kwin_helper():
         cap.grab(0, 0, 8, 8)
         return CaptureAdapter(cap)
     except Exception as e:
-        log("KWin refuses fast pictures (%s); run install.sh. Using "
-            "spectacle" % e)
+        log("no fast pictures from KWin (%s), using spectacle. Up to Plasma "
+            "6.7 KWin only allows them after install.sh" % e)
         return None
 
 
@@ -4169,7 +4871,8 @@ def make_context(fake_path):
     fake = Fake(fake_path) if fake_path else None
     screen = Screen(fake)
     ctx = {"fake": fake, "screen": screen, "map": Map(screen, fake),
-           "marks": [], "stopped": False}
+           "marks": [], "stopped": False,
+           "cancel_lock": threading.Lock(), "cancel_ids": []}
     ctx["pointer"] = MacPointer(ctx) if fake is None and \
         desktop().name == "macos" else Pointer(ctx)
     ctx["pointer"].warm_up()
@@ -4195,15 +4898,24 @@ SERVER_INSTRUCTIONS = (
     "use run_code for loops or for anything mechanical that needs no "
     "judgment between steps (pass window= so input cannot land in another "
     "window). Save a program you will reuse with run_code(save_as=NAME) and "
-    "call it later with run_code(skill=NAME, args={...}). Look only at the "
-    "region you need, and use look_after=\"small\" or false when a full "
-    "picture is not needed. The user stops you by moving the mouse or "
-    "pressing Esc twice.")
+    "call it later with run_code(skill=NAME, args={...}). Skip preparations: "
+    "no set_speed or windows call first, because open_app returns the new "
+    "window's id and every picture names the focused window. Use focus only "
+    "when that is the wrong one. To work inside one window, use "
+    "look_after=\"window\" once: it is sharper, and later pictures keep that "
+    "view. Use look_after=\"small\" or false when a full picture is not "
+    "needed. End with one short sentence. The pill at the top centre of the "
+    "screen is qwen-hands' own sign for the user: not part of any app, and "
+    "it does not react to clicks. The user stops you by moving the "
+    "mouse or pressing Esc twice.")
 if sys.platform == "darwin":
     SERVER_INSTRUCTIONS += (
         " This is a Mac: super is the Command key and alt is Option, so copy "
         "is super+c and Spotlight is super+space. open_app takes an app's "
         "name, e.g. Safari.")
+
+
+PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
 def handle(msg, ctx):
@@ -4226,7 +4938,8 @@ def handle(msg, ctx):
     if method == "initialize":
         pv = params.get("protocolVersion") if isinstance(params, dict) else None
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
-            "protocolVersion": pv if isinstance(pv, str) else "2024-11-05",
+            "protocolVersion": pv if pv in PROTOCOL_VERSIONS
+            else PROTOCOL_VERSIONS[-1],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
             "instructions": SERVER_INSTRUCTIONS,
@@ -4236,9 +4949,10 @@ def handle(msg, ctx):
         return None  # notification, no reply
 
     if method in ("test/stop", "test/enter"):
-        # Test hooks that act like the user's stop / Enter; accepted in
-        # every mode. No arguments; unknown params are ignored.
-        ctx["stopped"] = method == "test/stop"
+        # Test hooks that act like the user's stop / Enter; fake mode only.
+        # No arguments; unknown params are ignored.
+        if ctx.get("fake") is not None:
+            ctx["stopped"] = method == "test/stop"
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}} \
             if is_request else None
 
@@ -4263,7 +4977,8 @@ def handle(msg, ctx):
             ctx["refused_at"] = time.monotonic()
             cue_stopped(ctx, force=True)
             return {"jsonrpc": "2.0", "id": msg_id,
-                    "result": err_result(STOP_MESSAGE)}
+                    "result": say_why(ctx, err_result(
+                        STOP_MESSAGE + secure_input_note(ctx)))}
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
@@ -4282,17 +4997,30 @@ def handle(msg, ctx):
                     "Settings > Privacy & Security > Input Monitoring, and "
                     "to run check.py.")}
             return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
-                "the stop watcher is not running (no input device can be "
-                "read), so the user could not stop you: refusing to act. "
-                "Tell the user to add themselves to the input group, or to "
-                "set QWEN_HANDS_ALLOW_NO_STOP=1.")}
-        if acting:
-            cue_action(ctx, True)
-            cue_key(ctx, name, arguments)
-            if name not in ("run_actions", "run_code", "move") and \
-                    look_after_arg(arguments):
-                settle_begin(ctx)  # so settle() knows what "no change" is
+                "the stop watcher is not running (it cannot read a keyboard "
+                "and a mouse or touchpad), so the user could not stop you: refusing to act. "
+                "Tell the user to run ./install.sh --check in the qwen-hands "
+                "folder.")}
+        _spent.clear()
+        start = time.monotonic()
+        was = ctx["screen"].place()
+        ctx["screen"].refresh()
+        if was[0] and ctx["screen"].place() != was:
+            # the last picture's coordinates mean nothing on the new screen
+            ctx["map"].refresh_default()
+            for old in ("win_origins", "_elements", "_view", "_nav"):
+                ctx.pop(old, None)
+            if acting:
+                return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+                    "the screens changed (now %dx%d), so nothing was done; "
+                    "look again first." % ctx["screen"].place()[:2])}
         try:
+            if acting:
+                cue_action(ctx, True)
+                cue_key(ctx, name, arguments)
+                if name not in ("run_actions", "run_code", "move") and \
+                        look_after_arg(arguments):
+                    settle_begin(ctx)  # so settle() knows what "no change" is
             result = TOOL_FUNCS[name](arguments, ctx)
         except Exception as e:  # never crash on bad input
             log("tool %s crashed: %r" % (name, e))
@@ -4301,7 +5029,16 @@ def handle(msg, ctx):
         finally:
             if acting:
                 cue_action(ctx, False)
-        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        write_timing(name, start, result)
+        if acting and _popup.missing and not ctx.get("fake") and \
+                not ctx.get("told_no_popup"):
+            ctx["told_no_popup"] = True
+            result.setdefault("content", []).append({"type": "text", "text":
+                "No popup can be shown on this desktop. Tell the user now "
+                "that you are using their mouse and keyboard, and that moving "
+                "the mouse or pressing Esc twice stops you."})
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "result": say_why(ctx, result)}
 
     # unknown method
     if is_request:
@@ -4309,6 +5046,67 @@ def handle(msg, ctx):
                 "error": {"code": -32601,
                           "message": "Method not found: %s" % method}}
     return None  # unknown notification: ignore
+
+
+def secure_input_note(ctx):
+    """On a Mac: why Enter may not work now, when that is so."""
+    if ctx.get("fake") is not None or desktop().name != "macos":
+        return ""
+    try:
+        if desktop().status().get("secure_input"):
+            return (" Right now an app hides the keyboard from others (a "
+                    "password field, or Secure Keyboard Entry in the "
+                    "terminal), so Enter is not seen: tell the user to leave "
+                    "that field or turn it off first.")
+    except Exception as e:
+        log("status: %s" % e)
+    return ""
+
+
+def cancel(ctx, msg_id):
+    """The client gave up on a request: end it now if it is running (as a
+    stop would), or skip it if it is still waiting."""
+    if msg_id is None:
+        return
+    with ctx["cancel_lock"]:
+        if msg_id == ctx.get("current"):
+            if not ctx.get("stopped"):
+                ctx["cancelled"] = ctx["stopped"] = True
+        else:
+            ctx["cancel_ids"].append(msg_id)
+            del ctx["cancel_ids"][:-100]  # some were answered already
+
+
+def run_message(msg, ctx):
+    """handle(), or None for a request the client cancelled."""
+    if ctx.get("client_gone"):
+        return None  # nobody reads the answer, and the user stopped nothing
+    msg_id = msg.get("id") if isinstance(msg, dict) else None
+    with ctx["cancel_lock"]:
+        if msg_id is not None and msg_id in ctx["cancel_ids"]:
+            ctx["cancel_ids"].remove(msg_id)
+            return None
+        ctx["current"] = msg_id
+    try:
+        resp = handle(msg, ctx)
+    finally:
+        with ctx["cancel_lock"]:
+            ctx["current"] = None
+            cancelled = ctx.pop("cancelled", False)
+            if cancelled:  # the user did not stop anything: go on
+                ctx["stopped"] = False
+    return None if cancelled else resp
+
+
+def send(msg, stdout_lock):
+    line = json.dumps(msg, ensure_ascii=False)
+    try:
+        line.encode("utf-8")
+    except UnicodeEncodeError:  # half a character, from the model or a title
+        line = json.dumps(msg)
+    with stdout_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
 
 def _reader(ctx, out_q, stdout_lock):
@@ -4327,15 +5125,21 @@ def _reader(ctx, out_q, stdout_lock):
             if not line:
                 continue
             try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as e:
+                msg = whole_characters(json.loads(line))
+            except (json.JSONDecodeError, RecursionError) as e:
                 out_q.put(("parse_error", {"jsonrpc": "2.0", "id": None,
                                            "error": {"code": -32700,
                                                      "message": "Parse error: %s"
                                                                 % e}}))
                 continue
-            if isinstance(msg, dict) and msg.get("method") in ("test/stop",
-                                                               "test/enter"):
+            if isinstance(msg, dict) and \
+                    msg.get("method") == "notifications/cancelled":
+                params = msg.get("params")
+                cancel(ctx, params.get("requestId")
+                       if isinstance(params, dict) else None)
+                continue
+            if ctx.get("fake") is not None and isinstance(msg, dict) and \
+                    msg.get("method") in ("test/stop", "test/enter"):
                 ctx["stopped"] = msg["method"] == "test/stop"
                 if "id" in msg and msg["id"] is not None:  # only if it has one
                     with stdout_lock:
@@ -4347,7 +5151,10 @@ def _reader(ctx, out_q, stdout_lock):
             out_q.put(("msg", msg))
     finally:
         # EOF, or any crash in this thread: shut the server down. Without
-        # this the main loop would block on out_q.get() forever.
+        # this the main loop would block on out_q.get() forever. The AI app
+        # is gone, so whatever still runs ends now, like at a stop.
+        if ctx.get("fake") is None:
+            ctx["client_gone"] = ctx["stopped"] = True
         out_q.put(None)
 
 
@@ -4356,7 +5163,16 @@ def main(argv=None):
     fake_path = os.environ.get("QWEN_HANDS_FAKE")
     if fake_path:
         log("fake mode: logging to %s" % fake_path)
+    else:
+        import qh_desktop
+        qh_desktop.fill_env()
     ctx = make_context(fake_path)
+
+    def end(*_):  # so that atexit hides the popup and held keys are let go
+        ctx["stopped"] = True
+        sys.exit(0)
+    for name in ("SIGTERM", "SIGHUP"):
+        signal.signal(getattr(signal, name), end)
     if not fake_path:
         # Real mode only: watch real mice/keyboards for a user takeover.
         # Fake mode never touches real devices, so never start it there.
@@ -4381,16 +5197,14 @@ def main(argv=None):
             continue
         msg = payload
         try:
-            resp = handle(msg, ctx)
+            resp = run_message(msg, ctx)
         except Exception as e:  # belt and suspenders: never crash
             log("handler crashed: %r" % e)
             resp = {"jsonrpc": "2.0", "id": (msg.get("id")
                                              if isinstance(msg, dict) else None),
                     "error": {"code": -32603, "message": "Internal error"}}
         if resp is not None:
-            with stdout_lock:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+            send(resp, stdout_lock)
 
 
 if __name__ == "__main__":

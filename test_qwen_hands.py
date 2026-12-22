@@ -597,7 +597,7 @@ class WindowTests(unittest.TestCase):
 
 
 class ResponsivenessTests(unittest.TestCase):
-    """Times from SPEC.md "Speed and Responsiveness" for piece 1.
+    """Times the server promises for its first tools.
 
     Fake mode does not capture a real screen, so the whole-screen look
     budget is measured on the Pillow pipeline alone (scale + PNG encode
@@ -2035,6 +2035,9 @@ class _FakeAtspi:
 
     def __init__(self, desktop):
         self._desktop = desktop
+
+    def set_timeout(self, answer, start):
+        pass
 
     def get_desktop(self, screen):
         return self._desktop

@@ -157,7 +157,8 @@ class RunCodeTests(unittest.TestCase):
         self.assertIn("Saved as skill 'tap'", self.text(r))
         tools = self.s.request("tools/list")["result"]["tools"]
         desc = [t for t in tools if t["name"] == "run_code"][0]["description"]
-        self.assertIn("tap (clicks a point given in args)", desc)
+        self.assertIn("Saved skills: tap.", desc)
+        self.assertNotIn("clicks a point", desc)  # a comment is not ours to repeat
         r = self.s.call_tool("run_code", {"skill": "tap", "args": {"x": 33},
                                           "look_after": False})
         self.assertFalse(r.get("isError"), self.text(r))

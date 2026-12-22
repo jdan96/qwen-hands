@@ -217,7 +217,7 @@ func windowIDs() -> Any {
 func needAccessibility() throws {
     if dry == nil && !(AXIsProcessTrusted() && CGPreflightPostEventAccess()) {
         throw Failure("macOS does not let \(responsibleApp()) control this Mac: allow it in System "
-                      + "Settings > Privacy & Security > Accessibility, then restart it")
+                      + "Settings > Privacy & Security > Accessibility (on macOS 27 maybe Device Control and Data Access), then restart it")
     }
 }
 

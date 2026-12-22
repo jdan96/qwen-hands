@@ -64,8 +64,9 @@ class SettleTests(unittest.TestCase):
         ctx = {"map": m, "speed": "fast", "capture": FakeCapture(rect, events)}
         return ctx
 
-    def run_settle(self, events, baseline=True):
+    def run_settle(self, events, baseline=True, busy=None):
         ctx = self.ctx(events)
+        ctx["_busy"] = busy
         with mock.patch.object(q, "desktop", return_value=types.SimpleNamespace(name="niri")), \
                 mock.patch.object(q, "focused_window", return_value={}):
             if baseline:
@@ -81,7 +82,19 @@ class SettleTests(unittest.TestCase):
                           20: lambda t: 1 if t > 0.03 else 0}     # the action
                 result, took, ctx = self.run_settle(events)
                 self.assertTrue(result)
-                self.assertLess(took, 0.75)
+                self.assertLess(took, 0.95)
+                # the spinner is known now: the next action waits less
+                result, took, _ = self.run_settle(events, busy=ctx["_busy"])
+                self.assertTrue(result)
+                self.assertLess(took, 0.6)
+
+    def test_an_effect_that_is_animated_is_waited_for(self):
+        # a menu that slides open for 0.4 s
+        events = {20: lambda t: int(min(t, 0.4) * 30)}
+        result, took, _ = self.run_settle(events)
+        self.assertTrue(result)
+        self.assertGreater(took, 0.45)
+        self.assertLess(took, 0.8)
 
     def test_only_an_animation_is_not_a_change(self):
         result, took, _ = self.run_settle({3: lambda t: int(t * 12)})

@@ -47,15 +47,30 @@ def main():
                  "install " + package)
     if bad:
         return 1
+    import qh_desktop
     import qwen_hands as q
+    qh_desktop.fill_env()
     d = q.desktop()
     if d.name == "macos":
         return mac_main(q, d)
-    line(d.name not in ("generic", "gnome") or None, "desktop", d.name)
+    known = d.name not in ("generic", "gnome")
+    line(known or None, "desktop", d.name + ("" if known else " (not supported "
+         "yet: no window list, maybe no pictures)"))
     line(os.access("/dev/uinput", os.W_OK), "virtual mouse", "/dev/uinput",
          "run ./install.sh, then log out and in")
-    readable = [p for p in glob.glob("/dev/input/event*") if os.access(p, os.R_OK)]
-    line(bool(readable), "stop watcher", "%d input devices readable" % len(readable),
+    import evdev
+    kinds = set()
+    for path in glob.glob("/dev/input/event*"):
+        try:
+            dev = evdev.InputDevice(path)
+            if dev.name != "qwen-hands":
+                kinds |= q.device_kinds(dev, evdev.ecodes)
+            dev.close()
+        except OSError:
+            pass
+    missing = {"keyboard", "pointer"} - kinds
+    line(not missing, "stop watcher", "cannot read your " + " or ".join(
+        sorted(missing)) if missing else "sees your keyboard and mouse",
          "run ./install.sh, then log out and in")
 
     def screen():
@@ -84,15 +99,60 @@ def main():
     chars = q.layout_char_map({})
     line(bool(chars), "keyboard", "%d characters can be typed" % len(chars),
          "install libxkbcommon")
-    popup = q.noctalia_popup() or q.Popup.command()
-    line(bool(popup) or None, "popup", "available" if popup else "none",
-         "install layer-shell-qt and qt6-declarative")
-    line(bool(shutil.which("bwrap")) or None, "run_code sandbox",
-         "bwrap" if shutil.which("bwrap") else "missing", "install bubblewrap")
+    popup = "Noctalia plugin" if q.noctalia_popup() else \
+        "built in" if q.Popup.command() else None
+    line(bool(popup) or None, "popup", popup or "none: nothing on screen will "
+         "show that the AI is driving", "it needs layer-shell-qt and "
+         "qt6-declarative, and a desktop with layer-shell (not GNOME or X11)")
+    if shutil.which("bwrap"):
+        attempt("run_code sandbox", sandbox, "your system may not allow "
+                "unprivileged user namespaces, which bubblewrap needs")
+    else:
+        line(None, "run_code sandbox", "missing", "install bubblewrap")
     if "--mouse" in sys.argv and not bad:
         mouse(q, d)
+        your_input(q)
     print("\nAll good." if not bad else "\n%d problem(s) to fix." % bad)
     return 1 if bad else 0
+
+
+def your_input(q):
+    """The stop watcher sees the user's own mouse and Esc key."""
+    seen = set()
+
+    class Seen(q.StopLatch):
+        def on_key(self, name):
+            seen.add(name)
+
+        def on_move(self, amount):
+            seen.add("move")
+
+    latch, q.StopLatch = q.StopLatch, Seen
+    try:
+        ctx = q.make_context(None)
+        q.start_evdev_watcher(ctx)
+        time.sleep(1)
+        seen.clear()
+        print("Now move your mouse, then press Esc (8 seconds)...")
+        end = time.monotonic() + 8
+        while time.monotonic() < end and not {"move", "esc"} <= seen:
+            time.sleep(0.05)
+    finally:
+        q.StopLatch = latch
+    line("move" in seen, "your mouse", "seen" if "move" in seen else
+         "NOT seen: moving it would not stop the AI")
+    line("esc" in seen, "your Esc key", "seen" if "esc" in seen else "NOT seen")
+
+
+def sandbox():
+    import tempfile
+    import qh_sandbox
+    with tempfile.TemporaryDirectory() as work:
+        r = qh_sandbox.run("import numpy, PIL.Image\nprint(6 * 7)", None, [],
+                           work, timeout_s=20)
+    if r["output"].strip() != "42":
+        raise RuntimeError(r["output"].strip()[-200:] or r["reason"])
+    return "works"
 
 
 def mac_main(q, d):
@@ -105,13 +165,15 @@ def mac_main(q, d):
     settings = "System Settings > Privacy & Security > "
     print("Permissions belong to the app this runs in: %s" % s["app"])
     for key, pane, use in (
-            ("accessibility", "Accessibility", "mouse, keyboard, focus, elements"),
+            ("accessibility", "Accessibility (on macOS 27 maybe \"Device "
+             "Control and Data Access\")", "mouse, keyboard, focus, elements"),
             ("input_monitoring", "Input Monitoring", "sees you take over"),
             ("screen_recording", "Screen & System Audio Recording",
              "pictures, window titles")):
         line(s[key], key.replace("_", " "),
              use + (": allowed" if s[key] else ": NOT allowed"),
-             "allow %s in %s%s, then restart it" % (s["app"], settings, pane))
+             "allow %s in %s%s, then quit it completely (Cmd+Q) and open "
+             "it again" % (s["app"], settings, pane))
     if s["secure_input"]:
         line(None, "secure input", "an app hides the keyboard from others now "
              "(a password field, or Secure Keyboard Entry in a terminal): "
@@ -135,15 +197,6 @@ def mac_main(q, d):
         w, h, _ = q.ppm_pixels(d.capture(0, 0, size.width, size.height, 100000))
         return "%dx%d pixels in %d ms once running" % (
             w, h, (time.monotonic() - start) * 1000)
-
-    def sandbox():
-        import tempfile
-        import qh_sandbox
-        with tempfile.TemporaryDirectory() as work:
-            r = qh_sandbox.run("print(6 * 7)", None, [], work, timeout_s=20)
-        if r["output"].strip() != "42":
-            raise RuntimeError(r["output"])
-        return "sandbox-exec"
 
     attempt("screen", screen)
     if s["screen_recording"]:

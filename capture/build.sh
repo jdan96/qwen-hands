@@ -16,8 +16,8 @@ if [ "${1:-wlr}" = wlr ]; then
     X=proto/wlr-screencopy-unstable-v1.xml
     wayland-scanner client-header $X wlr-screencopy-unstable-v1-client-protocol.h
     wayland-scanner private-code $X wlr-screencopy-unstable-v1-protocol.c
-    gcc -O3 -march=native -Wall -o qh-capture qh-capture.c wlr-screencopy-unstable-v1-protocol.c $(pkg-config --cflags --libs wayland-client)
+    gcc -O3 -Wall -o qh-capture qh-capture.c wlr-screencopy-unstable-v1-protocol.c $(pkg-config --cflags --libs wayland-client)
 fi
 if [ "${1:-kwin}" = kwin ]; then
-    gcc -O3 -march=native -Wall -o qh-kwin qh-kwin.c $(pkg-config --cflags --libs libsystemd)
+    gcc -O3 -Wall -o qh-kwin qh-kwin.c $(pkg-config --cflags --libs libsystemd)
 fi
