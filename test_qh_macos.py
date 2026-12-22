@@ -321,6 +321,18 @@ class HelperTests(unittest.TestCase):
         self.assertEqual([d[:2] for d in down], [(41, 0), (19, OPTION), (0, 0), (36, 0)])
         self.assertEqual(down[2][2], "\u00e9")
 
+    def test_arrow_keys_leave_no_fn_behind(self):
+        # macOS keeps the last event's flags: a kept Fn made "e" Globe+E, the emoji picker
+        fn, pad = 1 << 23, 1 << 21
+        self.ctx["pointer"] = self.p
+        for keys in ("Down", "e", "F5", "Return"):
+            r = q.tool_press({"keys": keys, "look_after": False}, self.ctx)
+            self.assertFalse(r.get("isError"), r)
+        got = [(e["key"], e["type"] == KEY_DOWN, e["flags"] & (fn | pad)) for e in self.events()
+               if e["type"] in (KEY_DOWN, KEY_UP)]
+        self.assertEqual(got, [(125, True, fn | pad), (125, False, 0), (14, True, 0), (14, False, 0),
+                               (96, True, fn), (96, False, 0), (36, True, 0), (36, False, 0)])
+
     def test_outputs_and_status(self):
         outs = self.d.outputs()
         self.assertIn((0, 0), [(o["logical"]["x"], o["logical"]["y"]) for o in outs.values()])

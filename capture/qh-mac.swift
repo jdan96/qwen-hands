@@ -483,10 +483,10 @@ final class Input {
         keys.removeAll { $0 == code }
         if down { keys.append(code) }
         let e = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down)
-        // macOS marks arrows and function keys itself; the rest is what we
-        // hold, never what the user happens to hold
-        let own = e?.flags.intersection([.maskSecondaryFn, .maskNumericPad]) ?? []
-        e?.flags = modifiers().union(own)
+        // Only what we hold, never what the user happens to hold, plus the mark a
+        // real keyboard puts on these keys. macOS keeps the last event's flags, so
+        // the release drops the mark: a kept Fn turns the next "e" into Globe+E.
+        e?.flags = down ? modifiers().union(KEY_MARKS[code] ?? []) : modifiers()
         try post(e)
     }
 
@@ -511,6 +511,15 @@ final class Input {
     }
 }
 
+let KEY_MARKS: [Int: CGEventFlags] = {
+    var m: [Int: CGEventFlags] = [:]
+    // F1 to F20, Help, Home, Page Up, forward Delete, End, Page Down
+    for k in [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+              114, 115, 116, 117, 119, 121] { m[k] = .maskSecondaryFn }
+    for k in 123...126 { m[k] = [.maskSecondaryFn, .maskNumericPad] }  // arrows
+    for k in [65, 67, 69, 71, 75, 76, 78] + Array(81...89) + [91, 92] { m[k] = .maskNumericPad }
+    return m
+}()
 let MODIFIERS: [Int: CGEventFlags] = [
     55: .maskCommand, 54: .maskCommand, 56: .maskShift, 60: .maskShift,
     58: .maskAlternate, 61: .maskAlternate, 59: .maskControl, 62: .maskControl]
