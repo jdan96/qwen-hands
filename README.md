@@ -23,7 +23,7 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 - **Your real desktop.** Your apps, windows and browser, on Wayland or macOS. No virtual machine and no browser plugin.
 - **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry a whole plan, so the model spends fewer turns.
 - **It clicks by name.** The model can say `click "Continue"` for a button it hasn't seen yet. qwen-hands waits until that button is there, reads the screen and clicks it. On a test desktop, one call books a trip across several pages: 19 steps in about 10 seconds.
-- **You stay in charge.** Move the mouse or press Esc twice and it stops at once.
+- **You stay in charge.** Move the mouse or press Esc twice and it stops at once. A drag is called off with Esc, and only one AI can act at a time.
 
 ## Quick start
 
@@ -173,6 +173,7 @@ For AI apps that take JSON settings:
 - **KDE doesn't give pictures or windows:** run `./install.sh` again, then log out and in.
 - **You moved the folder:** run `./install.sh` again and connect your AI app again.
 - **Your clipboard changed on niri:** niri can only hand over a picture of a tiled window through the clipboard. qwen-hands puts back what was there (files, a picture or text), but a clipboard manager will also list that picture.
+- **"Another AI is using the mouse and keyboard":** only one AI can act at a time. Its turn ends with its task, when you stop it, or 30 seconds after its last action (`QWEN_HANDS_CUE_IDLE`).
 - **No popup:** it needs `layer-shell-qt`, and a desktop that supports it. GNOME and X11 don't.
 
 </details>
