@@ -605,6 +605,32 @@ STOP_MESSAGE = ("The user took over. Do nothing more. End your turn, say "
                 "the window where they chat with you, to let you go on.")
 
 
+class Stopped(RuntimeError):
+    """Raised instead of pressing or scrolling when the AI may not act."""
+
+
+def may_act(ctx):
+    """Every press, key and wheel turn passes here just before it goes out:
+    raises Stopped after a stop, or when the user could not stop the AI."""
+    if ctx.get("watching") is False and not ctx.get("stopped") and \
+            not watcher_ready(ctx, WATCHER_RESCAN_S + 0.5):  # it may be back
+        raise Stopped("the stop watcher ended, so the user could not stop "
+                      "you: nothing more was done. Tell the user.")
+    if ctx.get("stopped"):
+        raise Stopped(STOP_MESSAGE)
+
+
+def stoppable(func):
+    """The tool, with Stopped as its answer."""
+    @functools.wraps(func)
+    def run(args, ctx):
+        try:
+            return func(args, ctx)
+        except Stopped as e:
+            return err_result(str(e))
+    return run
+
+
 def say_why(ctx, result):
     """Put what the user did into a stop message, so that nobody has to guess
     whether it was a false alarm."""
@@ -1389,7 +1415,7 @@ class Pointer:
     release as a `button` {button, down} event.
     """
 
-    ENTER, TAB = 28, 15  # what key_code() takes for these two keys
+    ENTER, TAB, ESC = 28, 15, 1  # what key_code() takes for these keys
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -1477,6 +1503,8 @@ class Pointer:
         if name not in POINTER_BUTTONS:
             raise ValueError("button must be one of %s"
                              % ", ".join(POINTER_BUTTONS))
+        if down:
+            may_act(self.ctx)
         if self.ui is None:
             self.fake.record("button", button=name, down=bool(down))
             return
@@ -1487,15 +1515,27 @@ class Pointer:
     def key(self, key_name, down):
         """Press or release a keyboard key (an evdev KEY_* name), real mode."""
         self.ensure()
+        if down:
+            may_act(self.ctx)
         code = getattr(self.evdev.ecodes, key_name)
         self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
         self.ui.syn()
 
-    def key_code(self, code, down):
-        """Press or release a key by its evdev number, real mode."""
+    def key_code(self, code, down, undo=False):
+        """Press or release a key by its evdev number, real mode. `undo`:
+        also after a stop, to put back what the AI had changed."""
         self.ensure()
+        if down and not undo:
+            may_act(self.ctx)
         self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
         self.ui.syn()
+
+    def escape(self):
+        """Tap Esc, also after a stop: it calls off a drag."""
+        if self.fake:
+            self.fake.record("key", key="Escape")
+        else:
+            _tap(self, self.ESC, undo=True)
 
     def press(self, name):
         self.button(name, True)
@@ -1506,6 +1546,7 @@ class Pointer:
     def wheel(self, notches):
         """Scroll: positive notches up, negative down."""
         self.ensure()
+        may_act(self.ctx)
         if self.ui is None:
             self.fake.record("wheel", notches=int(notches))
             return
@@ -1544,7 +1585,7 @@ class Pointer:
 class MacPointer(Pointer):
     """The same on a Mac: events made by capture/qh-mac (real mode only)."""
 
-    ENTER, TAB = 36, 48  # macOS virtual key codes
+    ENTER, TAB, ESC = 36, 48, 53  # macOS virtual key codes
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -1567,20 +1608,27 @@ class MacPointer(Pointer):
         if name not in POINTER_BUTTONS:
             raise ValueError("button must be one of %s"
                              % ", ".join(POINTER_BUTTONS))
+        if down:
+            may_act(self.ctx)
         self.ui.hold("button %d" % POINTER_BUTTONS.index(name), down)
         self.down = name if down else None
 
     def key(self, key_name, down):
         self.ensure()
+        if down:
+            may_act(self.ctx)
         code = self.ui.key_number(key_name)
         self.ui.key(code, down)
 
-    def key_code(self, code, down):
+    def key_code(self, code, down, undo=False):
         self.ensure()
+        if down and not undo:
+            may_act(self.ctx)
         self.ui.key(code, down)
 
     def wheel(self, notches):
         self.ensure()
+        may_act(self.ctx)
         self.ui.do("wheel %d" % int(notches))
 
     def glide(self, x, y, duration):
@@ -2738,6 +2786,7 @@ def tool_move(args, ctx):
                          "text": "pointer at screen (%d, %d)" % (sx, sy)}]}
 
 
+@stoppable
 def tool_click(args, ctx):
     """click(points=None, button='left', count=1, look_after=True,
     element=None, mark=None, text=None, field=None, near=None)."""
@@ -2894,6 +2943,7 @@ def click_at(ctx, targets, button="left", count=1, hold_s=0, check=None):
                 failure = check(ctx) if check and not c else None
                 if failure:
                     return failure
+                may_act(ctx)
                 pressed = button
                 pointer.press(button)
                 if hold_s:
@@ -2927,6 +2977,10 @@ def hold_arg(args, ctx, default_ms):
     return value / 1000.0, None
 
 
+DRAG_CANCEL_S = 0.03  # for the app to see Esc before the button goes up
+
+
+@stoppable
 def tool_drag(args, ctx):
     """drag(x1, y1, x2, y2, button='left', look_after=True)."""
     map_ = ctx["map"]
@@ -2964,6 +3018,7 @@ def tool_drag(args, ctx):
         pointer.glide(sx1, sy1, glide_s)  # move to the start point
         if ctx.get("stopped"):
             return err_result(STOP_MESSAGE)
+        may_act(ctx)
         pressed = button
         pointer.press(button)
         pointer.glide(sx2, sy2, glide_s)  # glide to the end point
@@ -2974,6 +3029,13 @@ def tool_drag(args, ctx):
         pressed = None
     finally:
         # a pressed button is always released, also after an exception
+        if pressed is not None and ctx.get("stopped"):
+            # Esc first: else what is held drops wherever the pointer is
+            try:
+                pointer.escape()
+                time.sleep(DRAG_CANCEL_S)
+            except Exception as e:
+                log("could not call off the drag: %r" % e)
         if pressed is not None:
             try:
                 pointer.release(pressed)
@@ -3010,6 +3072,7 @@ def _scroll_place(args, ctx):
                 y=(y + h / 2 - map_.rect[1]) * map_.img_h / map_.rect[3])
 
 
+@stoppable
 def tool_scroll(args, ctx):
     """scroll(x, y, amount, look_after=True).
 
@@ -3035,6 +3098,7 @@ def tool_scroll(args, ctx):
         return err_result(str(e))
 
     note_spots(ctx, [(sx, sy)])
+    may_act(ctx)
     pointer.move(sx, sy)
     pointer.wheel(-amount)  # SPEC: positive amount = down; wheel: + is up
     if look_after:
@@ -3129,6 +3193,7 @@ def run_wtype(argv_list, ctx, focus=None):
         if ctx.get("stopped"):
             # a stop between pieces of text interrupts the typing
             return err_result(STOP_MESSAGE)
+        may_act(ctx)
         if focus:
             focus.check()
         try:
@@ -3294,15 +3359,18 @@ def type_uinput(text, ctx, focus):
             focus.typed += 1
     finally:
         if caps:
-            _tap(pointer, CAPS_LOCK)
+            _tap(pointer, CAPS_LOCK, undo=True)
 
 
 CAPS_LOCK = 58
 
 
-def _tap(pointer, code):
+def _tap(pointer, code, undo=False):
     try:
-        pointer.key_code(code, True)
+        if undo:
+            pointer.key_code(code, True, undo=True)
+        else:
+            pointer.key_code(code, True)
     finally:
         pointer.key_code(code, False)
 
@@ -3329,6 +3397,7 @@ def _type_strokes(strokes, pointer, gap, ctx):
         time.sleep(gap)
 
 
+@stoppable
 def tool_type_text(args, ctx):
     """type_text(text, look_after=True): type text.
 
@@ -3371,7 +3440,7 @@ def tool_type_text(args, ctx):
             if typeable:
                 try:
                     type_uinput(run, ctx, focus)
-                except FocusMoved:
+                except (FocusMoved, Stopped):
                     raise
                 except Exception as e:
                     return err_result("typing failed (%s)." % e)
@@ -3446,7 +3515,7 @@ def focus_guard(ctx):
     now = focused_window(ctx, fresh=True) or {}  # not a stale event
     if now.get("id") == seen[0]:
         return None
-    ctx["_seen_focus"] = (now.get("id"), now.get("title"))
+    # _seen_focus stays: only a look, a click or focus() accepts the new window
     return err_result("focus moved from %r to %r since your last picture, so "
                       "nothing was typed (the keys would land in the wrong "
                       "window). Look again, focus the right window, then "
@@ -3494,6 +3563,7 @@ def uinput_key(name):
     return "KEY_" + suffix if suffix else None
 
 
+@stoppable
 def tool_press(args, ctx):
     """press(keys, look_after=True): press one key or a modifier combo.
 
@@ -3548,6 +3618,8 @@ def tool_press(args, ctx):
                 pause(ctx, max(hold_s, 0.01))  # hold_ms: games, walking
             finally:
                 last(codes[-1], False)
+        except Stopped:
+            raise
         except Exception as e:
             return err_result("key press failed (%s)." % e)
         finally:
@@ -4486,8 +4558,8 @@ def tool_run_code(args, ctx):
     try:
         res = qh_sandbox.run(args_line + code, handler, RUN_CODE_NAMES,
                              RUN_CODE_DIR, timeout_s=float(timeout_s),
-                             stopped=lambda: bool(ctx.get("stopped") or
-                                                  guard["moved"]),
+                             stopped=lambda: ctx.get("stopped") or (
+                                 guard["moved"] and "the focus moved"),
                              skills=SKILLS_DIR)
     finally:
         ctx.pop("_in_code", None)
@@ -5418,6 +5490,7 @@ def _evdev_watcher(ctx):
                             dev.close()
                         except OSError:
                             pass
+                sel.select(timeout=0)  # raises when it cannot watch
                 ctx["watching"] = enough()
             # block until an event or the next rescan is due
             timeout = max(0.0, next_scan - time.monotonic())
@@ -5456,6 +5529,7 @@ def _evdev_watcher(ctx):
                         elif ev.code in wheels:
                             latch.on_input()
         except Exception as e:  # a device error must never kill the watcher
+            ctx["watching"] = False  # acting tools refuse until it is back
             log("stop watcher error: %r" % e)
             time.sleep(WATCHER_RESCAN_S)  # pace a persistently failing loop
 
@@ -6108,6 +6182,68 @@ def on_stop_hook(ctx):
         log("QWEN_HANDS_ON_STOP failed: %s" % e)
 
 
+class Turn:
+    """One AI at a time has the mouse and keyboard. Every server takes this
+    lock with its first action and keeps it while its task goes on: until the
+    AI app says it is over, the user stops it, or CUE_IDLE_S without an
+    action. The kernel lets go of a dead server's."""
+
+    def __init__(self, path=None):
+        self.path, self.file = path, None
+        self.lock = threading.Lock()
+        self.busy, self.last, self.held = 0, 0.0, False
+        self.thread = None
+
+    def take(self, ctx):
+        """True when this server may act now; then done() must follow."""
+        import fcntl
+        with self.lock:
+            if not self.held:
+                try:
+                    if self.file is None:
+                        self.file = open(self.path or os.path.join(
+                            private_tmp(), "qwen-hands-turn.lock"), "a")
+                    fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                except OSError as e:  # no lock here: better than no hands
+                    log("cannot tell whether another AI is acting: %s" % e)
+                    return True
+                self.held = True
+            self.busy += 1
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, args=(ctx,),
+                                               daemon=True)
+                self.thread.start()
+        return True
+
+    def done(self):
+        with self.lock:
+            self.busy, self.last = max(0, self.busy - 1), time.monotonic()
+
+    def give_if_over(self, ctx):
+        import fcntl
+        with self.lock:
+            if self.held and not self.busy and (
+                    ctx.get("stopped") or _cue.get("over") or
+                    time.monotonic() - self.last > CUE_IDLE_S):
+                fcntl.flock(self.file, fcntl.LOCK_UN)
+                self.held = False
+
+    def _run(self, ctx):
+        while True:
+            time.sleep(0.2)
+            self.give_if_over(ctx)
+
+
+_turn = Turn()
+
+
+def take_turn(ctx):
+    """Fake mode moves nothing real: there all may act at once."""
+    return ctx.get("fake") is not None or _turn.take(ctx)
+
+
 def cue_action(ctx, starting):
     """Called around every acting tool: busy while it runs, idle later."""
     if ctx.get("fake"):
@@ -6352,6 +6488,12 @@ def handle(msg, ctx):
                 return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
                     "the screens changed (now %dx%d), so nothing was done; "
                     "look again first." % ctx["screen"].place()[:2])}
+        if acting and not take_turn(ctx):
+            return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+                "another AI is using the mouse and keyboard, so nothing was "
+                "done. Its turn ends when its task does, or %g s after its "
+                "last action. Wait, then look again before you act; if it "
+                "goes on, tell the user." % CUE_IDLE_S)}
         try:
             if acting:
                 cue_action(ctx, True)
@@ -6368,6 +6510,7 @@ def handle(msg, ctx):
         finally:
             if acting:
                 cue_action(ctx, False)
+                _turn.done()
         write_timing(name, start, result)
         if acting and result.get("isError") and shown(ctx) and \
                 not ctx.get("stopped") and \

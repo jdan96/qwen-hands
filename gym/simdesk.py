@@ -484,7 +484,8 @@ def server(desk):
     q.caps_lock_on = lambda: False
     q.cue = q.cue_key = lambda *a, **k: None    # no popup: nothing real moves
     # nor is there a real mouse to watch: a test stops with ctx["stopped"]
-    q.watcher_ready = lambda c: True
+    q.watcher_ready = lambda c, wait_s=0: True
+    q.take_turn = lambda c: True  # nor a real mouse to share
 
     def nothing(*args, **kwargs):
         raise RuntimeError("not in the pretend desktop")

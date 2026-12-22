@@ -374,7 +374,7 @@ class DeadKeyTests(unittest.TestCase):
     def type_text(self, text, chars, dead, other=None, caps=False):
         self.keys = []
         pointer = mock.Mock(ENTER=28, TAB=15)
-        pointer.key_code = lambda c, d: self.keys.append((c, d))
+        pointer.key_code = lambda c, d, undo=False: self.keys.append((c, d))
         ctx = {"fake": None, "pointer": pointer, "speed": "instant"}
         desk = mock.Mock()
         desk.name = "kde"

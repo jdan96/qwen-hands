@@ -277,7 +277,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     """Run `code` in the box. `handler(name, args)` serves each api call and
     returns something JSON-serializable (or raises to report an error).
     `names` lists the api functions the program may call. `stopped()` is
-    checked before every call and while waiting; True ends the run at once.
+    checked before every call and while waiting; True ends the run at once,
+    and so does a text, which says why when it was not the user.
 
     Returns {"ok", "output", "calls", "seconds", "reason"} where reason is
     "done", "error", "timeout", "stopped", "budget" or "unavailable".
@@ -327,7 +328,7 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
 
     out = bytearray()
     buf = b""
-    reason = None
+    reason = why = None
     calls = 0
     poller = select.poll()
     poller.register(parent, select.POLLIN)
@@ -335,7 +336,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     socket_open = stdout_open = True
     try:
         while socket_open or stdout_open:
-            if stopped():
+            why = stopped()
+            if why:
                 reason = "stopped"
                 break
             left = timeout_s - (time.monotonic() - started)
@@ -365,7 +367,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
                     break
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
-                    if stopped():
+                    why = stopped()
+                    if why:
                         reason = "stopped"
                         break
                     calls += 1
@@ -405,7 +408,8 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     if not reason:
         reason = "done" if proc.returncode == 0 else "error"
     notes = {"timeout": "stopped: the program ran longer than %gs." % timeout_s,
-             "stopped": "stopped: the user took over.",
+             "stopped": "stopped: %s." % (
+                 why if isinstance(why, str) else "the user took over"),
              "budget": "stopped: more than %d api calls." % max_calls,
              "too much": "stopped: one api call was larger than %d MiB."
                          % (REQUEST_LIMIT >> 20),
