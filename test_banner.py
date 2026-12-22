@@ -203,6 +203,69 @@ class LifeTests(Case):
         self.popup.beat()
         self.assertFalse(self.popup.missing)
 
+    def lines(self):
+        with open(self.popup.path, encoding="utf-8") as f:
+            return f.read().split("\n")
+
+    def finish(self, over, steps=3):
+        """A task of a few steps, then the word that it is over, or silence."""
+        ctx = {"fake": None}
+        q._cue.update(state=None)
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(q, "popup_commands", return_value=[]):
+            os.environ.pop("QWEN_HANDS_NO_CUE", None)
+            for i in range(steps):
+                q.cue_action(ctx, True)
+                q._cue["key_at"] = 0
+                q.cue_key(ctx, "press", {"keys": "a"})
+                q.cue_action(ctx, False)
+            self.assertEqual(self.lines()[3], "waiting")
+            self.popup.since = q._cue["last"] - 75
+            q._cue["over"] = over
+            q.cue(ctx, "idle")
+        return ctx
+
+    def test_done_stays_three_seconds(self):
+        self.finish(True)
+        self.assertEqual(self.lines()[3], "done")
+        view = json.loads(self.lines()[5])
+        self.assertEqual((view["stay"], view["total"]), (3000, [3, 75.0]))
+        self.proc.terminate.assert_not_called()
+
+    def test_silence_is_not_called_done(self):
+        self.finish(False)
+        self.assertEqual(self.lines()[3], "idle")
+
+    def test_it_outlives_the_server(self):
+        self.finish(True)
+        self.popup.leave()
+        self.proc.terminate.assert_not_called()
+        self.assertFalse(os.path.exists(self.popup.path))
+        self.assertTrue(q.subprocess.Popen.call_args[1]["start_new_session"])
+
+    def test_a_banner_with_nothing_to_say_does_not(self):
+        self.popup.show(True)
+        self.popup.leave()
+        self.proc.terminate.assert_called()
+
+    def test_the_next_step_takes_the_same_banner_back(self):
+        ctx = self.finish(False)
+        turn = self.popup.turn
+        with mock.patch.object(q, "popup_commands", return_value=[]):
+            q.cue_action(ctx, True)
+        self.assertEqual(self.lines()[3], "acting")
+        self.assertNotIn("stay", self.popup.view)
+        self.assertEqual(q.subprocess.Popen.call_count, 1)
+        self.popup.end(self.proc, turn)  # the old timer
+        self.proc.terminate.assert_not_called()
+        self.assertEqual(self.popup.steps, 3)  # the same task goes on
+
+    def test_a_new_task_is_counted_anew(self):
+        ctx = self.finish(True)
+        with mock.patch.object(q, "popup_commands", return_value=[]):
+            q.cue_action(ctx, True)
+        self.assertEqual(self.popup.steps, 0)
+
     def test_the_timer_of_an_old_one_leaves_the_new_one(self):
         self.popup.show(True)
         old = self.popup.proc
@@ -235,7 +298,9 @@ Item { width: 900; height: 600
       ["acting", {steps: steps, at: 1, ahead: true, phase: "fail", note: "x"}],
       ["acting", {steps: steps, at: 2, ahead: true, phase: "done", took: 1.5}],
       ["waiting", {steps: [["click", "D"]], at: 0, ahead: false}],
-      ["stopped", {steps: steps, at: 1, ahead: true}], ["gone", {}]];
+      ["done", {steps: steps, at: 1, total: [74, 560.2]}],
+      ["idle", {steps: steps, at: 1, total: [1, 59.96]}],
+      ["stopped", {steps: steps, at: 1, ahead: true}]];
     if (n === all.length) { console.log("drawn"); Qt.quit(); return; }
     b.mode = all[n][0]; b.view = all[n][1];
     s.sight = {n: n, until: Date.now() + 100, w: 900, h: 600,

@@ -3,13 +3,15 @@
 // server writes (see Popup in qwen_hands.py):
 //   steps: [[verb, words], ...]   at: the step it is on   ahead: a real plan
 //   phase: seek | lock | done | fail   note: why it failed   took: seconds
+//   total: [steps, seconds] of the whole task
 import QtQuick
 import QtQuick.Shapes
 
 Item {
     id: banner
-    property string mode: "acting"   // acting | waiting | stopped | gone
+    property string mode: "acting"   // acting | waiting | stopped | done | idle
     property string why: ""
+    property bool away: false        // it fades out, with the words it has
     property var view: ({})
     readonly property var steps: view.steps || []
     readonly property int at: view.at || 0
@@ -17,12 +19,14 @@ Item {
     readonly property bool ahead: view.ahead === true
     readonly property bool stopped: mode === "stopped"
     readonly property bool failed: phase === "fail" && !stopped && mode !== "waiting"
+    readonly property bool complete: mode === "done" && !failed
     readonly property color accent: stopped ? "#c9cdd0" : failed ? "#f0b35a" : "#3ddc84"
     readonly property var words: {   // [quiet, clear]
         if (stopped) return ["", "Stopped. The mouse is yours."];
         if (mode === "waiting") return ["", "Thinking"];
         if (failed) return ["Stuck", view.note || "it is not on the screen"];
-        if (phase === "done") return ["Done", steps.length + (steps.length === 1 ? " step in " : " steps in ") + (view.took || 0).toFixed(1) + " s"];
+        if (mode === "done" || mode === "idle") return [mode === "done" ? "Done" : "Idle", sum(view.total || [0, 0])];
+        if (phase === "done") return ["Done", sum([steps.length, view.took || 0])];
         const s = steps[at];
         return s ? [s[0].charAt(0).toUpperCase() + s[0].slice(1), s[1]] : ["", "AI is using your mouse"];
     }
@@ -30,6 +34,10 @@ Item {
     FontLoader { id: face; source: "font/Outfit-Regular.ttf" }   // licence: font/OFL.txt
     FontLoader { source: "font/Outfit-Light.ttf" }
 
+    function sum(total) {
+        const s = Math.round(total[1]);
+        return total[0] + (total[0] === 1 ? " step in " : " steps in ") + (s < 60 ? total[1].toFixed(1) + " s" : Math.floor(s / 60) + " min " + s % 60 + " s");
+    }
     function say() {
         const next = one.front ? two : one, last = one.front ? one : two;
         if (last.quiet === words[0] && last.clear === words[1]) return;
@@ -55,7 +63,7 @@ Item {
     Rectangle {
         id: shell
         property bool open: false
-        readonly property bool up: open && banner.mode !== "gone"
+        readonly property bool up: open && !banner.away
         anchors.horizontalCenter: parent.horizontalCenter
         width: 466; height: 40; radius: 20
         y: up ? 6 : 1
@@ -71,7 +79,7 @@ Item {
             x: 20; width: 14; height: 14
             anchors.verticalCenter: parent.verticalCenter
             preferredRendererType: Shape.CurveRenderer
-            opacity: banner.mode === "waiting" ? calm : banner.phase === "seek" && !banner.stopped && banner.steps.length ? 0.55 : 1
+            opacity: banner.mode === "waiting" ? calm : banner.phase === "seek" && !banner.stopped && !banner.complete && banner.steps.length ? 0.55 : 1
             Behavior on opacity { enabled: banner.mode !== "waiting"; NumberAnimation { duration: 120 } }
             SequentialAnimation {
                 running: banner.mode === "waiting"; loops: Animation.Infinite
@@ -120,7 +128,7 @@ Item {
         Text {
             id: hint
             anchors { right: parent.right; rightMargin: 20; verticalCenter: parent.verticalCenter }
-            text: banner.stopped ? banner.why : "Esc twice to stop"
+            text: banner.stopped ? banner.why : banner.mode === "done" ? "the mouse is yours" : banner.mode === "idle" ? "it may go on" : "Esc twice to stop"
             textFormat: Text.PlainText
             color: "#8b9094"
             font { family: face.name; pixelSize: 11; letterSpacing: 0.1 }
@@ -129,8 +137,8 @@ Item {
         Rectangle {   // how far the plan is
             x: 20; anchors.bottom: parent.bottom
             height: 1.5; radius: 0.75; color: banner.accent
-            opacity: banner.ahead ? 1 : 0
-            width: (shell.width - 40) * (banner.phase === "done" ? 1 : (banner.at + (banner.phase === "lock" ? 1 : 0)) / Math.max(1, banner.steps.length))
+            opacity: banner.ahead || banner.complete ? 1 : 0
+            width: (shell.width - 40) * (banner.phase === "done" || banner.complete ? 1 : (banner.at + (banner.phase === "lock" ? 1 : 0)) / Math.max(1, banner.steps.length))
             Behavior on width { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
             Behavior on opacity { NumberAnimation { duration: 200 } }
         }

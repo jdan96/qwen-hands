@@ -64,7 +64,7 @@ Something not working? `./install.sh --check` tells you what is missing and how 
 > [!IMPORTANT]
 > **Move the mouse or press Esc twice** and it stops. While an action is running, any key, click or scroll of yours stops it too. It stays stopped until you press **Enter** in the AI app, at least 3 seconds after its last refused try.
 
-Your own mouse and keyboard keep working the whole time. A small banner shows while the AI has control, with the step it is on (on a Mac: its last key or click), and says when you stopped it. It does not show while the AI only looks at the screen.
+Your own mouse and keyboard keep working the whole time. A small banner shows while the AI has control, with the step it is on (on a Mac: its last key or click). On Linux it also says when you stopped it, and when the task is done it stays 3 more seconds with the number of steps and the time. It does not show while the AI only looks at the screen.
 
 Treat it like handing someone your keyboard: the model can reach whatever you can, and a web page can contain text that tries to trick it. With a cloud model, the pictures of your screen leave your computer. Close what you don't want it to see, and stay near for anything you couldn't undo.
 
@@ -186,12 +186,25 @@ Environment variables for the server:
 |---|---|
 | `QWEN_HANDS_SPEED` | `instant`, `fast` (default), `normal` or `slow` |
 | `QWEN_HANDS_MAX_SIDE` | Longest side of a picture in pixels, 1280 by default |
-| `QWEN_HANDS_CUE_IDLE` | Seconds the popup stays after the last action, 30 by default |
+| `QWEN_HANDS_CUE_IDLE` | Seconds without an action until the banner says "Idle" and leaves, 30 by default |
 | `QWEN_HANDS_NO_CUE=1` | No popup |
 | `QWEN_HANDS_SHOW=1` | For demos: outlines what is clicked next and moves the pointer slowly enough to follow |
 | `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |
 | `QWEN_HANDS_TIMING` | Path of a file that gets one line per call: how long it took and on what |
 | `QWEN_HANDS_FAKE` | Path of a log file. Nothing real happens; every action is written there |
+
+An AI app doesn't tell its MCP servers when a task is over, so the banner says "Done" when the app closes. To see it after every task in Claude Code on Linux, add this hook to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "Stop": [{"hooks": [{
+      "type": "command",
+      "command": "pkill -USR1 -P $PPID -f 'qwen_hands[.]py' || true"
+    }]}]
+  }
+}
+```
 
 </details>
 
@@ -203,7 +216,7 @@ python3 runtests.py # all tests, a minute or two
 python3 bench.py    # how long each tool takes
 ```
 
-The tests never touch your mouse. To add a desktop, add one class to `qh_desktop.py`. `gym/simdesk.py` is a pretend desktop with real windows, so a model can work in it while you keep using your computer. `python3 gym/ask.py results` lets Claude do five everyday tasks there and measures time and mistakes (it needs PySide6 and uses your Claude plan).
+The tests never touch your mouse. To add a desktop, add one class to `qh_desktop.py`. `gym/simdesk.py` is a pretend desktop with real windows, so a model can work in it while you keep using your computer. `python3 gym/ask.py results` lets Claude do five everyday tasks there and measures time and mistakes. `run_code` and `replay` are off for that, so the model chooses every step itself. It needs PySide6 and uses your Claude plan.
 
 </details>
 

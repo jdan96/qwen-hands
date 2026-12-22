@@ -2,9 +2,10 @@
 // the state file it reads:
 //   line 1: a counter (no change for 4 s = the server died: quit)
 //   line 2: the last key or click, line 3: how often one was sent (the Mac's)
-//   line 4: acting | waiting | stopped | gone
+//   line 4: acting | waiting | stopped | done | idle | gone
 //   line 5: why it stopped ("you moved the mouse")
-//   line 6: JSON for Banner.qml and, in `sight`, for Sight.qml
+//   line 6: JSON for Banner.qml and, in `sight`, for Sight.qml; `stay`: leave
+//   after this many ms, whether or not the server is still there
 // It never takes focus or clicks.
 import QtQml
 import QtQuick
@@ -21,25 +22,27 @@ QtObject {
     property double heard: Date.now()
     property string json: ""
 
+    function go() { banner.away = true; bye.start(); }
     function poll() {
         const x = new XMLHttpRequest();
         x.onreadystatechange = function() {
             if (x.readyState !== XMLHttpRequest.DONE) return;
             const l = (x.responseText || "").split("\n");
             if (l.length < 5 || l[0] === app.beat) {
-                if (Date.now() - app.heard > 4000) Qt.quit();
+                if (app.beat === "" || Date.now() - app.heard > 4000) Qt.quit();
                 return;
             }
             app.beat = l[0];
             app.heard = Date.now();
+            if (l[3] === "gone") { app.go(); return; }
             banner.mode = l[3];
             banner.why = l[4];
-            if (l[3] === "gone") bye.start();
             if (l.length > 5 && l[5] !== app.json) {
                 app.json = l[5];
                 let v = {};
                 try { v = JSON.parse(l[5]); } catch (e) { return; }
                 banner.view = v;
+                if (v.stay) { last.interval = v.stay; last.restart(); } else last.stop();
                 if (v.sight) {
                     app.show = true;
                     if (v.sight.n !== lock.sight.n) lock.sight = v.sight;
@@ -53,6 +56,7 @@ QtObject {
         interval: app.show ? 16 : 33; running: true; repeat: true; triggeredOnStart: true
         onTriggered: app.poll()
     }
+    property Timer last: Timer { onTriggered: app.go() }
     property Timer bye: Timer { interval: 220; onTriggered: Qt.quit() }
 
     property Window top: Window {

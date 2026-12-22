@@ -4,6 +4,7 @@ pretend desktop (simdesk.py), so the real mouse is never touched.
 
     python3 gym/ask.py OUT [-m haiku] [-r REPO ...] [-n 2] [-j 4] [task ...]
 
+The model chooses every step itself: run_code and replay are switched off.
 One line per run, and OUT/results.jsonl. It uses your Claude plan."""
 import argparse
 import json
@@ -63,7 +64,8 @@ def one(job):
         ["claude", "-p", "The program is already open and in front. " +
          TASKS[task][0], "--model", model, "--effort", effort, "--mcp-config",
          config, "--strict-mcp-config", "--allowedTools", "mcp__qwen-hands__*",
-         "--tools", "ToolSearch", "--disable-slash-commands",
+         "--disallowedTools",
+         "mcp__qwen-hands__run_code,mcp__qwen-hands__replay", "--tools", "ToolSearch", "--disable-slash-commands",
          "--output-format", "stream-json", "--verbose"],
         cwd=folder, env=env, stdin=subprocess.DEVNULL, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

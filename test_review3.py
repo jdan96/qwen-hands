@@ -326,9 +326,9 @@ class PopupStateTests(unittest.TestCase):
         self.ctx["stopped_why"] = "you moved the mouse"
         q.cue_stopped(self.ctx)
         self.popup.set_mode.assert_called_with("stopped", "you moved the mouse")
-        self.popup.show.assert_called_with(True)
+        self.popup.show.assert_called_with(True, 0)
         q.cue(self.ctx, "idle")
-        self.popup.show.assert_called_with(False)
+        self.popup.show.assert_called_with(False, 0)
 
     def test_moving_your_mouse_while_idle_shows_nothing(self):
         q.cue_stopped(self.ctx)

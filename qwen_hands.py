@@ -5559,8 +5559,11 @@ class Popup:
         self.proc = None
         self.count = self.serial = 0
         self.label = self.why = ""
-        self.mode = "acting"   # acting, waiting (the AI thinks) or stopped
-        self.leaving = False   # it fades out and ends by itself
+        # acting, waiting (the AI thinks), stopped; as it leaves done or idle
+        self.mode = "acting"
+        self.leaving = False   # it says how it ended, fades and ends itself
+        self.left_at, self.turn = 0.0, 0
+        self.steps, self.since = 0, None  # of the whole task
         self.view, self.planned, self.began = {}, False, 0.0
         self.sights = 0
         self.size = 1.0        # larger on a screen with more pixels
@@ -5591,15 +5594,24 @@ class Popup:
         with open(self.path + ".new", "w", encoding="utf-8") as f:
             f.write("%d\n%s\n%d\n%s\n%s\n%s\n" % (
                 self.count, self.label, self.serial,
-                "gone" if self.leaving else self.mode, self.why,
+                "gone" if self.leaving and not self.view.get("stay")
+                else self.mode, self.why,
                 json.dumps(self.view)))
         os.replace(self.path + ".new", self.path)
 
-    def show(self, on):
+    def show(self, on, stay=0):
+        """Show it or take it away, after `stay` more seconds."""
         with self.lock:
             try:
                 if on and self.leaving:
-                    self._end()
+                    if self.view.pop("stay", 0) and self.proc.poll() is None \
+                            and time.monotonic() - self.left_at < \
+                            DONE_POPUP_S - 0.5:
+                        self.leaving = False  # still up: it goes on
+                        self.turn += 1
+                        self._write()
+                    else:
+                        self._end()
                 running = self.proc is not None and self.proc.poll() is None
                 if on and not running:
                     qml = self.command()
@@ -5619,22 +5631,41 @@ class Popup:
                         env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
                                  QT_QPA_PLATFORM="wayland"),
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL)
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True)  # it may outlive the server
                 elif not on and running and desktop().name != "macos":
                     if self.leaving:
                         return
-                    self.leaving = True
+                    self.leaving, self.left_at = True, time.monotonic()
+                    if stay:
+                        self.view["stay"] = int(stay * 1000)
                     self._write()
-                    threading.Timer(0.6, self.end, (self.proc,)).start()
+                    self.turn += 1
+                    timer = threading.Timer(stay + 0.6, self.end,
+                                            (self.proc, self.turn))
+                    timer.daemon = True
+                    timer.start()
                 elif not on:
                     self._end()
             except (OSError, subprocess.TimeoutExpired) as e:
                 log("popup: %s" % e)
 
-    def end(self, proc=None):
-        """Take it away now; with `proc`: only when it is still that one."""
+    def leave(self):
+        """The server ends: what is on show stays for its last seconds and
+        ends by itself."""
         with self.lock:
-            if proc in (None, self.proc):
+            if not self.leaving or not self.view.get("stay"):
+                self._end()
+                return
+            time.sleep(0.1)  # it reads the file every 33 ms
+            self.proc = None
+            self._tidy()
+
+    def end(self, proc=None, turn=None):
+        """Take it away now; with `proc`: only when it is still that one, and
+        has not been needed again since."""
+        with self.lock:
+            if proc in (None, self.proc) and turn in (None, self.turn):
                 try:
                     self._end()
                 except (OSError, subprocess.TimeoutExpired) as e:
@@ -5651,6 +5682,9 @@ class Popup:
             proc.kill()
             proc.wait(0.5)
         self.label, self.view, self.planned = "", {}, False
+        self._tidy()
+
+    def _tidy(self):
         import glob
         for path in glob.glob(glob.escape(self.path) + "*"):
             os.unlink(path)
@@ -5667,6 +5701,14 @@ class Popup:
                 self.view.update(steps=before + [step], at=len(before),
                                  ahead=False, phase="seek" if seek else "lock")
             self._refresh()
+
+    def farewell(self, mode, now):
+        """How it ended: "done", or "idle" when the AI has only been quiet for
+        a while. After a step that failed the banner keeps saying why."""
+        with self.lock:
+            self.mode = mode
+            self.view["total"] = [self.steps, round(
+                now - (now if self.since is None else self.since), 1)]
 
     def _change(self, **view):
         with self.lock:
@@ -5855,23 +5897,38 @@ def cue(ctx, state):
     with _cue["lock"]:
         if state == _cue["state"]:
             return
-        _cue["state"] = state
+        before, _cue["state"] = _cue["state"], state
         if _cue["thread"] is None:  # hides the bubble later
             _cue["thread"] = threading.Thread(target=_cue_idler, args=(ctx,),
                                               daemon=True)
             _cue["thread"].start()
             import atexit
             # never leave it up
-            atexit.register(lambda: (cue(ctx, "idle"), _popup.end()))
+            atexit.register(lambda: (
+                _cue.update(over=True, closing=True), cue(ctx, "idle"),
+                _popup.leave()))
     if not noctalia_popup():
+        stay = 0
         if state == "busy":
+            if before != "busy" and (_popup.since is None or _cue.get("ended")
+                                     or time.monotonic() - _cue.get(
+                                         "quiet", 0) > SAME_TASK_S):
+                _popup.steps, _popup.since = 0, time.monotonic()
+            _cue["ended"] = False
             _popup.set_mode("acting")
+        elif state == "idle" and before == "busy":
+            _cue["ended"], _cue["quiet"] = _cue.get("over"), time.monotonic()
+            _popup.farewell("done" if _cue.get("over") else "idle",
+                            _cue["last"])
+            stay = DONE_POPUP_S
+        elif state == "idle" and before == "stopped" and _cue.get("closing"):
+            stay = DONE_POPUP_S  # the app closed right after the user's stop
         elif state == "stopped":
             _popup.set_mode("stopped", ctx.get("stopped_why", ""))
         height = getattr(ctx.get("screen"), "height", None) or 1080
         if state != "idle" and _popup.proc is None:
             _popup.size = round(min(1.35, max(1.0, height / 1080.0)), 2)
-        _popup.show(state != "idle")
+        _popup.show(state != "idle", stay)
     commands = popup_commands(state)
     if commands:
         try:
@@ -5985,6 +6042,7 @@ def cue_key(ctx, name, args):
     args = args if isinstance(args, dict) else {}
     label, own = action_label(name, args), not noctalia_popup()
     step = step_words(name, args) if own else None
+    _popup.steps += bool(step)
     now = time.monotonic()
     if not (label or step) or now - _cue.get("key_at", 0) < 0.05:
         return  # a fast program: at most 20 caps a second
@@ -6008,8 +6066,8 @@ def _cue_idler(ctx):
         try:
             _popup.beat()
             now = time.monotonic()
-            if _cue["state"] == "busy" and _cue["running"] == 0 and \
-                    now - _cue["last"] > CUE_IDLE_S:
+            if _cue["state"] == "busy" and _cue["running"] == 0 and (
+                    _cue.get("over") or now - _cue["last"] > CUE_IDLE_S):
                 cue(ctx, "idle")
             elif _cue["state"] == "stopped" and \
                     now - _cue.get("stopped_at", now) > STOPPED_POPUP_S:
@@ -6019,6 +6077,8 @@ def _cue_idler(ctx):
 
 
 STOPPED_POPUP_S = 5  # how long the popup says "Stopped"
+DONE_POPUP_S = 3     # and "Done", after the last step
+SAME_TASK_S = 180    # a longer silence, and the steps are counted anew
 
 
 def cue_stopped(ctx, force=False):
@@ -6055,6 +6115,7 @@ def cue_action(ctx, starting):
     _cue["running"] += 1 if starting else -1
     _cue["last"] = time.monotonic()
     if starting:
+        _cue["over"] = False
         cue(ctx, "busy")
     if not _cue["running"]:
         _popup.planned = False
@@ -6455,6 +6516,9 @@ def main(argv=None):
         sys.exit(0)
     for name in ("SIGTERM", "SIGHUP"):
         signal.signal(getattr(signal, name), end)
+    # The AI app's word that the task is over (see "Done" in the README): the
+    # banner says so now, not after CUE_IDLE_S without a step.
+    signal.signal(signal.SIGUSR1, lambda *_: _cue.update(over=True))
     if not fake_path:
         # Real mode only: watch real mice/keyboards for a user takeover.
         # Fake mode never touches real devices, so never start it there.
