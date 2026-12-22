@@ -4,7 +4,7 @@
 
 Give a local model a mouse and a keyboard.
 
-An MCP server for Linux. It lets an AI see your screen, click, type and drag on your real desktop. Built for [niri](https://github.com/YaLTeR/niri) and KDE Plasma, with early support for Sway, Hyprland and X11.
+An MCP server for Linux. It lets an AI see your screen, click, type and drag on your real desktop. Built for [niri](https://github.com/YaLTeR/niri) and KDE Plasma, with early support for Sway, Hyprland, X11 and [macOS](#macos).
 
 ![Python 3](https://img.shields.io/badge/python-3-3776AB?logo=python&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-niri%20%7C%20KDE%20%7C%20Sway%20%7C%20Hyprland%20%7C%20X11-ffbc00)
@@ -66,6 +66,7 @@ An on-screen popup shows while the AI has the mouse, with the last key or click.
 | Sway | Pictures, windows and elements work in a hidden test session |
 | Hyprland, X11 | Written, but only tested against recorded command output |
 | GNOME | Pictures only, because it can't list windows |
+| macOS | New, see [below](#macos). Pictures and windows work; mouse, typing and the stop have only been tested without a real desktop |
 
 qwen-hands picks the right one by itself. `qh_desktop.py` holds everything that differs between them, so adding a desktop means adding one class there.
 
@@ -116,6 +117,33 @@ python3 -m unittest test_qwen_hands
 
 </details>
 
+## macOS
+
+Needs macOS 14 or later, Python 3 and Apple's command line tools (`xcode-select --install`). `./install.sh` writes only inside this folder: a Python environment and the Swift helper `capture/qh-mac`. Then:
+
+```bash
+claude mcp add --scope user qwen-hands -- "$PWD/.venv/bin/python" "$PWD/qwen_hands.py"
+```
+
+macOS gives permissions to the app the server runs in, so to your terminal (or to Claude, if you use the desktop app), and every program in that app gets them too. In System Settings > Privacy & Security, allow it and restart it:
+
+| Permission | Without it |
+|---|---|
+| Accessibility | no mouse, keyboard, `focus` or `elements` |
+| Input Monitoring | qwen-hands can't see you take over, so it refuses to act |
+| Screen & System Audio Recording | no pictures and no window titles |
+
+`.venv/bin/python check.py` says what is missing, `--ask` lets macOS ask for it, and `--mouse` tests the pointer and the stop. [docs/mac-live-test.md](docs/mac-live-test.md) is a five-minute test of the rest.
+
+What is different on a Mac:
+
+- `super` is Command and `alt` is Option, so copy is `super+c`. `open_app` takes an app's name, e.g. `Safari`.
+- Coordinates are points; zoomed pictures use all the pixels of a Retina display.
+- A menu bar icon shows that the screen is recorded, until 30 s after the last picture.
+- While a password field has the focus (or your terminal's Secure Keyboard Entry is on), macOS hides the keyboard from the stop watcher: moving the mouse still stops the AI, but Esc doesn't, and Enter can't allow it again.
+- `run_code` uses Apple's `sandbox-exec` in place of `bwrap`, and the program can't start other programs.
+- A `look` takes about 12 ms (MacBook, 1512×982 points), 0.4 s for the first one.
+
 ## Tips for the model
 
 What worked best when playing Mines:
@@ -140,7 +168,7 @@ The model writes a short Python program that looks, decides and clicks in a loop
 
 ## Limits
 
-- One screen: the one at the top left of your layout.
+- One screen: the one at the top left of your layout (on a Mac: the main display, with the menu bar).
 - On KDE, characters that aren't on your keyboard layout, such as emoji, can't be typed.
 
 ## License

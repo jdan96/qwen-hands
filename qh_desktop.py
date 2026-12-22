@@ -2,7 +2,8 @@
 compositor or the display server, behind one small interface.
 
 The pointer and keys go through uinput and the element tree through AT-SPI,
-which work on any Linux desktop. What differs per desktop is here:
+which work on any Linux desktop; on a Mac all of it goes through the MacOS
+class and capture/qh-mac. What differs per desktop is here:
 
     outputs()          {name: {"logical": {x, y, width, height}}}
     windows()          [window dict]   (the niri `windows` shape, below)
@@ -19,7 +20,7 @@ workspace_id and layout {window_size, tile_pos_in_workspace_view,
 window_offset_in_tile}. Backends that know where a window is on screen add
 "screen_pos": [x, y], so nothing has to find it in a screenshot.
 
-Backends: niri, sway, hyprland, x11, kde, gnome. QWEN_HANDS_DESKTOP picks
+Backends: niri, sway, hyprland, x11, kde, gnome, macos. QWEN_HANDS_DESKTOP picks
 one; otherwise detect() reads the session's environment.
 """
 
@@ -28,6 +29,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
 TIMEOUT_S = 10
@@ -505,16 +507,203 @@ class Gnome(_FullScreenshot):
         return ["gnome-screenshot", "--file", path]
 
 
+# macOS virtual key codes, by the evdev names qwen_hands.py uses
+MAC_KEYS = {
+    "LEFTCTRL": 59, "RIGHTCTRL": 62, "LEFTSHIFT": 56, "RIGHTSHIFT": 60,
+    "LEFTALT": 58, "RIGHTALT": 61, "LEFTMETA": 55, "RIGHTMETA": 54,
+    "ENTER": 36, "KPENTER": 76, "ESC": 53, "TAB": 48, "SPACE": 49,
+    "BACKSPACE": 51, "DELETE": 117, "INSERT": 114, "HOME": 115, "END": 119,
+    "PAGEUP": 116, "PAGEDOWN": 121, "UP": 126, "DOWN": 125, "LEFT": 123,
+    "RIGHT": 124,
+    # letters and digits by their place on a US keyboard, for layouts
+    # without them (Command shortcuts work by place there)
+    "A": 0, "S": 1, "D": 2, "F": 3, "H": 4, "G": 5, "Z": 6, "X": 7, "C": 8,
+    "V": 9, "B": 11, "Q": 12, "W": 13, "E": 14, "R": 15, "Y": 16, "T": 17,
+    "O": 31, "U": 32, "I": 34, "P": 35, "L": 37, "J": 38, "K": 40, "N": 45,
+    "M": 46, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26,
+    "8": 28, "9": 25, "0": 29}
+MAC_KEYS.update(zip(("F%d" % n for n in range(1, 13)),
+                    (122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111)))
+MAC_MODIFIERS = {"ctrl": 59, "shift": 56, "alt": 58, "super": 55}
+# X11 names of characters, as in press("ctrl+comma")
+KEYSYMS = {"comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+           "minus": "-", "underscore": "_", "equal": "=", "plus": "+",
+           "semicolon": ";", "colon": ":", "apostrophe": "'", "quotedbl": '"',
+           "grave": "`", "bracketleft": "[", "bracketright": "]",
+           "asterisk": "*", "numbersign": "#", "at": "@", "question": "?",
+           "exclam": "!", "less": "<", "greater": ">", "ntilde": "\u00f1",
+           "ccedilla": "\u00e7"}
+
+
+class MacOS(Backend):
+    """macOS, through capture/qh-mac (Swift). Screen coordinates are points;
+    pictures come from ScreenCaptureKit. Two helper processes: one takes
+    pictures, one does the rest, so a slow app cannot hold up a picture.
+    Both start when first needed."""
+    name = "macos"
+    wayland = False
+
+    def __init__(self, runner=run, helper=None, camera=None):
+        super().__init__(runner)
+        self._helper, self._camera = helper, camera
+
+    @staticmethod
+    def path():
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "capture", "qh-mac")
+
+    def _load(self):
+        client = load_client("qh-mac")
+        if client is None:
+            raise RuntimeError("capture/qh-mac is not built: run ./install.sh")
+        return client
+
+    def helper(self):
+        if self._helper is None:
+            self._helper = self._load()
+        return self._helper
+
+    def camera(self):
+        if self._camera is None:
+            self._camera = self._load()
+        return self._camera
+
+    def ask(self, line):
+        return json.loads(self.helper().data(line))
+
+    def do(self, line, retry=False):
+        self.helper().do(line, retry)
+
+    def hold(self, what, down):
+        """Press or let go of "key N" or "button N". After a failed press it
+        lets go too: the event may have got out before the helper died."""
+        try:
+            self.do("%s %d" % (what, bool(down)), retry=not down)
+        except RuntimeError:
+            if down:
+                try:
+                    self.do(what + " 0", retry=True)
+                except RuntimeError:
+                    pass
+            raise
+
+    def key(self, code, down):
+        self.hold("key %d" % code, down)
+
+    def status(self):
+        """Which permissions we have, and the app macOS gives them to."""
+        return self.ask("status")
+
+    def cursor(self):
+        return self.ask("cursor")
+
+    def outputs(self):
+        return self.ask("outputs")
+
+    @staticmethod
+    def _window(w):
+        return window(w["id"], w["title"], w["app"], w["pid"], w["focused"],
+                      True, w.get("space"), w["x"], w["y"], w["w"], w["h"])
+
+    def windows(self):
+        return [self._window(w) for w in self.ask("windows")]
+
+    def window_ids(self):
+        ids, focused = self.ask("ids")
+        return set(ids), focused
+
+    def focused_window(self):
+        w = self.ask("focused")
+        return self._window(w) if w else None
+
+    def focus(self, wid):
+        self.do("focus %d" % int(wid))
+
+    @staticmethod
+    def key_number(name):
+        """The key code for an evdev name such as KEY_ENTER."""
+        code = MAC_KEYS.get(name[len("KEY_"):])
+        if code is None:
+            raise RuntimeError("a Mac has no key for %s" % name)
+        return code
+
+    def elements(self, limit):
+        return self.ask("elements %d" % limit)
+
+    def keyboard_layouts(self):
+        return {"names": [self.ask("layout")], "current_idx": 0}
+
+    def char_map(self):
+        """{character: (key code, [modifier key codes])} of this layout."""
+        return {c: (code, mods)
+                for c, (code, mods) in self.ask("charmap").items()}
+
+    def capture(self, x, y, w, h, side=None):
+        gw, gh, rgb = self.camera().grab(x, y, w, h, side)
+        return b"P6\n%d %d\n255\n" % (gw, gh) + rgb
+
+    def spawn(self, argv):
+        """An app by its name ("Safari", "Google Chrome", with files or
+        links after it), else a program on the PATH."""
+        tries = [["open", "-a", " ".join(argv)]]
+        if len(argv) > 1:
+            options = argv[1].startswith("-")
+            tries.append(["open", "-a", argv[0]] +
+                         (["--args"] if options else []) + argv[1:])
+        error = None
+        for cmd in tries if "/" not in argv[0] or argv[0].endswith(".app") \
+                else []:
+            try:
+                self.run(cmd)
+                return
+            except RuntimeError as e:
+                error = error or e
+        if shutil.which(argv[0]) is None:
+            raise error or RuntimeError("%s is not installed" % argv[0])
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+    def wtype(self, argv):
+        """What qwen_hands.py sends to wtype on Linux: text the layout has no
+        keys for, or a key by its X11 name."""
+        if "--" in argv:
+            self.do("text " + json.dumps(argv[argv.index("--") + 1]))
+            return
+        name = argv[argv.index("-k") + 1]
+        mods = [MAC_MODIFIERS["super" if argv[i + 1] == "logo" else argv[i + 1]]
+                for i, a in enumerate(argv) if a == "-M"]
+        char = KEYSYMS.get(name.lower(), name)
+        if char == "Return":
+            code, more = MAC_KEYS["ENTER"], []
+        else:
+            code, more = self.char_map().get(char, (None, []))
+        if code is None:
+            raise RuntimeError("a Mac keyboard with this layout has no key "
+                               "%r" % name)
+        held = []
+        try:
+            for m in mods + [m for m in more if m not in mods] + [code]:
+                held.append(m)
+                self.key(m, True)
+        finally:
+            for m in reversed(held):
+                self.key(m, False)
+
+
 BACKENDS = {"niri": Niri, "sway": Sway, "hyprland": Hyprland, "x11": X11,
-            "kde": KDE, "gnome": Gnome, "generic": Backend}
+            "kde": KDE, "gnome": Gnome, "macos": MacOS, "generic": Backend}
 
 
 def detect(env=None):
-    """The backend name for this session."""
+    """The backend name for this session (an `env` given is a Linux one)."""
+    on_mac = env is None and sys.platform == "darwin"
     env = os.environ if env is None else env
     forced = env.get("QWEN_HANDS_DESKTOP", "").lower()
     if forced in BACKENDS:
         return forced
+    if on_mac:  # first: XQuartz sets DISPLAY
+        return "macos"
     if env.get("NIRI_SOCKET"):
         return "niri"
     if env.get("SWAYSOCK"):

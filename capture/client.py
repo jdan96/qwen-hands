@@ -10,6 +10,7 @@ caller. Errors reported by the helper raise CaptureError.
 import os
 import select
 import subprocess
+import sys
 import threading
 
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qh-capture")
@@ -32,7 +33,10 @@ class Capture:
             raise CaptureError(f"{self.helper} missing: run capture/build.sh")
         self._proc = subprocess.Popen(
             [self.helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            env=self.env, close_fds=True)
+            env=self.env, close_fds=True,
+            # its own session: Ctrl+C or a kill of the server's group must not
+            # end qh-mac before it released a held button
+            start_new_session=sys.platform == "darwin")
 
     def _alive(self):
         return self._proc is not None and self._proc.poll() is None
@@ -74,11 +78,12 @@ class Capture:
             pass
 
     # -- protocol --
-    def _request(self, line, read_reply, deadline=5.0):
+    def _request(self, line, read_reply, deadline=5.0, retry=True):
         """Send one command line and parse the reply with read_reply(stdout).
-        If the helper is dead or dies mid-reply, restart it and retry once."""
+        If the helper is dead or dies mid-reply, restart it and retry once
+        (retry=False: never, for a command that must not happen twice)."""
         with self._lock:
-            for attempt in (0, 1):
+            for attempt in (0, 1) if retry else (1,):
                 if not self._alive():
                     self._kill()
                     self._start()
@@ -104,9 +109,11 @@ class Capture:
                     if attempt:
                         raise CaptureError(f"qh-capture died (exit code {code})")
 
-    def grab(self, x, y, w, h):
+    def grab(self, x, y, w, h, side=None):
         """Capture a rect of the output. Returns (w, h, rgb_bytes); w/h can be
-        smaller than asked when the rect sticks out of the output."""
+        smaller than asked when the rect sticks out of the output.
+        side (qh-mac only): every pixel of a Retina display, scaled down to
+        this longest side, instead of one pixel per point."""
         def read(head, out):
             parts = head.split()
             if len(parts) != 3 or parts[0] != "ok":
@@ -116,7 +123,8 @@ class Capture:
             if len(data) != rw * rh * 3:
                 raise EOFError
             return rw, rh, data
-        return self._request(f"grab {int(x)} {int(y)} {int(w)} {int(h)}", read)
+        return self._request(f"grab {int(x)} {int(y)} {int(w)} {int(h)}" +
+                             (f" {int(side)}" if side else ""), read)
 
     def wait(self, x, y, w, h, timeout_ms):
         """Block until pixels inside the rect differ from how they were when
@@ -133,6 +141,23 @@ class Capture:
 
     def script(self, path):
         """qh-kwin only: run a KWin script file; the text it sends back."""
+        return self.data(f"script {path}")
+
+    def do(self, line, retry=False):
+        """qh-mac only: a command that answers "ok". It is sent once; with
+        retry (letting go of a key) again when the helper dies or hangs."""
+        def read(head, out):
+            if head != "ok":
+                raise CaptureError(f"bad reply: {head!r}")
+        try:
+            return self._request(line, read, retry=retry)
+        except CaptureError:
+            if not retry:
+                raise
+            return self._request(line, read)
+
+    def data(self, line):
+        """A command that answers "data N" and N bytes of text."""
         def read(head, out):
             parts = head.split()
             if len(parts) != 2 or parts[0] != "data":
@@ -141,4 +166,4 @@ class Capture:
             if len(data) != int(parts[1]):
                 raise EOFError
             return data.decode("utf-8", errors="replace")
-        return self._request(f"script {path}", read)
+        return self._request(line, read)
