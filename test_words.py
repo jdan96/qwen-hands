@@ -64,6 +64,24 @@ class WordsTests(unittest.TestCase):
         self.assertEqual(rank("Username", "Usemame", conf=80), 2)
         self.assertIsNone(rank("Username", "Usemame", conf=96))
 
+    def test_a_long_word_does_not_pay_for_a_short_one(self):
+        # an icon read as a letter makes the reader unsure of the whole label
+        for wanted, label in (
+                ("Turn on notifications", "@ Turn off notifications"),
+                ("Turn off location sharing", "@ Turn on location sharing"),
+                ("Include archived messages", "1 Exclude archived messages"),
+                ("Unlock the front door now", "vv Lock the front door now"),
+                ("Delete reservation 4", "[I Delete reservation 5"),
+                ("Invoice 2031", "Invoice 20310")):
+            self.assertLess(rank(wanted, label, conf=60) or 0, 2,
+                            (wanted, label))
+        self.assertGreaterEqual(rank("Turn off notifications",
+                                     "@ Turn off notifications", conf=60), 2)
+
+    def test_a_misread_letter_in_a_long_word_still_counts(self):
+        self.assertEqual(rank("Turn off notifications",
+                              "Turn off notifirations", conf=80), 2)
+
     def test_letters_that_are_drawn_the_same(self):
         self.assertEqual(rank("I accept", "1accept", conf=96), 3)
         self.assertEqual(rank("Fill in", "FiII in", conf=96), 3)
