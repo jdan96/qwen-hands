@@ -22,7 +22,9 @@ import time
 import unicodedata
 
 # words: ((text, x, width), ...), each on its own place in the picture
-Piece = collections.namedtuple("Piece", "text x y w h conf words")
+# confs: how sure the reader was of each of them (%)
+Piece = collections.namedtuple("Piece", "text x y w h conf words confs",
+                               defaults=((),))
 
 EDGE = 22             # brightness step between neighbours that can be a letter
 TALL = 46             # px at scale 1: a straight edge longer than this is a frame
@@ -112,6 +114,12 @@ class Engine:
 
     def __init__(self, folder, lang):
         lib = _library()
+        try:  # one thread per worker: Tesseract's own team of 4 only gets in
+            alone = lib.omp_set_max_active_levels  # the way (one line each)
+            alone.restype, alone.argtypes = None, [ctypes.c_int]
+            alone(0)
+        except AttributeError:
+            pass  # built without OpenMP
         self.h = lib.TessBaseAPICreate()
         if lib.TessBaseAPIInit2(self.h, folder.encode(), lang.encode(), 1):
             lib.TessBaseAPIDelete(self.h)
@@ -464,7 +472,7 @@ class Reader:
             if any(c.isalnum() for c in text):
                 out.append(Piece(text, x0, y0, x1 - x0, y1 - y0,
                                  sum(c for _, _, _, c in found) / len(found),
-                                 words))
+                                 words, tuple(c for _, _, _, c in found)))
         return out
 
 
@@ -569,9 +577,34 @@ Match = collections.namedtuple("Match", "rank box piece")
 SURE = 92   # so sure (%) of a piece, Tesseract has not misread it
 
 
-def _limit(wanted, conf=0):
-    # short words have too many neighbours: Stop and Step, Lock and Look
-    return 0.13 * len(wanted) if len(wanted) >= 6 and conf < SURE else 0
+def _limit(word, conf=0):
+    """How far a word on the screen may be from the one that was asked for:
+    not at all when the reader was sure of it, or when it is a number, or
+    short (Stop and Step, on and off)."""
+    word = plain(word)
+    if conf >= SURE or len(word) < 6 or any(c.isdigit() for c in word):
+        return 0
+    return 0.13 * len(word)
+
+
+def misreading(wanted, words, confs):
+    """How far these words are from `wanted` (a list of words), or None when
+    they say something else. Word by word: in "Turn off notifications" the
+    long word must not pay for the short one."""
+    want = [w for w in wanted if seen_as(w)]
+    got = [(seen_as(g), c) for g, c in zip(words, confs) if seen_as(g)]
+    if "".join(map(seen_as, want)) == "".join(g for g, _ in got):
+        return 0.0
+    if len(want) != len(got):
+        return None
+    total = 0.0
+    for w, (g, conf) in zip(want, got):
+        limit = _limit(w, conf)
+        off = misread(seen_as(w), g, limit)
+        if off > limit:
+            return None
+        total += off
+    return total
 
 
 def _icon(word):
@@ -600,29 +633,29 @@ def _beside(words, i, j):
 def find_words(pieces, wanted):
     """[Match] of the words `wanted` (a string), best rank first. box is
     (x, y, w, h) around just those words."""
-    want = seen_as(wanted)
+    want, wanted = seen_as(wanted), str(wanted).split()
     if not want:
         return []
     found, rows = [], sorted(pieces, key=lambda p: p.x)
     for p in pieces:
-        got, limit = seen_as(p.text), _limit(want, p.conf)
+        got = seen_as(p.text)
         if got == want:
             x0, x1 = p.words[0][1], p.words[-1][1] + p.words[-1][2]
             found.append(Match(3, (x0, p.y, max(1, x1 - x0), p.h), p.text))
             continue
         # a run of whole words of this piece
         best = None
-        n, raw = len(p.words), [w[0] for w in p.words]
+        n, raw, confs = len(p.words), [w[0] for w in p.words], _confs(p)
         for i in range(n):
             run = ""
             for j in range(i, min(n, i + 14)):
                 run += seen_as(raw[j])
-                if len(run) > len(want) + 2 * limit + 1:
+                if len(run) > 1.3 * len(want) + 1:
                     break
-                if not run:
+                if not run or len(run) < 0.7 * len(want) - 1:
                     continue
-                off = misread(want, run, limit)
-                if off > limit:
+                off = misreading(wanted, raw[i:j + 1], confs[i:j + 1])
+                if off is None:
                     continue
                 rank = 2 if _beside(raw, i, j) else \
                     1 if all(_icon(w) for w in raw[:i]) else 0
@@ -634,10 +667,11 @@ def find_words(pieces, wanted):
             found.append(Match(best[0], best[2], p.text))
             continue
         # words that were cut into several pieces of one line
-        if not got or not _starts(want, got, limit):
+        if not got or len(got) >= len(want) or not want.startswith(got) and \
+                misreading(wanted[:n], raw, confs) is None:
             continue
         run, last, parts = got, p, [p]
-        while len(run) < len(want) + limit:
+        while len(run) < len(want) + 2:
             nxt = [q for q in rows if q.x >= last.x + last.w - 2 and
                    q.x - last.x - last.w <= 1.6 * max(p.h, q.h) and
                    min(p.y + p.h, q.y + q.h) - max(p.y, q.y) >=
@@ -647,7 +681,8 @@ def find_words(pieces, wanted):
             last = nxt[0]
             parts.append(last)
             run += seen_as(last.text)
-            if misread(want, run, limit) <= limit:
+            if misreading(wanted, [w[0] for q in parts for w in q.words],
+                          [c for q in parts for c in _confs(q)]) is not None:
                 x0, y0 = p.x, min(q.y for q in parts)
                 found.append(Match(3 if run == want else 2, (
                     x0, y0, last.x + last.w - x0,
@@ -658,9 +693,8 @@ def find_words(pieces, wanted):
     return found
 
 
-def _starts(want, got, limit):
-    return len(got) < len(want) and \
-        misread(want[:len(got)], got, limit) <= limit
+def _confs(piece):
+    return piece.confs or (piece.conf,) * len(piece.words)
 
 
 def near(matches, anchors):
