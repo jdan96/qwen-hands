@@ -5757,7 +5757,7 @@ def _evdev_watcher(ctx):
             for key, _mask in sel.select(timeout=timeout):
                 dev = key.data
                 try:
-                    events = dev.read()
+                    events = list(dev.read())  # it reads only now
                 except OSError:
                     # unplugged or error: drop it; the rescan picks it
                     # up again if it comes back

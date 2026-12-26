@@ -164,6 +164,25 @@ class WatcherTests(RealInput):
             selector.return_value.select.side_effect = OSError("bad")
             self.assertFalse(self.run_watcher(evdev))
 
+    def test_a_device_that_is_pulled_out_is_dropped(self):
+        """evdev only says so while its events are gone through."""
+        def gone():
+            raise OSError(19, "No such device")
+            yield
+        evdev = mock.MagicMock()
+        evdev.list_devices.side_effect = [["/dev/x"], RuntimeError("the end")]
+        dev = evdev.InputDevice.return_value
+        dev.path = "/dev/x"
+        dev.read.side_effect = gone
+        with mock.patch.object(q.selectors, "DefaultSelector") as selector, \
+                mock.patch.object(q, "WATCHER_RESCAN_S", 0), \
+                mock.patch.object(q, "log") as log:
+            sel = selector.return_value
+            sel.select.side_effect = [[], [(mock.Mock(data=dev), 1)]]
+            self.run_watcher(evdev)
+        sel.unregister.assert_called_once_with(dev)
+        self.assertIn("the end", log.call_args_list[0][0][0])
+
     def test_a_running_tool_ends_when_nobody_watches(self):
         self.ctx["watching"] = False
         with mock.patch.object(q, "WATCHER_RESCAN_S", -0.5), \
