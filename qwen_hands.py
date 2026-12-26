@@ -733,9 +733,10 @@ def int_num(value, name):
 # --------------------------------------------------------------------------
 
 # Roles worth offering for a click; anything else is noise.
-ELEMENT_ROLES = ("push button", "check box", "radio button", "toggle button",
+# (at-spi2-core renamed "push button" to "button")
+ELEMENT_ROLES = ("push button", "button", "check box", "radio button", "toggle button",
                  "menu item", "entry", "password text", "combo box", "menu",
-                 "list item", "tab", "slider", "spin button")
+                 "list item", "tab", "page tab", "slider", "spin button")
 
 MAX_ELEMENTS = 100  # the listing and the AT-SPI walk both stop here
 
@@ -809,10 +810,14 @@ def real_elements(ctx):
         if win_err:
             return None, win_err
         Atspi.set_timeout(300, 1000)  # ms for an answer, for a new app
-        desktop = Atspi.get_desktop(0)
+        # on Wayland Qt counts "screen" places from its monitor's corner and
+        # GTK 4 has none: ask for places in the window. X11 has real ones
+        coords = Atspi.CoordType.SCREEN if desktop().name == "x11" \
+            else Atspi.CoordType.WINDOW
+        root = Atspi.get_desktop(0)
         app = None
-        for i in range(desktop.get_child_count()):
-            candidate = desktop.get_child_at_index(i)
+        for i in range(root.get_child_count()):
+            candidate = root.get_child_at_index(i)
             if candidate is None:
                 continue
             try:
@@ -856,8 +861,7 @@ def real_elements(ctx):
                     if role in ELEMENT_ROLES:
                         comp = node.get_component_iface()
                         if comp is not None:
-                            extents = comp.get_extents(
-                                Atspi.CoordType.SCREEN)
+                            extents = comp.get_extents(coords)
                             name = (node.get_name() or "")[:200]
                             elements.append({
                                 "role": role,
@@ -4175,10 +4179,12 @@ TOOLS = [
                        "it, coordinates are SCREEN pixels. Functions: "
                        "api.grab(region=[x, y, w, h]) -> {'image': Pillow "
                        "image, 'x', 'y', 'w', 'h'}; api.click(points=[[x, y]], "
-                       "button='left'); api.move(x=, y=); api.drag(x1=, y1=, "
+                       "button='left') or api.click(text='Save'); api.move(x=, y=); api.drag(x1=, y1=, "
                        "x2=, y2=); api.scroll(x=, y=, amount=); "
                        "api.type_text(text=); api.press(keys='ctrl+s'); "
-                       "api.windows(); api.focus(id=); api.elements(); "
+                       "api.windows() -> [{'id', 'app', 'title', 'focused'}]; "
+                       "api.focus(id=); api.elements() -> [{'role', 'name', "
+                       "'x', 'y', 'width', 'height'}]; "
                        "api.settle() (wait for the screen to settle); "
                        "api.wait(ms=). A failed call raises SandboxError. "
                        "print() what you want to read back (first 4000 "
@@ -4604,6 +4610,11 @@ def tool_run_code(args, ctx):
             write_new(os.path.join(RUN_CODE_DIR, ".grab" + ext), raw)
             return {"image_path": "/work/.grab" + ext,
                     "x": x, "y": y, "w": w, "h": h}
+        if name == "elements":
+            elements, error = find_elements(ctx)
+            if error:
+                raise RuntimeError(error)
+            return elements
         # a key call that names its window goes there, like focus()
         names_window = name in ("type_text", "press") and \
             a.get("window") is not None
@@ -4626,7 +4637,8 @@ def tool_run_code(args, ctx):
                 others.discard(now.get("id"))  # the program chose it
         if result.get("isError"):
             raise RuntimeError(_text_of(result))
-        return _text_of(result)
+        text = _text_of(result)
+        return json.loads(text) if name == "windows" else text
 
     ctx["_in_code"] = True
     try:

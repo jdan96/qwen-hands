@@ -2032,7 +2032,7 @@ class _FakeAccessible:
 class _FakeAtspi:
     StateType = type("StateType", (), {"SHOWING": _SHOWING,
                                        "SENSITIVE": _SENSITIVE})
-    CoordType = type("CoordType", (), {"SCREEN": _SCREEN})
+    CoordType = type("CoordType", (), {"SCREEN": _SCREEN, "WINDOW": _SCREEN})
 
     def __init__(self, desktop):
         self._desktop = desktop

@@ -137,6 +137,17 @@ class RunCodeTests(unittest.TestCase):
             "api.focus(id=12)\napi.press(keys='Down')\nprint('ok')"})
         self.assertFalse(r.get("isError"), self.text(r))
 
+    def test_windows_and_elements_are_lists(self):
+        """They were texts, and a loop over one goes letter by letter."""
+        s = Server(self, elements=[{"role": "button", "name": "OK", "x": 1,
+                                    "y": 2, "width": 3, "height": 4}])
+        self.addCleanup(s.close)
+        r = s.call_tool("run_code", {"look_after": False, "code":
+            "print([w['id'] for w in api.windows() if w['id'] == 12])\n"
+            "print([e['name'] for e in api.elements()])"})
+        self.assertFalse(r.get("isError"), self.text(r))
+        self.assertIn("[12]\n['OK']", self.text(r))
+
     def test_returns_a_picture_after(self):
         r = self.s.call_tool("run_code", {"code": "print('hi')"})
         self.assertFalse(r.get("isError"), self.text(r))
