@@ -2526,6 +2526,7 @@ def tool_focus(args, ctx):
     ctx.pop("win_origins", None)
     note_focus(ctx)
     ctx["_opening"] = time.monotonic()  # what comes next is meant for it
+    ctx["_named"] = wid
     if look_after:
         return finish(ctx, look_after, "done.", may_skip=False)
     return {"content": [{"type": "text", "text": "focused window %d" % wid}]}
@@ -2582,6 +2583,8 @@ def tool_open_app(args, ctx):
                     except (OSError, RuntimeError) as e:
                         log("could not bring the new window here: %s" % e)
                 text += note
+            if win["id"] not in before[0]:
+                ctx["_named"] = win["id"]
             note_focus(ctx)
         else:
             text += ("; no new window in %g s (it may still be loading: "
@@ -2909,6 +2912,8 @@ def target_by_words(args, ctx, words="text", seen_only=False):
         ctx.setdefault("_notes", []).append(found.note)
     if ctx["_front"][1]:
         ctx["_words_app"] = ctx["_front"][1]
+    if not seen_only:  # what is typed next is for the desktop
+        ctx["_not_for"] = ctx["_covered"] and ctx["_front"][0]
     show_found(ctx, found)
     return found, None
 
@@ -3093,6 +3098,7 @@ def tool_click(args, ctx):
     note_focus(ctx)  # the click may have focused another window: expected
     if not words:  # or it opens one, from a task bar: see desktop_counts
         ctx["_opening"] = time.monotonic()
+        ctx["_not_for"] = None
     if look_after:
         return finish(ctx, look_after, "done.")
     where = ("%r" % words.words) if words \
@@ -3605,7 +3611,7 @@ def tool_type_text(args, ctx):
         failure = enter_field(args, ctx)
         if failure:
             return failed(ctx, failure, look_after)
-    failure = focus_guard(ctx)
+    failure = focus_guard(ctx) or chat_guard(ctx)
     if failure:
         return failure
     chars = {} if ctx.get("fake") is not None or \
@@ -3722,6 +3728,30 @@ def focus_guard(ctx):
                       "type." % (seen[1], now.get("title")))
 
 
+def chat_guard(ctx, keys=""):
+    """Nothing goes into the chat itself, where Return would speak for the
+    user, unless this call names or opened that window: after a click that
+    did not take the keyboard it still has it. Which of the program's windows
+    is the chat is not known. Keys for the desktop go through; alt+F4 is none.
+    The same for a window beside the widget that was clicked."""
+    win = focused_window(ctx) or {}
+    chat = is_chat(ctx, win)
+    if not win or not chat and win.get("id") != ctx.get("_not_for") or \
+            win.get("id") == ctx.get("_named") or DESKTOP_KEYS.match(keys):
+        return None
+    return err_result("%s has the keyboard, so nothing was typed. Click in "
+                      "your own window first; only if this is the one you "
+                      "mean, name it with window=%d." % (
+                          "the program the user chats with you in" if chat else
+                          "%r, not the desktop," % clean(win.get("title"), 60),
+                          win["id"]))
+
+
+# launchers, switching windows, opening a terminal
+DESKTOP_KEYS = re.compile(r"(?i).*(super|logo|meta)|(ctrl\+alt|alt\+ctrl)\+|"
+                          r"alt\+(shift\+)?(tab|space|f[1-3])$")
+
+
 def note_focus(ctx):
     """Remember the focused window as the one the model now expects."""
     if ctx.get("fake") is None:
@@ -3781,7 +3811,7 @@ def tool_press(args, ctx):
     hold_s, error = hold_arg(args, ctx, PRESS_HOLD_MS)
     if error:
         return error
-    failure = focus_guard(ctx)
+    failure = focus_guard(ctx) or chat_guard(ctx, keys)
     if failure:
         return failure
     parts = keys.split("+")
@@ -4912,6 +4942,7 @@ def in_window(func):
                     return result
             else:
                 note_focus(ctx)  # the model just said it expects this one
+                ctx["_named"] = window
         return func(args, ctx)
     return run
 
@@ -6779,6 +6810,8 @@ def handle(msg, ctx):
         _spent.clear()
         ctx.pop("_notes", None)
         ctx.pop("_words_app", None)
+        ctx.pop("_named", None)
+        ctx.pop("_not_for", None)
         if ctx.get("_finder"):  # the AI has seen the screen since that click
             ctx["_finder"].last = None
         start = time.monotonic()

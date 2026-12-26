@@ -242,6 +242,79 @@ class NextWordsTests(Desk):
             self.assertIn("nothing changed after the click", text)
 
 
+class NothingIntoTheChatTests(Desk):
+    """A click that did not take the keyboard leaves it in the chat."""
+
+    def setUp(self):
+        self.desk([CHAT_HERE], "chat")
+        for name, value in (("layout_char_map", {"a": (30, [])}),
+                            ("caps_lock_on", False)):
+            patch = mock.patch.object(q, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        q.note_focus(self.ctx)
+
+    def keys(self, tool, **args):
+        """(how many keys went out, the answer)"""
+        pointer = self.ctx["pointer"] = mock.Mock(ENTER=28, TAB=15)
+        r = q.TOOL_FUNCS[tool](dict(args, look_after=False), self.ctx)
+        return len(pointer.key.mock_calls + pointer.key_code.mock_calls), \
+            q._text_of(r)
+
+    def test_text_and_plain_keys_are_refused(self):
+        for tool, args in (("type_text", {"text": "a"}),
+                           ("press", {"keys": "Return"}),
+                           ("press", {"keys": "ctrl+a"})):
+            sent, text = self.keys(tool, **args)
+            self.assertEqual(sent, 0, args)
+            self.assertIn("nothing was typed", text)
+
+    def test_keys_for_the_desktop_are_not(self):
+        for keys in ("super", "super+d", "alt+f2", "alt+Tab", "ctrl+alt+t"):
+            sent, text = self.keys("press", keys=keys)
+            self.assertGreater(sent, 0, text)
+        for keys in ("alt+f4", "alt+Return", "alt+p"):  # for the window
+            self.assertEqual(self.keys("press", keys=keys)[0], 0, keys)
+
+    def test_nor_is_a_window_that_was_named(self):
+        wid = q.focused_window(self.ctx)["id"]
+        for tool, args in (("type_text", {"text": "a"}),
+                           ("press", {"keys": "Return"})):
+            sent, text = self.keys(tool, window=wid, **args)
+            self.assertGreater(sent, 0, text)
+
+    def test_a_program_with_more_windows(self):
+        """Any of them can be the chat, but not one that the AI opened."""
+        self.windows.append(window("other", CHAT, 950, 30, 900, 900))
+        self.assertEqual(self.keys("press", keys="Return")[0], 0)
+        known = q._windows_snapshot(self.ctx)
+        self.windows.append(window("new", CHAT, 950, 30, 900, 900))
+        self.active = "new"
+        with mock.patch.object(q, "real_spawn"), \
+                mock.patch.object(q, "_windows_snapshot", return_value=known), \
+                mock.patch.object(q, "_wait_new_window", return_value=q.
+                                  focused_window(self.ctx)):
+            q.tool_open_app({"command": "x", "look_after": False}, self.ctx)
+        self.assertGreater(self.keys("type_text", text="a")[0], 0)
+
+    def test_nor_into_a_window_beside_the_widget(self):
+        steps = [{"tool": "click", "args": {"text": "City", "wait_ms": 300}},
+                 {"tool": "type_text", "args": {"text": "a"}}]
+        for more, typed in (([], False), ([{"tool": "click", "args": {
+                "text": "Name"}}], True), ([{"tool": "click", "args": {
+                    "points": [[800, 500]]}}], True)):
+            self.desk([SHOP], "shop", ("City", 200, 300), ("Name", 1100, 600))
+            sent, text = self.keys("run_actions", actions=steps[:1] + more +
+                                   steps[1:])
+            self.assertEqual(sent > 0, typed, text)
+            self.assertEqual("'shop', not the desktop, has" in text, not typed)
+
+    def test_another_app_is_not_the_chat(self):
+        self.windows, self.active = [CHAT_HERE, SHOP], "shop"
+        q.note_focus(self.ctx)
+        self.assertGreater(self.keys("press", keys="Return")[0], 0)
+
+
 class LookAtAWindowTests(Desk):
     def test_one_on_the_other_screen(self):
         self.desk([FILM], "film")
