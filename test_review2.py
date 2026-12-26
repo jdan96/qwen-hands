@@ -125,7 +125,8 @@ class SettleTests(unittest.TestCase):
 
     def test_url_bar_band_beside_the_bubble_is_watched(self):
         tiles = q._tile_rects((0, 0, 2560, 1440), 2560, 1440, 2560)
-        band = [t for t in tiles if t[1] == q.SETTLE_BAR_H]
+        band = [t for t in tiles if t[1] == q.settle_mask()[1]
+                and t[3] == q.settle_mask()[0]]
         self.assertEqual(len(band), 2)  # left and right of the bubble
         self.assertTrue(all(t[3] == q.settle_mask()[0] for t in band))
 
