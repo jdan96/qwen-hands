@@ -99,6 +99,25 @@ class WordsTests(unittest.TestCase):
             [piece("Product C", 100, 220)], "Product C"))
         self.assertEqual(m.box[1], 250)
 
+    def test_near_takes_the_whole_label_not_a_longer_one(self):
+        rows = [piece("Re: Lunch on Thursday?", 100, 60), piece("Lunch on "
+                "Thursday?", 100, 100), piece("Delete", 600, 60),
+                piece("Delete", 600, 100)]
+        found = qh_text.find_words(rows, "Delete")
+
+        def ys(words):
+            return [m.box[1] for m in qh_text.nearest(
+                found, qh_text.find_words(rows, words))]
+        self.assertEqual(ys("Lunch on Thursday?"), [100])
+        self.assertEqual(ys("Re: Lunch on Thursday?"), [60])
+
+    def test_near_words_that_two_rows_have_are_not_guessed(self):
+        rows = [piece("Anna Keller", 100, 60), piece("Anna Keller", 100, 100),
+                piece("Delete", 600, 60), piece("Delete", 600, 100)]
+        self.assertEqual(len(qh_text.nearest(
+            qh_text.find_words(rows, "Delete"),
+            qh_text.find_words(rows, "Anna Keller"))), 2)
+
     def test_near_with_much_room_between_a_name_and_its_button(self):
         """A shop on a tall window: the button of the entry before is closer
         to the name than its own."""

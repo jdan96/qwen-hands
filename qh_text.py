@@ -702,6 +702,18 @@ def near(matches, anchors):
     else the closest one below it. A name is read before its button, so a
     button above the name is the one of the entry before: it counts only when
     there is none below in that column."""
+    found = nearest(matches, anchors)
+    return found[0] if found else None
+
+
+def nearest(matches, anchors):
+    """The matches that belong to the anchors, best first, each once; those
+    after the first only when they fit about as well: "near" does not say
+    which one is meant then. Whole labels go before parts of longer ones:
+    "Lunch" is not "Re: Lunch"."""
+    best = max((a.rank for a in anchors), default=0)
+    anchors = [a for a in anchors if a.rank == best]
+
     def beside(m, a):
         return max(0, a.box[0] - m.box[0] - m.box[2],
                    m.box[0] - a.box[0] - a.box[2])
@@ -716,9 +728,17 @@ def near(matches, anchors):
             down *= -20 if any(o.box[1] > ay + ah / 2 and beside(o, a) <= 2 * h
                                for o in matches) else -2.5
         return 2 * h + gap + 3 * down
-    pairs = [(far(m, a), i) for i, m in enumerate(matches) for a in anchors
-             if m.box != a.box]
-    return matches[min(pairs)[1]] if pairs else None
+    each = [min(pairs) for pairs in (
+        [(far(m, a), i) for i, m in enumerate(matches) if m.box != a.box]
+        for a in anchors) if pairs]  # [(how far, which match)] per anchor
+    if not each:
+        return []
+    out, (least, first) = [], min(each)
+    room = 2 * least + 2 * matches[first].box[3]
+    for d, i in sorted(each):
+        if d <= room and matches[i] not in out:
+            out.append(matches[i])
+    return out
 
 
 # --------------------------------------------------------------------------

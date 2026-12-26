@@ -233,8 +233,13 @@ class Finder:
             if not anchors:
                 return None, None, "%r is there, but not %r" % (
                     words[0], near[0])
-            m = qh_text.near(found, anchors)
-            found = [m] if m else found
+            some = qh_text.nearest(found, anchors)
+            if len(some) > 1:
+                return None, None, "%r is there next to %d of them: %s. "\
+                    "Give near= words that only one has, or use points" % (
+                        near[0], len(some), ", ".join("%d,%d" % _middle(
+                            m.box, scale) for m in some[:6]))
+            found = some or found
         boxes = {}
         if field:
             for m in found:
