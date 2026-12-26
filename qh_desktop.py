@@ -398,6 +398,7 @@ for (const w of list) {
 for (const s of workspace.screens || [])
     out.screens.push({name: s.name, x: s.geometry.x, y: s.geometry.y,
                       w: s.geometry.width, h: s.geometry.height});
+out.desk = !!(workspace.activeWindow && workspace.activeWindow.desktopWindow);
 callDBus(QH_DEST, "/qh", "qh.Reply", "Reply", JSON.stringify(out));
 """
 
@@ -443,6 +444,7 @@ class KDE(_FullScreenshot):
     the AI's screen, as niri does, so that screen is always the one at 0,0."""
     name = "kde"
     _screen = None  # (name, x, y) of the AI's screen; read with each query
+    desk = False    # the focus is on the desktop itself, on a widget say
 
     def __init__(self, runner=run, helper=None):
         super().__init__(runner)
@@ -495,6 +497,7 @@ class KDE(_FullScreenshot):
         """What KWin says, with every place counted from the AI's screen."""
         data = json.loads(self._script(KWIN_WINDOWS_JS))
         self._screen = _, ox, oy = self._pick(data["screens"])
+        self.desk = bool(data.get("desk"))
         for box in data["windows"] + data["screens"]:
             box["x"], box["y"] = box["x"] - ox, box["y"] - oy
         if data.get("cursor"):

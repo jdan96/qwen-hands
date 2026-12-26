@@ -2752,19 +2752,20 @@ def bare_desktop(ctx, win, why):
     without the windows in ctx["_covered"]; or NotHere(why)."""
     if not desktop_counts(ctx):
         raise qh_target.NotHere(why)
-    ctx["_covered"] = window_places()
+    ctx["_covered"] = window_places(ctx)
+    ctx["_why"] = "Only the desktop was searched: " + why
     ctx["_front"] = win.get("id"), None
     return None
 
 
-def window_places():
-    """[x, y, w, h] of all windows that show (KDE)."""
+def window_places(ctx, chat_only=False):
+    """[x, y, w, h] of all windows that show (KDE), or of the chat's."""
     return [w["covers"] for w in json.loads(real_niri("msg", "-j", "windows"))
-            if w.get("covers")]
+            if w.get("covers") and (not chat_only or is_chat(ctx, w))]
 
 
 def without_windows(ctx, picture, rect):
-    """The picture with the windows of bare_desktop() blank."""
+    """The picture with the windows in ctx["_covered"] blank."""
     a, scale = picture
     if ctx.get("_covered"):
         a = a.copy()
@@ -2776,12 +2777,6 @@ def without_windows(ctx, picture, rect):
     return a, scale
 
 
-CHAT_IN_FRONT = "the window in front is the one the user chats with you in: " \
-    "open or focus the app"  # it shows the words of the plan itself
-FRONT_ELSEWHERE = "the window in front is on another screen: open or focus " \
-    "the app"
-
-
 def front_rect(ctx):
     """Screen rectangle of the window in front, where words are looked for;
     None = the whole screen (a launcher has the keyboard, or the place of the
@@ -2790,11 +2785,18 @@ def front_rect(ctx):
     win = focused_window(ctx)
     if not win:
         ctx["_front"] = None, None  # for still_in_front(): none yet
+        if ctx.get("fake") is None and getattr(desktop(), "desk", False):
+            # a widget has the focus, and the chat may be beside it. (Not
+            # with a launcher: that can be over the chat)
+            ctx["_covered"] = window_places(ctx, chat_only=True)
+            ctx["_why"] = "The window the user chats with you in was left out"
         return None
-    if is_chat(ctx, win):
-        return bare_desktop(ctx, win, CHAT_IN_FRONT)
+    if is_chat(ctx, win):  # it shows the words of the plan itself
+        return bare_desktop(ctx, win, "the window in front is the one the "
+                            "user chats with you in: open or focus the app")
     if ctx.get("fake") is None and _elsewhere(ctx, win):
-        return bare_desktop(ctx, win, FRONT_ELSEWHERE)
+        return bare_desktop(ctx, win, "the window in front is on another "
+                            "screen: open or focus the app")
     if ctx.get("_beside"):
         return bare_desktop(ctx, win, "")
     app, was = (win.get("pid"), win.get("app_id")), ctx.get("_words_app")
@@ -2881,10 +2883,7 @@ def target_by_words(args, ctx, words="text", seen_only=False):
             found = find(None if wait_ms is None else wait_ms / 1000.0)
         except qh_target.Missing as e:
             if ctx.get("_covered"):
-                win = focused_window(ctx) or {}
-                return None, err_result("%s. Only the desktop was searched: %s."
-                                        % (e, CHAT_IN_FRONT if is_chat(ctx, win)
-                                           else FRONT_ELSEWHERE))
+                return None, err_result("%s. %s." % (e, ctx["_why"]))
             if not ctx["_front"][1] or not desktop_counts(ctx):
                 raise  # no window was in front, or the plan means its words
             ctx["_beside"] = True  # it is not in the window in front
@@ -2933,7 +2932,7 @@ def still_in_front(ctx):
     now = focused_window(ctx) or {}
     if now.get("id") == ctx["_front"][0]:
         if ctx.get("_covered") is None or \
-                ctx["_covered"] == window_places():
+                ctx["_covered"] == window_places(ctx, chat_only=not now):
             return None
         return err_result("a window came up or moved just before the click "
                           "on the desktop, so nothing was clicked.")

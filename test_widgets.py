@@ -70,7 +70,8 @@ class Desk(unittest.TestCase):
     # KWin
     def script(self, path):
         return json.dumps({
-            "active": self.active, "cursor": [5, 5], "windows": self.windows,
+            "active": self.active, "desk": self.active == "desk",
+            "cursor": [5, 5], "windows": self.windows,
             "screens": [{"name": "A", "x": 0, "y": 0, "w": 1920, "h": 1080},
                         {"name": "B", "x": 1920, "y": 0, "w": 1920, "h": 1080}]})
 
@@ -170,8 +171,21 @@ class DesktopWordsTests(Desk):
         self.desk([CHAT_HERE], "chat", ("Rain", 1200, 300))
         with mock.patch.object(q, "desktop", return_value=types.SimpleNamespace(
                 name="sway")), self.assertRaisesRegex(
-                    q.qh_target.NotHere, "chats with you"):
-            q.bare_desktop(self.ctx, {"id": 1}, q.CHAT_IN_FRONT)
+                    q.qh_target.NotHere, "why"):
+            q.bare_desktop(self.ctx, {"id": 1}, "why")
+
+    def test_a_widget_has_the_focus(self):
+        """The chat beside it is no place to look; a launcher over it is."""
+        self.desk([CHAT_HERE], "desk", ("Rain", 100, 300))
+        x, why = self.find("Rain")
+        self.assertIsNone(x)
+        self.assertIn("was left out", why)
+        self.desk([CHAT_HERE], "desk", ("Rain", 100, 300), ("Rain", 1300, 300))
+        self.assertGreater(self.find("Rain")[0], 1290)
+        self.desk([CHAT_HERE], None, ("Files", 100, 300))  # a launcher
+        self.assertLess(self.find("Files")[0], 900)
+        self.desk([CHAT_HERE, SHOP], "desk", ("Pay", 1100, 600))
+        self.assertTrue(self.find("Pay")[0])  # another window: as before
 
 
 class CameInFrontTests(Desk):
