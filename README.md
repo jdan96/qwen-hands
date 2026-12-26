@@ -23,7 +23,7 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 - **Your real desktop.** Your apps, windows and browser, on Wayland or macOS. No virtual machine and no browser plugin.
 - **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry a whole plan, so the model spends fewer turns.
 - **It clicks by name.** The model can say `click "Continue"` for a button it hasn't seen yet. qwen-hands waits until that button is there, reads the screen and clicks it. On a test desktop, one call books a trip across several pages: 19 steps in about 10 seconds.
-- **You stay in charge.** Press Esc twice and it stops at once. A bump of the mouse only makes it wait a moment and aim again. A drag is called off with Esc, and only one AI can act at a time.
+- **You stay in charge.** Press Esc twice and it stops at once. A bump of the mouse only makes it wait a moment and aim again, and while you type it waits until you pause. A drag is called off with Esc, and only one AI can act at a time.
 
 ## Quick start
 

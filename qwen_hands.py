@@ -657,14 +657,19 @@ def may_act(ctx):
 
 USER_QUIET_S = 0.3   # the AI goes on this long after a push of the user's
 USER_WAIT_S = 3.0    # ... and at the latest after this (a mouse that drifts)
+TYPING_QUIET_S = 2.0  # they are typing: a click now would take their next
+TYPING_WAIT_S = 15.0  # letters into another window, so it waits longer
 
 
 def wait_for_user(ctx):
     """A push of the mouse or a key of the user's does not stop the AI
     (StopLatch), but it does nothing meanwhile. True when it had to wait."""
-    end, waited = time.monotonic() + USER_WAIT_S, False
-    while not ctx.get("stopped") and time.monotonic() < min(
-            end, ctx.get("user_at", -USER_QUIET_S) + USER_QUIET_S):
+    start, waited = time.monotonic(), False
+    while not ctx.get("stopped") and time.monotonic() < max(
+            min(start + USER_WAIT_S,
+                ctx.get("user_at", -USER_QUIET_S) + USER_QUIET_S),
+            min(start + TYPING_WAIT_S,
+                ctx.get("typed_at", -TYPING_QUIET_S) + TYPING_QUIET_S)):
         waited = True
         time.sleep(0.01)
     return waited
@@ -5649,9 +5654,8 @@ class StopLatch:
                     self.stop("you pressed Esc twice")
                 return
             self.last_esc = now
-            if STOP_ON_KEYS:
-                self.on_input()
-        elif STOP_ON_KEYS:
+        if STOP_ON_KEYS:
+            self.ctx["typed_at"] = now
             self.on_input()
 
     def _allow(self, stopped_at):

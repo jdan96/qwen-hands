@@ -271,6 +271,14 @@ class BumpTests(unittest.TestCase):
             self.assertIsNone(self.click()[0])
         self.pointer.press.assert_called_once()
 
+    def test_it_does_not_click_while_the_user_types(self):
+        latch = q.StopLatch(self.ctx, active=lambda: True)
+        with mock.patch.object(q, "TYPING_QUIET_S", 0.6):
+            latch.on_key("other")
+            self.assertGreater(self.click()[1], 0.5)  # not 0.3
+        self.assertFalse(self.ctx["stopped"])
+        self.pointer.press.assert_called_once()
+
 
 class TypingTests(unittest.TestCase):
     def test_runs_split_mixed_text(self):
