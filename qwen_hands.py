@@ -442,8 +442,11 @@ def finish(ctx, look_after, text, may_skip=True):
     def look(args):
         return with_text(tool_look(args, ctx), text)
     changed = settle(ctx)
+    if ctx.get("stopped"):
+        return err_result(STOP_MESSAGE + " What this call asked for was done "
+                          "just before.")
     view = None
-    if look_after == "window" and not ctx.get("stopped"):
+    if look_after == "window":
         view, _ = focused_window_rect(ctx)  # not found: the usual picture
         if view == ctx["map"].rect:
             view = None
@@ -629,6 +632,14 @@ STOP_MESSAGE = ("The user took over. Do nothing more. End your turn, say "
                 "the window where they chat with you, to let you go on.")
 
 
+def stopped_after(done, total, inside=False):
+    """The answer of a plan that the user stopped. `inside`: in the middle of
+    a step, not between two."""
+    return err_result("%s %d of the %d steps ran%s." % (
+        STOP_MESSAGE, done, total,
+        "; the next one may be half done" if inside else ""))
+
+
 class Stopped(RuntimeError):
     """Raised instead of pressing or scrolling when the AI may not act."""
 
@@ -657,13 +668,20 @@ def stoppable(func):
 
 def say_why(ctx, result):
     """Put what the user did into a stop message, so that nobody has to guess
-    whether it was a false alarm."""
+    whether it was a false alarm. Esc ends it all; who moves the mouse only
+    wants the mouse."""
     why = ctx.get("stopped_why")
     for item in result.get("content", ()) if why else ():
         if item.get("text", "").startswith(STOP_MESSAGE):
             item["text"] = item["text"].replace(
                 "The user took over.", "The user took over: %s." %
                 why.replace("you ", "they "), 1)
+            if "Esc" not in why:
+                item["text"] = item["text"].replace(
+                    "Do nothing more. End your turn",
+                    "Do not use the mouse, keyboard or screen again, with any "
+                    "tool or command. Work that needs none of them may go on. "
+                    "Then end your turn", 1)
     return result
 
 
@@ -4336,7 +4354,7 @@ def tool_run_actions(args, ctx):
         _popup.plan([step_words(a["tool"], a.get("args")) for a in actions])
     for i, action in enumerate(actions, 1):
         if ctx.get("stopped"):
-            return err_result(STOP_MESSAGE)
+            return stopped_after(i - 1, len(actions))
         last = i == len(actions)
         wait = (look_after and not ctx.get("stopped")) if last else \
             _settle_after(action, actions[i])
@@ -4370,6 +4388,8 @@ def tool_run_actions(args, ctx):
             ctx.pop("_plan", None)
             ctx.pop("_ahead", None)
         if result.get("isError"):
+            if ctx.get("stopped"):
+                return stopped_after(i - 1, len(actions), inside=True)
             if shown(ctx):
                 _popup.stuck(_text_of(result))
             failure = "action %d of %d (%s) failed: %s" % (
@@ -4384,6 +4404,8 @@ def tool_run_actions(args, ctx):
                                           actions[i]["tool"])) and \
                 action["tool"] in ("open_app", "press", "click"):
             note_focus(ctx)  # it may have opened a window: expected
+    if ctx.get("stopped") and not failure:
+        return stopped_after(len(actions), len(actions))
     if not failure and len(actions) > 1 and shown(ctx):
         _popup.done()
     done = i - 1 if failure else len(actions)
@@ -5234,7 +5256,8 @@ def tool_replay(args, ctx):
                 settle_begin(ctx)
             failure = replay_step(ctx, step)
             if ctx.get("stopped"):
-                return err_result(STOP_MESSAGE)
+                return stopped_after(i if not failure else i - 1, len(steps),
+                                     inside=bool(failure))
             if failure:
                 break
             if wait:
@@ -5332,14 +5355,16 @@ class StopLatch:
                 self.ctx["stopped"] = True
                 self.ctx["stopped_at"] = self.clock()
                 self.ctx["stopped_why"] = why
+            elif "Esc" in why:  # it had stopped already, and now all ends
+                self.ctx["stopped_why"] = why
         if new:
             log("stopped: %s (%s)" % (why, self.device or "unknown device"))
             self.on_stop()
 
-    def on_input(self):
+    def on_input(self, why="you used the mouse or keyboard"):
         """A key, button, wheel or touch from the user."""
         if self.busy():
-            self.stop("you used the mouse or keyboard")
+            self.stop(why)
 
     def on_key(self, name):
         now = self.clock()
@@ -5362,7 +5387,9 @@ class StopLatch:
                     self.stop("you pressed Esc twice")
                 return
             self.last_esc = now
-        if STOP_ON_KEYS:
+            if STOP_ON_KEYS:  # the answer may be out before the second one
+                self.on_input("you pressed Esc")
+        elif STOP_ON_KEYS:
             self.on_input()
 
     def _allow(self, stopped_at):
@@ -6659,6 +6686,9 @@ def handle(msg, ctx):
                 cue_action(ctx, False)
                 _turn.done()
         write_timing(name, start, result)
+        if acting and ctx.get("stopped") and \
+                STOP_MESSAGE not in _text_of(result):  # too late for the tool
+            result["content"].insert(0, {"type": "text", "text": STOP_MESSAGE})
         if acting and result.get("isError") and shown(ctx) and \
                 not ctx.get("stopped") and \
                 _popup.view.get("phase") != "fail":

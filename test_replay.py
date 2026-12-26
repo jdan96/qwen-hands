@@ -162,6 +162,7 @@ class ReplayTests(unittest.TestCase):
             text, error = self.call("replay", name="demo")
         self.assertTrue(error)
         self.assertIn("The user took over", text)
+        self.assertIn("2 of the 4 steps ran.", text)
         self.assertEqual(len(self.desk.clicks), 1)
 
     def test_other_texts_and_left_out_steps(self):

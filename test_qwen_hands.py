@@ -2640,8 +2640,7 @@ class StopMidActionTests(unittest.TestCase):
         self.assertEqual(resp["id"], 9103)
         result = resp["result"]
         self.assertTrue(result.get("isError"), result)
-        self.assertEqual(result["content"][0]["text"],
-                         qwen_hands.STOP_MESSAGE)
+        self.assertIn(qwen_hands.STOP_MESSAGE, result["content"][0]["text"])
 
     def test_stop_between_points_of_a_multi_point_click(self):
         # a two-point click: point 0 is pressed and released, then the
