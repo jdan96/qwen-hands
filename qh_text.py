@@ -22,9 +22,10 @@ import time
 import unicodedata
 
 # words: ((text, x, width), ...), each on its own place in the picture
-# confs: how sure the reader was of each of them (%)
-Piece = collections.namedtuple("Piece", "text x y w h conf words confs",
-                               defaults=((),))
+# confs: how sure the reader was of each of them (%); icon: True when the first
+# word is an icon that was read as letters
+Piece = collections.namedtuple("Piece", "text x y w h conf words confs icon",
+                               defaults=((), False))
 
 EDGE = 22             # brightness step between neighbours that can be a letter
 TALL = 46             # px at scale 1: a straight edge longer than this is a frame
@@ -472,7 +473,8 @@ class Reader:
             if any(c.isalnum() for c in text):
                 out.append(Piece(text, x0, y0, x1 - x0, y1 - y0,
                                  sum(c for _, _, _, c in found) / len(found),
-                                 words, tuple(c for _, _, _, c in found)))
+                                 words, tuple(c for _, _, _, c in found),
+                                 _leads_with_icon(found, zoom * (y1 - y0))))
         return out
 
 
@@ -595,16 +597,44 @@ def misreading(wanted, words, confs):
     got = [(seen_as(g), c) for g, c in zip(words, confs) if seen_as(g)]
     if "".join(map(seen_as, want)) == "".join(g for g, _ in got):
         return 0.0
+    if len(want) == len(got) + 1 and plain(want[0]) == "i" and \
+            got and got[0][1] < SURE:
+        want = want[1:]  # the thin letter at the start is often lost
     if len(want) != len(got):
         return None
     total = 0.0
     for w, (g, conf) in zip(want, got):
-        limit = _limit(w, conf)
-        off = misread(seen_as(w), g, limit)
-        if off > limit:
+        limit, w = _limit(w, conf), seen_as(w)
+        off = misread(w, g, limit)
+        # "Downloads" is no misread "Download"
+        if off > limit or off and (w.startswith(g) or g.startswith(w)):
             return None
         total += off
     return total
+
+
+def _leads_with_icon(found, tall):
+    """Is the first of these words (Engine.read) an icon beside a label, as in
+    "fo Options"? It is short, the reader was unsure of it but not of the next
+    one, and it stands further off than a space is wide (0.25 to 0.35 of the
+    height). A number may be a count, and is not one."""
+    if len(found) < 2:
+        return False
+    (word, x, w, conf), after = found[0], found[1]
+    return len(word) <= 3 and not word.isdigit() and \
+        conf < min(ICON_CONF, after[3] - 5) and \
+        after[1] - x - w >= 0.38 * tall
+
+
+ICON_CONF = 82
+
+
+def label_of(piece):
+    """What a piece says, without the icon before it."""
+    words = [w[0] for w in piece.words]
+    if len(words) > 1 and (piece.icon or not plain(words[0])):
+        words = words[1:]
+    return " ".join(words)
 
 
 def _icon(word):
@@ -614,10 +644,15 @@ def _icon(word):
         word[0] == word[1] or not word.isalpha())
 
 
-def _beside(words, i, j):
+def _beside(words, i, j, icon=False):
     """Is a run of words, from the i-th to the j-th of a piece, the label
     itself, with the others an icon ("® Settings"), its key ("Save Ctrl+S"),
-    a number ("Inbox 12") or details ("Porto, 12 March")?"""
+    a number ("Inbox 12") or details ("Porto, 12 March")? `icon`: the first
+    word is known to be one."""
+    if icon and i:
+        words, i, j = words[1:], i - 1, j - 1
+        if i == 0 and j == len(words) - 1:
+            return True
     rest = words[:i] + words[j + 1:]
     if len(rest) <= 2 and all(_icon(w) for w in rest):
         return True
@@ -657,8 +692,8 @@ def find_words(pieces, wanted):
                 off = misreading(wanted, raw[i:j + 1], confs[i:j + 1])
                 if off is None:
                     continue
-                rank = 2 if _beside(raw, i, j) else \
-                    1 if all(_icon(w) for w in raw[:i]) else 0
+                rank = 2 if _beside(raw, i, j, p.icon) else \
+                    1 if all(_icon(w) for w in raw[p.icon:i]) else 0
                 x0 = p.words[i][1]
                 x1 = p.words[j][1] + p.words[j][2]
                 if best is None or (rank, -off) > (best[0], -best[1]):
@@ -727,9 +762,10 @@ def near(matches, anchors):
 
 LINE = 7              # brightness step that can be the edge of a pale field
 FIELD_H = (15, 66)    # px at scale 1: how tall a field or a button is
+AREA_H = 420          # ...and a field for many lines, at most
 
 
-def find_boxes(rgb, scale=1.0, narrow=40):
+def find_boxes(rgb, scale=1.0, narrow=40, tallest=FIELD_H[1]):
     """[(x0, y0, x1, y1)] of the frames and filled boxes that are as tall as
     a field or a button and at least `narrow` wide."""
     import numpy as np
@@ -763,7 +799,7 @@ def find_boxes(rgb, scale=1.0, narrow=40):
     for i, (y0, a0, a1) in enumerate(lines):
         for y1, b0, b1 in lines[i + 1:]:
             tall = y1 - y0
-            if tall > FIELD_H[1] * scale:
+            if tall > tallest * scale:
                 break
             if tall >= FIELD_H[0] * scale and abs(a0 - b0) <= near_by and \
                     abs(a1 - b1) <= near_by:
@@ -823,4 +859,28 @@ def field_of(rgb, box, scale=1.0):
             continue
         if cost <= 460 * scale and (best is None or cost < best[0]):
             best = (cost, (x0 + px, y0 + py, x1 - x0, y1 - y0))
-    return best[1] if best else None
+    return best[1] if best else _area_of(rgb, box, scale)
+
+
+def _area_of(rgb, box, scale):
+    """The same for a field of many lines ("Comments"): just below its label
+    or right of it, with the label at its top. Only an empty one (it may hold
+    a hint): with more in it, it can as well be a list or a part of the page,
+    and what is typed there would be taken for shortcuts."""
+    import numpy as np
+    part, px, py = around(rgb, box, scale, below=AREA_H + 40)
+    x, y, w, h = box[0] - px, box[1] - py, box[2], box[3]
+    for x0, y0, x1, y1 in find_boxes(part, scale, tallest=AREA_H):
+        below = abs(x0 - x) <= 26 * scale and \
+            -3 * scale <= y0 - y - h <= 34 * scale
+        right = 0 <= x0 - x - w <= 260 * scale and \
+            -4 * scale <= y - y0 <= 26 * scale
+        edge = int(4 * scale)
+        inside = part[y0 + edge:y1 - edge, x0 + edge:x1 - edge]
+        if not (below or right) or y1 - y0 <= FIELD_H[1] * scale or \
+                not inside.size:
+            continue
+        ink = abs(inside.astype(int) - np.median(inside, axis=(0, 1))) > 24
+        if ink.any(axis=2).mean() < 0.04:
+            return x0 + px, y0 + py, x1 - x0, y1 - y0
+    return None
