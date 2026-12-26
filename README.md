@@ -64,7 +64,7 @@ Something not working? `./install.sh --check` tells you what is missing and how 
 > [!IMPORTANT]
 > **Press Esc twice** and it stops at once. It stays stopped until you press **Enter** in the AI app, at least 3 seconds after its last refused try.
 
-Your own mouse and keyboard keep working the whole time. While you use them, the AI waits, for up to 3 seconds before each click or key; then it puts the pointer back where it was aiming. If you would rather have your mouse stop it, set `QWEN_HANDS_STOP_AFTER`. A small banner shows while the AI has control, with the step it is on (on a Mac: its last key or click). On Linux it also says when you stopped it, and when the task is done it stays 3 more seconds with the number of steps and the time. It does not show while the AI only looks at the screen.
+Your own mouse and keyboard keep working the whole time. Before a longer way the pointer makes a small loop, so you can see where it is and follow it. While you use your mouse or keyboard, the AI waits, for up to 3 seconds before each click or key; then it puts the pointer back where it was aiming. If you would rather have your mouse stop it, set `QWEN_HANDS_STOP_AFTER`. A small banner shows while the AI has control, with the step it is on (on a Mac: its last key or click). On Linux it also says when you stopped it, and when the task is done it stays 3 more seconds with the number of steps and the time. It does not show while the AI only looks at the screen.
 
 Treat it like handing someone your keyboard: the model can reach whatever you can, and a web page can contain text that tries to trick it. With a cloud model, the pictures of your screen leave your computer. Close what you don't want it to see, and stay near for anything you couldn't undo.
 
@@ -189,6 +189,7 @@ Environment variables for the server:
 | `QWEN_HANDS_MAX_SIDE` | Longest side of a picture in pixels, 1280 by default |
 | `QWEN_HANDS_CUE_IDLE` | Seconds without an action until the banner says "Idle" and leaves, 30 by default |
 | `QWEN_HANDS_STOP_AFTER` | Seconds of using your mouse or keyboard after which the AI stops, besides Esc twice. `0`: the first push stops it. `off` is the default on Linux, `2` on a Mac |
+| `QWEN_HANDS_LOOP=0` | No small loop of the pointer before it goes a longer way. There is none at speed `instant` either |
 | `QWEN_HANDS_NO_CUE=1` | No popup |
 | `QWEN_HANDS_SHOW=1` | For demos: outlines what is clicked next and moves the pointer slowly enough to follow |
 | `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |

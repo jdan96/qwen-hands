@@ -1479,6 +1479,11 @@ class Map:
 POINTER_BUTTONS = ("left", "right", "middle")
 GLIDE_STEP_S = 0.008  # one glide step, in seconds (~8 ms)
 GLIDE_MIN_STEPS = 10  # SPEC: a drag glide has at least 10 steps
+LOOP = os.environ.get("QWEN_HANDS_LOOP", "1") != "0"
+LOOP_FROM = 150       # before a way this long (pixels), a small loop shows
+LOOP_R = 22           # ... the user where the pointer is: its radius,
+LOOP_S = 0.3          # ... how long it takes,
+LOOP_GLIDE_S = 0.25   # ... and at least so long the way, to be followed
 
 
 class Pointer:
@@ -1498,6 +1503,8 @@ class Pointer:
         self.ui = None     # evdev.UInput, created lazily by ensure()
         self.x = None      # last known pointer position, screen pixels
         self.y = None
+        self.moved_at = 0.0  # when it went there
+        self.down = None   # the button held now
         self.axes = None   # the layout size the device was made for
         self._ensure_lock = threading.Lock()
         self._writing = threading.RLock()  # nudge() comes from another thread
@@ -1560,6 +1567,7 @@ class Pointer:
         """Move to a screen pixel; record it in fake mode."""
         self.ensure()
         x, y = int(round(x)), int(round(y))
+        self.moved_at = time.monotonic()
         if self.ui is None:
             self.x, self.y = x, y
             self.fake.record("pointer", x=x, y=y)
@@ -1592,6 +1600,7 @@ class Pointer:
                              % ", ".join(POINTER_BUTTONS))
         if down:
             may_act(self.ctx)
+        self.down = name if down else None
         if self.ui is None:
             self.fake.record("button", button=name, down=bool(down))
             return
@@ -1637,6 +1646,36 @@ class Pointer:
         self._write((self.evdev.ecodes.EV_REL, self.evdev.ecodes.REL_WHEEL,
                      int(notches)))
 
+    def where(self):
+        """Where the pointer is: the user may have moved it since."""
+        ask = getattr(desktop(), "cursor", None)
+        if ask and (self.x is None or
+                    self.ctx.get("user_at", 0) > self.moved_at):
+            try:
+                return ask() or (self.x, self.y)
+            except Exception as e:
+                log("the place of the pointer is not known: %r" % e)
+        return self.x, self.y
+
+    def loop(self, x, y):
+        """Before the long way to (x, y): a small circle where the pointer is
+        now, so that the user finds it and can follow. True when done."""
+        if not LOOP or self.ctx.get("fake") is not None or self.down:
+            return False
+        x0, y0 = self.where()
+        if x0 is None or math.hypot(x - x0, y - y0) < LOOP_FROM:
+            return False
+        side = LOOP_R if y0 < self.ctx["screen"].height / 2 else -LOOP_R
+        steps = int(LOOP_S / GLIDE_STEP_S)
+        for i in range(1, steps + 1):
+            if self.ctx.get("stopped"):
+                return True
+            turn = 2 * math.pi * i / steps
+            self.move(x0 + LOOP_R * math.sin(turn),
+                      y0 + side * (1 - math.cos(turn)))
+            time.sleep(GLIDE_STEP_S)
+        return True
+
     def glide(self, x, y, duration):
         """Move to (x, y) along a straight line in ~8 ms steps, easing out.
 
@@ -1646,6 +1685,8 @@ class Pointer:
         """
         if self.ctx.get("stopped"):
             return
+        if duration > 0 and self.loop(x, y):
+            duration = max(duration, LOOP_GLIDE_S)
         if duration <= 0 or self.x is None or self.y is None:
             self.move(x, y)
             return
@@ -1670,10 +1711,6 @@ class MacPointer(Pointer):
 
     ENTER, TAB, ESC = 36, 48, 53  # macOS virtual key codes
 
-    def __init__(self, ctx):
-        super().__init__(ctx)
-        self.down = None  # the button held now
-
     def warm_up(self):
         """Nothing to create: the helper starts with the first action, so an
         idle server on a Mac is only this process."""
@@ -1684,6 +1721,7 @@ class MacPointer(Pointer):
     def move(self, x, y):
         self.ensure()
         self.x, self.y = int(round(x)), int(round(y))
+        self.moved_at = time.monotonic()
         self.ui.do("move %d %d" % (self.x, self.y))
 
     def button(self, name, down):
@@ -3330,7 +3368,7 @@ def tool_scroll(args, ctx):
 
     note_spots(ctx, [(sx, sy)])
     may_act(ctx)
-    pointer.move(sx, sy)
+    pointer.glide(sx, sy, ms(ctx, "glide_ms"))
     hands_off(ctx)
     pointer.wheel(-amount)  # SPEC: positive amount = down; wheel: + is up
     if look_after:
