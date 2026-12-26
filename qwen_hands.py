@@ -6658,6 +6658,11 @@ if sys.platform == "darwin":
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
+# An acting call that comes so soon after a failed one was sent together with
+# it. No model reads an answer and writes the next call this fast.
+SENT_AHEAD_S = 0.5
+
+
 def handle(msg, ctx):
     """One JSON-RPC request/notification -> response dict, or None."""
     if not isinstance(msg, dict):
@@ -6741,6 +6746,17 @@ def handle(msg, ctx):
                 "and a mouse or touchpad), so the user could not stop you: refusing to act. "
                 "Tell the user to run ./install.sh --check in the qwen-hands "
                 "folder.")}
+
+        def refuse(text):  # and what was sent together with this call
+            ctx["_failed_at"] = time.monotonic()
+            return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(text)}
+        ahead = ctx.get("fake") is None and time.monotonic() - \
+            ctx.get("_failed_at", -SENT_AHEAD_S) < SENT_AHEAD_S
+        if acting and ahead:
+            return refuse(
+                "Nothing was done: you sent this call together with one that "
+                "failed, so the screen is not what you planned for. Read the "
+                "answer to that one, then go on from there.")
         _spent.clear()
         ctx.pop("_notes", None)
         ctx.pop("_words_app", None)
@@ -6755,15 +6771,15 @@ def handle(msg, ctx):
             for old in ("win_origins", "_elements", "_view", "_nav"):
                 ctx.pop(old, None)
             if acting:
-                return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+                return refuse(
                     "the screens changed (now %dx%d), so nothing was done; "
-                    "look again first." % ctx["screen"].place()[:2])}
+                    "look again first." % ctx["screen"].place()[:2])
         if acting and not take_turn(ctx):
-            return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+            return refuse(
                 "another AI is using the mouse and keyboard, so nothing was "
                 "done. Its turn ends when its task does, or %g s after its "
                 "last action. Wait, then look again before you act; if it "
-                "goes on, tell the user." % CUE_IDLE_S)}
+                "goes on, tell the user." % CUE_IDLE_S)
         try:
             if acting:
                 cue_action(ctx, True)
@@ -6785,6 +6801,8 @@ def handle(msg, ctx):
         if acting and ctx.get("stopped") and \
                 STOP_MESSAGE not in _text_of(result):  # too late for the tool
             result["content"].insert(0, {"type": "text", "text": STOP_MESSAGE})
+        if acting and result.get("isError") or ahead:  # a look between two
+            ctx["_failed_at"] = time.monotonic()
         if acting and result.get("isError") and shown(ctx) and \
                 not ctx.get("stopped") and \
                 _popup.view.get("phase") != "fail":

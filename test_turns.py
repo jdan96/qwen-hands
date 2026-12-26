@@ -130,5 +130,54 @@ class WhatAStopEndsTests(Base):
         self.assertEqual(self.ctx["stopped_why"], "you pressed Esc twice")
 
 
+class SentTogetherTests(Base):
+    """Two calls in one message: the second was planned for the screen that
+    the first should have left."""
+
+    def test_a_call_right_behind_a_failed_one_does_nothing(self):
+        bad = {"tool": "click", "args": {"points": []}}
+        self.assertTrue(self.call("run_actions", actions=[bad])["isError"])
+        for _ in range(2):  # a third call too
+            result = self.call("run_actions", actions=[CLICK])
+            self.assertTrue(result.get("isError"))
+            self.assertIn("Nothing was done", text_of(result))
+        self.press.assert_not_called()
+        self.assertFalse(self.call("look").get("isError"))  # moves nothing
+        time.sleep(q.SENT_AHEAD_S + 0.1)
+        self.call("run_actions", actions=[CLICK])
+        self.press.assert_called_once()
+
+    def test_a_slow_look_between_the_two(self):
+        self.call("click", points=[])
+        slow = mock.Mock(side_effect=lambda *_: time.sleep(
+            q.SENT_AHEAD_S + 0.1) or {"content": []})
+        with mock.patch.dict(q.TOOL_FUNCS, look=slow):
+            self.call("look")
+        self.assertIn("Nothing was done", text_of(
+            self.call("click", points=[[100, 100]])))
+        self.press.assert_not_called()
+
+    def test_behind_one_that_was_refused(self):
+        """Because the screens changed, or another AI had the mouse."""
+        for name, values in (("place", [(320, 400), (300, 400)]),
+                             ("turn", [False])):
+            values = iter(values)
+            with mock.patch.object(
+                    self.ctx["screen"], "place", side_effect=lambda: next(
+                        values, (300, 400)) if name == "place" else (1, 1)), \
+                    mock.patch.object(q, "take_turn", side_effect=lambda _:
+                                      name == "place" or next(values, True)):
+                for _ in range(2):
+                    result = self.call("click", points=[[100, 100]])
+                    self.assertTrue(result.get("isError"), name)
+            self.press.assert_not_called()
+            self.ctx["_failed_at"] = -9
+
+    def test_one_behind_a_call_that_worked_runs(self):
+        for _ in range(2):
+            self.call("run_actions", actions=[CLICK])
+        self.assertEqual(self.press.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
