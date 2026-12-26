@@ -4831,7 +4831,11 @@ def focused_window_rect(ctx):
     x1 = min(screen.width, int(ox + size[0]))
     y1 = min(screen.height, int(oy + size[1]))
     if x1 - x0 < 8 or y1 - y0 < 8:
-        return None, "the focused window is not on the screen."
+        return None, ("the focused window is on another screen, which you "
+                      "cannot see. Only if you need it, focus(id) brings it "
+                      "here."
+                      if _elsewhere(ctx, win) else
+                      "the focused window is not on the screen.")
     rect = (x0, y0, x1 - x0, y1 - y0)
     clean, at, acts = ctx.pop("_clean", None) or (None, 0, 0)
     if clean and time.monotonic() - at < 3 and acts == ctx.get("_acts", 0):
@@ -4857,7 +4861,7 @@ def tool_look_screen(args, ctx):
                                 not isinstance(wait_ms, (int, float)) or
                                 not 0 < wait_ms <= 30000):
         return err_result("wait_change_ms must be a number from 1 to 30000.")
-    note = None
+    note = error = None
     if wait_ms is not None and not ctx.get("stopped"):
         settle_begin(ctx)
         start = time.monotonic()
@@ -4868,9 +4872,10 @@ def tool_look_screen(args, ctx):
     if window and not ctx.get("stopped"):
         rect, error = focused_window_rect(ctx)
         if error:
-            return err_result(error)
-        ctx["_look_rect"] = rect
-        ctx["_view"] = (rect, (focused_window(ctx) or {}).get("id"))
+            map_.refresh_default()
+        else:
+            ctx["_look_rect"] = rect
+            ctx["_view"] = (rect, (focused_window(ctx) or {}).get("id"))
     elif args.get("region") is None and not ctx.get("stopped"):
         map_.refresh_default()
     result = tool_look(args, ctx)
@@ -4878,6 +4883,8 @@ def tool_look_screen(args, ctx):
         result["content"][-1]["text"] = note + " " + result["content"][-1]["text"]
     if result.get("isError"):  # nothing was seen: keep the old map
         map_.rect, map_.img_w, map_.img_h = before
+    elif error:  # the whole screen, or the model has to look again
+        with_text(result, error)["isError"] = True
     return result
 
 

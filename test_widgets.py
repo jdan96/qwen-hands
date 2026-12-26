@@ -207,5 +207,21 @@ class NextWordsTests(Desk):
             self.assertIn("nothing changed after the click", text)
 
 
+class LookAtAWindowTests(Desk):
+    def test_one_on_the_other_screen(self):
+        self.desk([FILM], "film")
+        r = q.tool_look_screen({"window": True}, self.ctx)
+        self.assertTrue(r["isError"])
+        self.assertIn("on another screen", q._text_of(r))
+        self.assertIn("image", [c["type"] for c in r["content"]])
+        self.assertEqual(self.ctx["map"].rect, (0, 0, 1920, 1080))
+
+    def test_none_has_the_focus(self):
+        self.desk([SHOP], None)
+        r = q.tool_look_screen({"window": True}, self.ctx)
+        self.assertIn("no window has the focus", q._text_of(r))
+        self.assertIn("image", [c["type"] for c in r["content"]])
+
+
 if __name__ == "__main__":
     unittest.main()
