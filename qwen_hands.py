@@ -2749,10 +2749,15 @@ def bare_desktop(ctx, win, why):
     without the windows in ctx["_covered"]; or NotHere(why)."""
     if not desktop_counts(ctx):
         raise qh_target.NotHere(why)
-    ctx["_covered"] = [w["covers"] for w in json.loads(
-        real_niri("msg", "-j", "windows")) if w.get("covers")]
+    ctx["_covered"] = window_places()
     ctx["_front"] = win.get("id"), None
     return None
+
+
+def window_places():
+    """[x, y, w, h] of all windows that show (KDE)."""
+    return [w["covers"] for w in json.loads(real_niri("msg", "-j", "windows"))
+            if w.get("covers")]
 
 
 def without_windows(ctx, picture, rect):
@@ -2781,6 +2786,7 @@ def front_rect(ctx):
     ctx["_covered"] = None
     win = focused_window(ctx)
     if not win:
+        ctx["_front"] = None, None  # for still_in_front(): none yet
         return None
     if is_chat(ctx, win):
         return bare_desktop(ctx, win, CHAT_IN_FRONT)
@@ -2862,8 +2868,7 @@ def target_by_words(args, ctx, words="text", seen_only=False):
         return None, err_result("optional must be true or false.")
     if seen_only:  # waiting for another app's words: the plan expects it
         ctx.pop("_words_app", None)
-    ctx.pop("_front", None)
-    ctx["_field"] = field
+    ctx["_front"], ctx["_field"] = (None, None), field
 
     def find(wait_s):
         return finder(ctx).find(wanted, near, field, optional=optional,
@@ -2877,8 +2882,8 @@ def target_by_words(args, ctx, words="text", seen_only=False):
                 return None, err_result("%s. Only the desktop was searched: %s."
                                         % (e, CHAT_IN_FRONT if is_chat(ctx, win)
                                            else FRONT_ELSEWHERE))
-            if not ctx.get("_front") or not desktop_counts(ctx):
-                raise
+            if not ctx["_front"][1] or not desktop_counts(ctx):
+                raise  # no window was in front, or the plan means its words
             ctx["_beside"] = True  # it is not in the window in front
             try:
                 found = find(DESKTOP_WAIT_S)
@@ -2902,7 +2907,7 @@ def target_by_words(args, ctx, words="text", seen_only=False):
                                    % wanted[0]}]}
     if found.note:
         ctx.setdefault("_notes", []).append(found.note)
-    if ctx.get("_front"):
+    if ctx["_front"][1]:
         ctx["_words_app"] = ctx["_front"][1]
     show_found(ctx, found)
     return found, None
@@ -2920,10 +2925,13 @@ def opens_another(tool, args):
 def still_in_front(ctx):
     """None, or an error when another window came in front since the words
     were found: the click would land in it."""
-    front = ctx.get("_front")
     now = focused_window(ctx) or {}
-    if front is None or now.get("id") == front[0]:
-        return None
+    if now.get("id") == ctx["_front"][0]:
+        if ctx.get("_covered") is None or \
+                ctx["_covered"] == window_places():
+            return None
+        return err_result("a window came up or moved just before the click "
+                          "on the desktop, so nothing was clicked.")
     return err_result("%r came in front just before the click, so nothing "
                       "was clicked." % clean(now.get("title"), 60))
 

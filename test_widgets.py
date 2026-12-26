@@ -174,6 +174,41 @@ class DesktopWordsTests(Desk):
             q.bare_desktop(self.ctx, {"id": 1}, q.CHAT_IN_FRONT)
 
 
+class CameInFrontTests(Desk):
+    """A click on a widget by its words, and what comes up on the way."""
+
+    def click(self, active, comes_up):
+        self.desk([CHAT_AWAY, dict(SHOP, x=100, y=100)], active,
+                  ("Rain", 1200, 300))
+
+        def glide(x, y, seconds):
+            self.active = comes_up or active
+        self.ctx["pointer"].glide.side_effect = glide
+        r = q.tool_click({"text": "Rain", "look_after": False}, self.ctx)
+        return self.ctx["pointer"].press.call_count, q._text_of(r)
+
+    def test_nothing_does(self):
+        for active in (None, "chat", "shop"):
+            presses, text = self.click(active, None)
+            self.assertEqual(presses, 1, text)
+
+    def test_a_window_without_the_focus_does(self):
+        self.desk([CHAT_AWAY], "chat", ("Rain", 1200, 300))
+        self.ctx["pointer"].glide.side_effect = lambda x, y, s: \
+            self.windows.append(dict(SHOP, y=200))
+        r = q.tool_click({"text": "Rain", "look_after": False}, self.ctx)
+        self.ctx["pointer"].press.assert_not_called()
+        self.assertIn("nothing was clicked", q._text_of(r))
+
+    def test_a_window_does(self):
+        """With no window in front before, as after a click on a widget, it
+        got the click."""
+        for active in (None, "chat"):
+            presses, text = self.click(active, "shop")
+            self.assertEqual(presses, 0)
+            self.assertIn("'shop' came in front", text)
+
+
 class NextWordsTests(Desk):
     """After a click on a widget the desktop has the focus (or nothing has):
     the shop is no longer left out of the picture. That is not what the click
