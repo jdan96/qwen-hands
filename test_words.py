@@ -87,6 +87,14 @@ class WordsTests(unittest.TestCase):
         self.assertEqual(rank("Fill in", "FiII in", conf=96), 3)
         self.assertIsNone(rank("Room 12", "Room 17"))
 
+    def test_the_times_sign_is_read_as_x(self):
+        self.assertEqual(rank("Crop to 16 × 9", "Crop to 16 x 9"), 3)
+        self.assertEqual(rank("Crop to 16 × 9", "4 Crop to 16 x 9"), 2)
+        for other in ("Crop to 16 x 5", "Crop to 16 x 90"):
+            self.assertIsNone(rank("Crop to 16 × 9", other, conf=70))
+        for sign in "×✕✖":
+            self.assertEqual(rank(sign, "X"), 3)
+
     def test_an_icon_read_as_letters(self):
         """From real screens: (word, x, width, confidence) at a height of 10."""
         def icon(*words):

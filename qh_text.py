@@ -524,8 +524,10 @@ class Reader:
 
 def plain(text):
     """Only letters and digits, lower case, no accents: how words are
-    compared. "Save As…" and "save as" are the same."""
-    text = unicodedata.normalize("NFKD", str(text)).casefold()
+    compared. "Save As…" and "save as" are the same, and so are "16 × 9" and
+    "16 x 9": the reader knows no ×."""
+    text = re.sub("[×✕✖]", "x",
+                  unicodedata.normalize("NFKD", str(text)).casefold())
     return "".join(c for c in text if c.isalnum())
 
 
