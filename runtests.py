@@ -21,7 +21,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def run(job):
     folder, name = job
     p = subprocess.run([sys.executable, "-m", "unittest", name], cwd=folder,
-                       capture_output=True, text=True, timeout=180)
+                       capture_output=True, text=True, timeout=180,
+                       # the same everywhere: they were written on niri
+                       env=dict(os.environ, QWEN_HANDS_DESKTOP="niri"))
     ran = re.search(r"^Ran (\d+) test", p.stderr, re.M)
     skipped = re.search(r"skipped=(\d+)", p.stderr)
     return name, p.returncode, int(ran[1]) if ran else 0, \

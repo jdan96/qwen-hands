@@ -311,6 +311,8 @@ class PopupStateTests(unittest.TestCase):
                   mock.patch.object(q, "noctalia_popup", return_value=False),
                   mock.patch.object(q, "desktop", return_value=types.
                                     SimpleNamespace(name="kde")),
+                  # never the real KWin's effects
+                  mock.patch.object(q, "popup_commands", return_value=[]),
                   mock.patch.dict(os.environ)):
             p.start()
             self.addCleanup(p.stop)
@@ -378,6 +380,7 @@ class DeadKeyTests(unittest.TestCase):
         ctx = {"fake": None, "pointer": pointer, "speed": "instant"}
         desk = mock.Mock()
         desk.name = "kde"
+        desk.focused_window.return_value = None
         desk.type_command.return_value = other
         with mock.patch.object(q, "layout_char_map", return_value=chars), \
                 mock.patch.dict(q._LAYOUT, dead=dead), \
@@ -673,7 +676,7 @@ class LastReview(unittest.TestCase):
         latch = q.StopLatch(ctx, active=lambda: True, on_stop=lambda: None)
         latch.device = "Test mouse"
         with mock.patch.object(q, "log") as log:
-            latch.on_move(500)
+            latch.stop("you moved the mouse")
         self.assertIn("Test mouse", log.call_args[0][0])
         got = q.handle({"id": 1, "method": "tools/call", "params": {
             "name": "look", "arguments": {}}}, ctx)

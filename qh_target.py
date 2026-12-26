@@ -21,9 +21,13 @@ LINE_AFTER_S = 0.8  # a part of a longer label counts only after this
 SKIP_AFTER_S = 0.7  # an optional target is given up this early
 REACT_S = 0.7       # a click may show its effect this late
 STAND_S = 0.08      # a window that changed must stand still this long
+STOOD_S = 0.4       # ...or, while a part of it never rests, the words must
 BIG = 0.04          # share of the window that changes when a page does
 CELL = 16           # changes are compared in squares of this many pixels
 CARET = 4           # so few changed squares are a blinking cursor
+RESTLESS_S = 1.0    # what changes for so long, a video or a game, never rests
+REST_S = 0.5        # ...until it has not changed for this long
+TILE = 8            # it is looked at in tiles of this many squares
 
 Target = collections.namedtuple("Target", "x y box words note")
 # x, y and box (x, y, w, h) in screen pixels
@@ -31,6 +35,11 @@ Target = collections.namedtuple("Target", "x y box words note")
 
 class NotThere(Exception):
     """The words did not appear, or it is not clear which ones are meant."""
+
+
+class Missing(NotThere):
+    """No label in the window in front is these words. (Not: there are
+    several, or none has a field.)"""
 
 
 class NotHere(Exception):
@@ -65,6 +74,54 @@ def changed_cells(a, b):
     return np.bitwise_or.reduceat(across, np.arange(0, h, CELL), axis=0) != 0
 
 
+class Restless:
+    """The parts of the screen that move all the time by themselves: a video,
+    a game, an animated page. To wait until they stand still is to wait for
+    ever, and what moves there is not what an action did."""
+
+    def __init__(self):
+        self.since = self.until = None  # per tile: moving from, seen at
+
+    def see(self, cells, was, now):
+        """Learn from the squares that changed between the pictures taken at
+        `was` and `now`. Reading can take long: what moves in each picture
+        did not rest in between."""
+        import numpy as np
+        if cells is None:
+            return
+        h, w = (-(-n // TILE) for n in cells.shape)
+        full = np.zeros((h * TILE, w * TILE), bool)
+        full[:cells.shape[0], :cells.shape[1]] = cells
+        moved = full.reshape(h, TILE, w, TILE).any(axis=(1, 3))
+        if self.since is None or self.since.shape != moved.shape:
+            self.since = np.full((h, w), np.inf)
+            self.until = np.full((h, w), -np.inf)
+        rested = was - self.until > REST_S
+        self.since[rested] = np.inf
+        # what moves on into the next tile is still the same thing
+        wide = np.pad(self.since, 1, constant_values=np.inf)
+        around = np.min([wide[1 + a:h + 1 + a, 1 + b:w + 1 + b]
+                         for a in (-1, 0, 1) for b in (-1, 0, 1)], axis=0)
+        self.since[moved] = np.minimum(around, now)[moved]
+        self.until[moved] = now
+
+    def mask(self, shape):
+        """2-D bool array of `shape`: the squares in restless tiles."""
+        import numpy as np
+        if self.since is None or self.since.shape != tuple(
+                -(-n // TILE) for n in shape):  # the screen's size changed
+            return np.zeros(shape, bool)
+        tiles = self.until - self.since >= RESTLESS_S
+        return tiles.repeat(TILE, 0).repeat(TILE, 1)[:shape[0], :shape[1]]
+
+
+def _middle_in(cells, box):
+    """Is the middle of a box (picture pixels) in one of these squares?"""
+    y, x = (min(max(int(box[i] + box[i + 2] / 2) // CELL, 0),
+                cells.shape[1 - i] - 1) for i in (1, 0))
+    return bool(cells[y, x])
+
+
 def grown_from(cells, seeds):
     """The changed squares connected to one of the seed squares."""
     got = cells & seeds
@@ -84,7 +141,7 @@ def list_of(pieces, limit=700):
     """The labels in view, for the AI: short ones, in reading order."""
     out, size = [], 0
     for p in pieces:
-        text = p.text.strip()
+        text = qh_text.label_of(p)
         if len(text) < 2 or len(text) > 48 or p.conf < 55 or text in out:
             continue
         size += len(text) + 3
@@ -109,10 +166,13 @@ class Finder:
         self.pieces = []       # what was read last...
         self.read_from = None  # ...from (picture, places)
         self.compared = []     # [(picture, picture, their changed squares)]
+        self.restless = Restless()
+        self.covered = []      # [x, y, w, h] on the screen that grab() blanks
         self.forget()
 
     def forget(self):
         self.before = None    # the screen just before the last action
+        self.blank = []       # ...and what was covered then
         self.acted = 0.0      # when that was
         self.at = None        # where the last click went
         self.last = None      # (plain words, box) of the last click by words
@@ -127,6 +187,7 @@ class Finder:
             self.before = self.read_from[0]  # find() has just looked
         else:
             self.before = self.grab()[0]
+        self.blank = self.covered
         self.at, self.quick, self.acted = at, quick, self.clock()
         self.last, self.old = None, []
         if target is not None:
@@ -143,6 +204,29 @@ class Finder:
         cells = changed_cells(a, b)
         self.compared = self.compared[-2:] + [(a, b, cells)]
         return cells
+
+    def _calm(self, a, b):
+        """_changed, without what moves all the time by itself."""
+        cells = self._changed(a, b)
+        return None if cells is None else \
+            cells & ~self.restless.mask(cells.shape)
+
+    def _blanked(self, full, scale):
+        """2-D bool array: the squares of windows that grab() left blank
+        before the last action, or now. A difference there is not what the
+        action did."""
+        import numpy as np
+        cells = np.zeros([n // CELL for n in full.shape[:2]], bool)
+        for x, y, w, h in self.blank + self.covered:
+            x0, y0, x1, y1 = (max(0, int(v * scale)) // CELL
+                              for v in (x, y, x + w, y + h))
+            cells[y0:y1 + 1, x0:x1 + 1] = True
+        return cells
+
+    def _in_restless(self, full, box):
+        """Does the middle of a box (picture pixels) lie in such a part?"""
+        return _middle_in(self.restless.mask(
+            (full.shape[0] // CELL, full.shape[1] // CELL)), box)
 
     # -- where to look -----------------------------------------------------
 
@@ -230,6 +314,9 @@ class Finder:
         if near:
             anchors = [a for w in near
                        for a in qh_text.find_words(self.pieces, w)]
+            # "Product C", not also what could be a misread "Product C"
+            anchors = [a for a in anchors
+                       if a.rank == max(b.rank for b in anchors)]
             if not anchors:
                 return None, None, "%r is there, but not %r" % (
                     words[0], near[0])
@@ -250,7 +337,7 @@ class Finder:
             for better in ([m for m in found if at and
                             abs(_middle(m.box, scale)[0] - at[0]) < 40 and
                             abs(_middle(m.box, scale)[1] - at[1]) < 12],
-                           self._new_ones(full, found),
+                           self._new_ones(full, found, scale),
                            [m for m in found if not field and
                             qh_text.in_button(full, m.box, scale)]):
                 if len(better) == 1:
@@ -260,22 +347,39 @@ class Finder:
                 return None, None, "%r is there %d times: %s. Say which with "\
                     "near=(words next to it), or use points" % (
                         words[0], total, ", ".join(
-                            "%r at %d,%d" % ((m.piece[:40],) + _middle(
-                                m.box, scale)) for m in found[:6]))
-            note = "%r was there %d times; took %s" % (
-                words[0], total, "the one at %d,%d" % _middle(
-                    found[0].box, scale))
+                            self._beside(m) for m in found[:6]))
+            note = "%r was there %d times; took the one %s" % (
+                words[0], total, self._beside(found[0]))
         m = found[0]
         if m.rank < 3 and note is None:
             note = "%r matched %r" % (words[0], m.piece[:60])
         return m, boxes.get(m), note
 
-    def _new_ones(self, full, found):
+    def _beside(self, m):
+        """Where a match is, in words that near= can use: the closest label
+        on its line, else above it, that is there only once. (Not its place:
+        points are in pixels of the picture the AI has, not of the screen.)"""
+        x, y, w, h = m.box
+        texts = collections.Counter(qh_text.plain(p.text) for p in self.pieces)
+
+        def far(p):
+            gap = max(0, x - p.x - p.w, p.x - x - w)
+            level = min(y + h, p.y + p.h) - max(y, p.y) > 0.4 * min(h, p.h)
+            return gap if level else 1000 * h + gap + 3 * (y - p.y)
+        near = [p for p in self.pieces if p.y < y + h and p.conf > 60 and
+                p.text != m.piece and len(qh_text.plain(p.text)) > 1 and
+                texts[qh_text.plain(p.text)] == 1]
+        return "beside %r" % qh_text.label_of(min(near, key=far))[:40] \
+            if near else "%r" % m.piece[:40]
+
+    def _new_ones(self, full, found, scale):
         """Those that were not there before the last action."""
         if self.before is None or self.before.shape != full.shape:
             return []
-        new = []
+        new, blank = [], self._blanked(full, scale)
         for m in found:
+            if _middle_in(blank, m.box):
+                continue
             x, y, w, h = (int(v) for v in m.box)
             a = full[y:y + h, x:x + w]
             b = self.before[y:y + h, x:x + w]
@@ -288,9 +392,10 @@ class Finder:
         without the button that was clicked: it looks pressed or lit now, and
         that alone is not what the click was for. (None, 1) when there is
         nothing to compare."""
-        cells = self._changed(self.before, full)
+        cells = self._calm(self.before, full)
         if cells is None:
             return None, 1.0
+        cells &= ~self._blanked(full, scale)
         if self.at is not None:
             import numpy as np
             x, y, w, h = self.last[1] if self.last else (
@@ -326,13 +431,17 @@ class Finder:
         if _contrast(full, box) < 0.65 * _contrast(self.before, box):
             return name + " is greyed out"
         now = {qh_text.plain(p.text) for p in self.pieces}
-        if any(qh_text.plain(p.text) not in now for p in self.old):
+        blank = self._blanked(full, scale)
+        old = [p for p in self.old  # letters "read" in a video come and go
+               if not self._in_restless(full, (p.x, p.y, p.w, p.h)) and
+               not _middle_in(blank, (p.x, p.y, p.w, p.h))]
+        if any(qh_text.plain(p.text) not in now for p in old):
             return True
         count, share = self._since_action(full, scale, places)
-        if share >= BIG and not any(
+        if share >= BIG and (old or not self.old) and not any(
                 (full[p.y:p.y + p.h, p.x:p.x + p.w] !=
                  self.before[p.y:p.y + p.h, p.x:p.x + p.w]).any()
-                for p in self.old):
+                for p in old):
             return True  # a picture changed; the page was not just dimmed
         return ("nothing" if count <= CARET else "too little") + \
             " changed after the click on %s, so it was not clicked again " \
@@ -343,7 +452,8 @@ class Finder:
         words were already there before it: they may be about to go."""
         if self.before is None or self.quick or \
                 self.clock() - self.acted >= REACT_S or \
-                self._new_ones(full, [match]) or self._toggled(full, scale):
+                self._new_ones(full, [match], scale) or \
+                self._toggled(full, scale):
             return False
         return self._since_action(full, scale, places)[1] < BIG
 
@@ -373,15 +483,19 @@ class Finder:
         is enough for a field ("E-mail" for "E-mail address"), and any part
         of a line when it only has to be seen. `at`: where it was last time,
         when it is there more than once."""
-        start = self.still = self.clock()
+        # still: since when nothing changed but what never rests; quiet: since
+        # when nothing did; stood: since when the words are where they are
+        start = self.still = quiet = stood = self.clock()
         limit = WAIT_S if wait_s is None else wait_s
         patience = STILL_S if wait_s is None else wait_s
         if optional:
             patience = min(patience, SKIP_AFTER_S)
-        seen, why = None, None
+        seen, why, last = None, None, None
         while not self.stopped():
             full, scale = self.grab()
             now = self.clock()
+            if seen is not None:
+                self.restless.see(self._changed(seen[0], full), seen[2], now)
             m, why, soon = None, None, False
             try:
                 places = self._places(full, scale)
@@ -391,13 +505,20 @@ class Finder:
                 if seen is None:
                     # only a small thing changed since the last action: the
                     # rest of the window stands still
-                    cells = self._changed(self.before, full)
+                    cells = self._calm(self.before, full)
                     if cells is not None and _share(cells, places)[1] < BIG:
                         self.still = now - STAND_S
-                elif seen[1] != places or _share(
-                        self._changed(seen[0], full), places)[0] > CARET:
-                    self.still = now  # more changed than a blinking cursor
-                seen = (full, places)
+                        if _share(self._changed(self.before, full),
+                                  places)[1] < BIG:
+                            quiet = self.still
+                else:  # more changed than a blinking cursor?
+                    if seen[1] != places or _share(
+                            self._calm(seen[0], full), places)[0] > CARET:
+                        self.still = now
+                    if self.still == now or _share(
+                            self._changed(seen[0], full), places)[0] > CARET:
+                        quiet = now
+                seen = (full, places, now)
                 self._read(full, scale, places)
                 if self.stopped():
                     break
@@ -405,6 +526,10 @@ class Finder:
                 m, box, why = self._choose(
                     full, scale, words, near, field, 2 if not late else
                     0 if seen_only else 1 if field else 2, at)
+            if m is None or last is None or last[0] != m.piece or any(
+                    abs(a - b) > 3 for a, b in zip(last[1], m.box)):
+                stood = now
+            last = m and (m.piece, m.box)
             if m is not None:
                 again = True
                 if self.last and self.last[0] == qh_text.plain(m.piece):
@@ -412,22 +537,30 @@ class Finder:
                 if again is not True:
                     why = again
                 elif now - self.still < STAND_S or \
+                        now - quiet < STAND_S and now - stood < STOOD_S or \
                         self._too_early(full, m, scale, places):
                     soon = True
-                elif self._stands(full, box or m.box, scale):
+                elif self._stands(full, box or m.box, scale) or \
+                        now - stood >= STOOD_S and \
+                        self._in_restless(full, m.box):  # words on a video
                     x, y, w, h = (v / scale for v in (box or m.box))
                     return Target(x + w / 2, y + h / 2, (x, y, w, h),
                                   m.piece, why)
                 else:
                     soon = True
+                if soon:
+                    why = "%r is there, but it did not stand still" % m.piece[:60]
             now = self.clock()
-            if now - start >= limit or (
-                    not soon and now - self.still >= patience):
+            # words that are missing may come when a spinner ends
+            if now - start >= limit or not soon and \
+                    now - (self.still if optional else quiet) >= patience:
                 break
             self.nap(0.03 if soon else 0.1)
         if self.stopped() or (optional and not why):
             return None
-        raise NotThere(why or self._missing(words))
+        if why:
+            raise NotThere(why)
+        raise Missing(self._missing(words))
 
     def _stands(self, full, box, scale):
         """True when the words are at the same place in a new picture."""
@@ -447,13 +580,15 @@ class Finder:
             want = qh_text.plain(word)
             for p in self.pieces:
                 got = qh_text.plain(p.text)
-                if p.text not in similar and got and len(got) < 60 and (
+                if qh_text.label_of(p) not in similar and got and len(got) < 60 and (
                         want in got or want[:4] == got[:4] or
                         qh_text.misread(want, got, 2) <= 2):
-                    similar.append(p.text)
+                    similar.append(qh_text.label_of(p))
         text = "%s is not on the screen" % " or ".join(
             "%r" % w for w in words)
-        if similar:
+        if not similar:
+            text += " (if it is further down, scroll first)"
+        else:
             text += " as a whole label; similar: " + ", ".join(
                 "%r" % t[:60] for t in similar[:5])
         seen = list_of(self.pieces)

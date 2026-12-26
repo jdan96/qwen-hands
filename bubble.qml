@@ -17,6 +17,12 @@ QtObject {
     property string stateFile: Qt.application.arguments[Qt.application.arguments.length - 1]
     readonly property real size: parseFloat(Qt.application.arguments[Qt.application.arguments.length - 3]) || 1
     readonly property int under: parseInt(Qt.application.arguments[Qt.application.arguments.length - 2]) || 0  // a bar's height
+    readonly property string on: Qt.application.arguments[Qt.application.arguments.length - 4]  // the AI's screen; "": any
+    readonly property var home: Qt.application.screens.find(s => s.name === on) || Qt.application.screens[0]
+    // a screen came, went or moved: quit, and the server starts it on the right one
+    readonly property string layout: Array.from(Qt.application.screens).map(s => s ? [s.name, s.virtualX, s.virtualY].join() : "").join(";")
+    property string had: ""
+    onLayoutChanged: if (had === "") had = layout; else if (layout !== had) Qt.quit()
     property bool show: false      // the target mark too
     property string beat: ""
     property double heard: Date.now()
@@ -60,6 +66,7 @@ QtObject {
     property Timer bye: Timer { interval: 220; onTriggered: Qt.quit() }
 
     property Window top: Window {
+        screen: app.home; x: app.home.virtualX; y: app.home.virtualY  // without a place Qt picks another
         visible: true
         color: "transparent"
         width: 500 * app.size; height: 60 * app.size
@@ -73,6 +80,7 @@ QtObject {
         Banner { id: banner; scale: app.size; transformOrigin: Item.TopLeft }
     }
     property Window whole: Window {
+        screen: app.home; x: app.home.virtualX; y: app.home.virtualY
         visible: app.show
         color: "transparent"
         flags: Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus

@@ -72,6 +72,6 @@
   <rect class="you" x="16" y="286" width="496" height="124" rx="14"/>
   <text class="yt" x="36" y="314">You stay in charge</text>
   <text class="ys" x="36" y="340">A popup shows while the AI has the mouse and keyboard.</text>
-  <text class="ys" x="36" y="362">Move the mouse or press Esc twice: it stops at once.</text>
+  <text class="ys" x="36" y="362">Press Esc twice: it stops at once.</text>
   <text class="ys" x="36" y="384">Press Enter in the AI app to let it go on.</text>
 </svg>

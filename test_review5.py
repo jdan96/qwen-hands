@@ -2,6 +2,7 @@
 is called off, a dead stop watcher, a focus guard that a second try cannot
 pass, who ended a program, and one AI at a time."""
 
+import math
 import os
 import sys
 import tempfile
@@ -141,6 +142,47 @@ class DragTests(RealInput):
         self.assertEqual(self.device.sent, [(LEFT, 1), (LEFT, 0)])
 
 
+class LoopTests(unittest.TestCase):
+    """Before a long way the pointer shows the user where it is."""
+
+    def go(self, to, start=(500, 500), cursor=None, down=None, s=0.05, **ctx):
+        ctx = dict({"fake": None, "stopped": False,
+                    "screen": types.SimpleNamespace(height=1080)}, **ctx)
+        pointer = q.Pointer(ctx)
+        pointer.x, pointer.y, pointer.down = start + (down,)
+        path = []
+
+        def move(x, y):
+            pointer.x, pointer.y = x, y
+            path.append((x, y))
+        desk = types.SimpleNamespace()
+        if cursor:
+            desk.cursor = lambda: cursor
+        with mock.patch.object(pointer, "move", move), \
+                mock.patch.object(q, "desktop", return_value=desk), \
+                mock.patch.object(q, "record_delay"), \
+                mock.patch.object(q.time, "sleep"):
+            pointer.glide(*to, s)
+        self.assertEqual(path[-1], to)
+        away = [math.dist(p, cursor or start) for p in path[:-1]]
+        away = [a for a in away if a <= 2 * q.LOOP_R + 1]
+        return len(away) > 20 and max(away) > 2 * q.LOOP_R - 2
+
+    def test_before_a_long_way_only(self):
+        self.assertTrue(self.go((900, 500)))
+        self.assertFalse(self.go((600, 500)))
+        self.assertFalse(self.go((900, 500), down="left"))  # not in a drag
+        self.assertFalse(self.go((900, 500), s=0))          # speed instant
+        with mock.patch.object(q, "LOOP", False):
+            self.assertFalse(self.go((900, 500)))
+
+    def test_where_the_user_left_the_pointer(self):
+        self.assertTrue(self.go((900, 500), cursor=[100, 900], user_at=9))
+        self.assertTrue(self.go((900, 500), start=(None, None),
+                                cursor=[100, 900]))
+        self.assertFalse(self.go((900, 500), start=(None, None)))
+
+
 class WatcherTests(RealInput):
     def run_watcher(self, evdev):
         class End(BaseException):
@@ -163,6 +205,25 @@ class WatcherTests(RealInput):
         with mock.patch.object(q.selectors, "DefaultSelector") as selector:
             selector.return_value.select.side_effect = OSError("bad")
             self.assertFalse(self.run_watcher(evdev))
+
+    def test_a_device_that_is_pulled_out_is_dropped(self):
+        """evdev only says so while its events are gone through."""
+        def gone():
+            raise OSError(19, "No such device")
+            yield
+        evdev = mock.MagicMock()
+        evdev.list_devices.side_effect = [["/dev/x"], RuntimeError("the end")]
+        dev = evdev.InputDevice.return_value
+        dev.path = "/dev/x"
+        dev.read.side_effect = gone
+        with mock.patch.object(q.selectors, "DefaultSelector") as selector, \
+                mock.patch.object(q, "WATCHER_RESCAN_S", 0), \
+                mock.patch.object(q, "log") as log:
+            sel = selector.return_value
+            sel.select.side_effect = [[], [(mock.Mock(data=dev), 1)]]
+            self.run_watcher(evdev)
+        sel.unregister.assert_called_once_with(dev)
+        self.assertIn("the end", log.call_args_list[0][0][0])
 
     def test_a_running_tool_ends_when_nobody_watches(self):
         self.ctx["watching"] = False
