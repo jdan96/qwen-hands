@@ -409,14 +409,38 @@ def left_view(ctx):
     return True
 
 
+def with_text(picture, text):
+    """The result of tool_look with `text` before the picture."""
+    if text != "done." and not picture.get("isError"):
+        picture["content"].insert(0, {"type": "text", "text": text})
+    return picture
+
+
+def failed(ctx, result, look_after):
+    """An action that did not find its target: with the screen as it is now,
+    or the model needs another call to see it."""
+    if not look_after or not result.get("isError") or ctx.get("stopped"):
+        return result
+    picture = with_text(tool_look({"small": look_after == "small"}, ctx),
+                        _text_of(result))
+    if picture.get("isError"):
+        return result
+    picture["isError"] = True
+    return picture
+
+
 def finish(ctx, look_after, text, may_skip=True):
     """The end of an acting tool: with look_after, wait for the screen and
     return a picture, or a short text when the screen surely did not change;
     without, return `text`. look_after "small" sends a small picture;
     "changed" sends only the part of the screen that changed; "window"
     zooms to the focused window, and later pictures stay there."""
+    text = with_notes(ctx, text)
     if not look_after:
         return {"content": [{"type": "text", "text": text}]}
+
+    def look(args):
+        return with_text(tool_look(args, ctx), text)
     changed = settle(ctx)
     view = None
     if look_after == "window" and not ctx.get("stopped"):
@@ -427,7 +451,7 @@ def finish(ctx, look_after, text, may_skip=True):
         ctx["_view"] = (view, (focused_window(ctx) or {}).get("id"))
         ctx.pop("_auto_crop", None)
         ctx["_look_rect"] = view
-        return tool_look({}, ctx)
+        return look({})
     if left_view(ctx):
         ctx["map"].refresh_default()
         changed = True  # what the model saw last is not in front any more
@@ -448,14 +472,14 @@ def finish(ctx, look_after, text, may_skip=True):
             if (x1 - x0) * (y1 - y0) <= CHANGED_MAX_SHARE * sw * sh:
                 ctx["_look_rect"] = (x0, y0, x1 - x0, y1 - y0)
                 ctx["_auto_crop"] = True
-                result = tool_look({}, ctx)
+                result = look({})
                 if not result.get("isError"):
                     result["content"][-1]["text"] = (
                         "Only the part that changed is shown; look() shows "
                         "the whole screen. " + result["content"][-1]["text"])
                 return result
-        return tool_look({}, ctx)
-    return tool_look({"small": True} if look_after == "small" else {}, ctx)
+        return look({})
+    return look({"small": True} if look_after == "small" else {})
 
 
 CHANGED_PAD = 48          # screen pixels around the changed tiles
@@ -2916,7 +2940,7 @@ def tool_click(args, ctx):
     if by_words(args):
         words, result = target_by_words(args, ctx)
         if result:
-            return result
+            return failed(ctx, result, look_after)
         element_target = int(words.x), int(words.y)
         if ctx.get("_base"):  # taken before the wait for the words
             settle_begin(ctx)
@@ -2948,7 +2972,7 @@ def tool_click(args, ctx):
         return failure
     note_focus(ctx)  # the click may have focused another window: expected
     if look_after:
-        return finish(ctx, look_after, with_notes(ctx, "done."))
+        return finish(ctx, look_after, "done.")
     where = ("%r" % words.words) if words \
         else ("element \"%s\"" % element) if element is not None \
         else ("mark %d" % mark) if mark is not None \
@@ -3458,7 +3482,7 @@ def tool_type_text(args, ctx):
     if args.get("field") is not None:
         failure = enter_field(args, ctx)
         if failure:
-            return failure
+            return failed(ctx, failure, look_after)
     failure = focus_guard(ctx)
     if failure:
         return failure
@@ -4346,6 +4370,8 @@ def tool_run_actions(args, ctx):
                 i, len(actions), step_text({"tool": action["tool"],
                                             "args": sub}), _text_of(result))
             break
+        if action["tool"] == "open_app":  # its window's id
+            ctx.setdefault("_notes", []).append(_text_of(result).rstrip("."))
         if wait and not last:
             settle(ctx)  # a launcher or menu opens before the next key
         if not last and (wait or by_words(actions[i].get("args") or {},
@@ -4365,14 +4391,10 @@ def tool_run_actions(args, ctx):
     if failure:
         if not by_words(sub, action["tool"]):  # that one has waited
             settle(ctx)
-        picture = tool_look({"small": look_after == "small"}, ctx)
-    else:
-        picture = finish(ctx, look_after, text)
-    if picture.get("content") and picture["content"][0].get("type") == "image":
-        picture["content"].insert(0, {"type": "text", "text": text})
-    if failure:
-        picture["isError"] = True
-    return picture
+        return failed(ctx, err_result(text), look_after)
+    # "did not change" is only about the last action: an earlier one did what
+    # the plan is for when it ends with a wait
+    return finish(ctx, look_after, text, may_skip=len(actions) == 1)
 
 
 RUN_CODE_NAMES = ("grab", "click", "move", "drag", "scroll", "type_text",

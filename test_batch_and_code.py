@@ -1,5 +1,6 @@
 """Tests for run_actions (several actions, one picture) and run_code."""
 
+import os
 import unittest
 
 import qh_sandbox
@@ -266,6 +267,38 @@ class InternalsTests(unittest.TestCase):
             q.settle = old
         self.assertEqual([c["type"] for c in r["content"]], ["text"])
         self.assertIn("did not change", r["content"][0]["text"])
+
+    def test_a_picture_does_not_replace_the_words(self):
+        """open_app's window id and the notes were lost when there was one."""
+        import tempfile
+        import qwen_hands as q
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = q.make_context(os.path.join(tmp, "log"))
+            ctx["_notes"] = ["'Open' was there 2 times"]
+            r = q.finish(ctx, True, "started: kwrite.")
+            self.assertEqual([c["type"] for c in r["content"]],
+                             ["text", "image", "text"])
+            self.assertEqual(r["content"][0]["text"], "started: kwrite. Note: "
+                             "'Open' was there 2 times.")
+            r = q.finish(ctx, True, "done.")
+            self.assertEqual(r["content"][0]["type"], "image")
+
+    def test_a_plan_that_ends_with_a_wait_is_not_called_unchanged(self):
+        """The click's effect was over before the wait began: the model was
+        told "did not change" and had to look again."""
+        import tempfile
+        from unittest import mock
+        import qwen_hands as q
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(q, "settle", return_value=False):
+            ctx = q.make_context(os.path.join(tmp, "log"))
+            click = {"tool": "click", "args": {"points": [[5, 5]]}}
+            wait = {"tool": "wait", "args": {"ms": 1}}
+            for actions, kind in (([click, wait], "image"), ([click], "text")):
+                r = q.tool_run_actions({"actions": actions}, ctx)
+                self.assertIn(kind, [c["type"] for c in r["content"]])
+                self.assertEqual("did not change" in str(r["content"][0].get(
+                    "text")), kind == "text")
 
     def test_niri_watch_follows_focus_and_layout(self):
         import qwen_hands as q

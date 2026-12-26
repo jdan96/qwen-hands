@@ -588,6 +588,18 @@ class ServerTests(unittest.TestCase):
         with open(self.ctx["fake"].path, encoding="utf-8") as f:
             self.assertNotIn('"button"', f.read())
 
+    def test_a_click_that_finds_nothing_shows_the_screen(self):
+        why = q.err_result("'Save' is not on the screen.")
+        with mock.patch.object(q, "target_by_words", return_value=(None, why)):
+            for tool, args in (("click", {"text": "Save"}),
+                               ("type_text", {"field": "Name", "text": "A"})):
+                for look, kinds in ((True, ["text", "image", "text"]),
+                                    (False, ["text"])):
+                    r = q.TOOL_FUNCS[tool](dict(args, look_after=look), self.ctx)
+                    self.assertTrue(r["isError"])
+                    self.assertEqual([c["type"] for c in r["content"]], kinds)
+                    self.assertIn("'Save' is not", r["content"][0]["text"])
+
     def test_words_are_checked_before_anything_runs(self):
         for args in ({"text": ""}, {"text": []}, {"text": 5},
                      {"text": "A", "points": [[1, 1]]},
