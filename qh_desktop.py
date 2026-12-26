@@ -345,8 +345,11 @@ class _FullScreenshot(Backend):
         # the picture has the screen's real pixels: more than x, y at a scale
         screens = [o["logical"] for o in self.outputs().values()] \
             if self.scaled else []
-        s = img.width / float(max(o["x"] + o["width"] for o in screens)) \
+        left = min((o["x"] for o in screens), default=0)
+        top = min((o["y"] for o in screens), default=0)
+        s = img.width / float(max(o["x"] + o["width"] for o in screens) - left) \
             if screens else 1
+        x, y = x - left, y - top
         return ppm_from_image(img.crop(tuple(
             int(round(v * s)) for v in (x, y, x + w, y + h))))
 
@@ -393,9 +396,13 @@ callDBus(QH_DEST, "/qh", "qh.Reply", "Reply", JSON.stringify(out));
 
 KWIN_FOCUS_JS = """
 let found = false;
+const screen = (workspace.screens || []).find(s => s.name === %s);
 for (const w of workspace.windowList()) {
     if (String(w.internalId) === %s) {
         w.minimized = false;
+        // on another screen the AI could not see it
+        if (screen && w.output && w.output.name !== screen.name)
+            workspace.sendClientToScreen(w, screen);
         workspace.activeWindow = w;
         found = true;
     }
@@ -422,8 +429,13 @@ def load_client(helper):
 class KDE(_FullScreenshot):
     """KDE Plasma 6 on Wayland, through capture/qh-kwin: pictures from KWin's
     own screenshot service and windows from small KWin scripts. Without the
-    helper: spectacle for pictures (slow) and no windows."""
+    helper: spectacle for pictures (slow) and no windows.
+
+    The AI uses one screen. KWin counts from the corner of all screens
+    together; everything this class takes and gives counts from the corner of
+    the AI's screen, as niri does, so that screen is always the one at 0,0."""
     name = "kde"
+    _screen = None  # (name, x, y) of the AI's screen; read with each query
 
     def __init__(self, runner=run, helper=None):
         super().__init__(runner)
@@ -443,7 +455,8 @@ class KDE(_FullScreenshot):
     def capture(self, x, y, w, h):
         if self.helper() is not None:
             try:
-                gw, gh, rgb = self._helper.grab(x, y, w, h)
+                ox, oy = self.origin()
+                gw, gh, rgb = self._helper.grab(x + ox, y + oy, w, h)
                 return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
             except Exception:
                 self.scaled = True  # not allowed, or busy: spectacle
@@ -461,8 +474,31 @@ class KDE(_FullScreenshot):
             except Exception as e:
                 raise RuntimeError("KWin script failed: %s" % e)
 
+    @staticmethod
+    def _pick(screens):
+        """The AI's screen: QWEN_HANDS_SCREEN by name (as in `kscreen-doctor
+        -o`), else the one at 0,0, else the leftmost: with screens of
+        different heights side by side there may be none at 0,0."""
+        want = os.environ.get("QWEN_HANDS_SCREEN")
+        s = min(screens, default={"name": None, "x": 0, "y": 0}, key=lambda s: (
+            s["name"] != want, (s["x"], s["y"]) != (0, 0), s["x"], s["y"]))
+        return s["name"], int(s["x"]), int(s["y"])
+
     def _query(self):
-        return json.loads(self._script(KWIN_WINDOWS_JS))
+        """What KWin says, with every place counted from the AI's screen."""
+        data = json.loads(self._script(KWIN_WINDOWS_JS))
+        self._screen = _, ox, oy = self._pick(data["screens"])
+        for box in data["windows"] + data["screens"]:
+            box["x"], box["y"] = box["x"] - ox, box["y"] - oy
+        if data.get("cursor"):
+            data["cursor"] = [data["cursor"][0] - ox, data["cursor"][1] - oy]
+        return data
+
+    def origin(self):
+        """Where KWin has the corner of the AI's screen."""
+        if self._screen is None:
+            self._query()
+        return self._screen[1:]
 
     @staticmethod
     def _num(uuid):
@@ -498,7 +534,9 @@ class KDE(_FullScreenshot):
     def focus(self, wid):
         for w in self.windows():
             if w["id"] == wid:
-                if self._script(KWIN_FOCUS_JS % json.dumps(w["kde_id"])) == "ok":
+                if self._script(KWIN_FOCUS_JS % (
+                        json.dumps(self._screen[0]),
+                        json.dumps(w["kde_id"]))) == "ok":
                     return
         raise RuntimeError("no window %s" % wid)
 

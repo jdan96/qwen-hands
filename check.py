@@ -76,7 +76,9 @@ def main():
     def screen():
         s = q.Screen(None)
         s.ensure()
-        return "%dx%d" % (s.width, s.height)
+        return "%dx%d%s" % (s.width, s.height, "" if len(d.outputs()) < 2 else
+                            ", %s: one of %d, and the only one the AI uses" % (
+                                q.primary_output_name(), len(d.outputs())))
 
     def picture():
         s = q.Screen(None)

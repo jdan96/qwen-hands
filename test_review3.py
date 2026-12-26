@@ -378,6 +378,7 @@ class DeadKeyTests(unittest.TestCase):
         ctx = {"fake": None, "pointer": pointer, "speed": "instant"}
         desk = mock.Mock()
         desk.name = "kde"
+        desk.focused_window.return_value = None
         desk.type_command.return_value = other
         with mock.patch.object(q, "layout_char_map", return_value=chars), \
                 mock.patch.dict(q._LAYOUT, dead=dead), \

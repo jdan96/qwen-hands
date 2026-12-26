@@ -2028,7 +2028,8 @@ def _is_number(value):
 def window_origin(ctx, win):
     if ctx.get("fake") is None and desktop().name == "x11":
         return 0, 0, None  # X11 accessibility boxes are screen pixels already
-    if ctx.get("fake") is None and desktop().name == "macos":
+    if ctx.get("fake") is None and desktop().name in ("macos", "kde") and \
+            win.get("screen_pos"):
         return win["screen_pos"][0], win["screen_pos"][1], None  # never cached
     return _window_origin(ctx, win)
 
@@ -2511,6 +2512,19 @@ def tool_open_app(args, ctx):
         if win:
             text += "; its window is %s %r (%s)." % (
                 win.get("id"), win.get("title") or "", win.get("app_id") or "?")
+            if not fake and _elsewhere(ctx, win):
+                note = (" It is on another screen, where you cannot see or "
+                        "click it: focus(id) brings it here.")
+                # only the program's own new window: another may be the
+                # user's, such as a call that comes in just now
+                if win["id"] not in before[0] and not ctx.get("stopped") and \
+                        _app_has_window(argv, [win]):
+                    try:
+                        desktop().focus(win["id"])  # this brings it here too
+                        note = ""
+                    except (OSError, RuntimeError) as e:
+                        log("could not bring the new window here: %s" % e)
+                text += note
             note_focus(ctx)
         else:
             text += ("; no new window in %g s (it may still be loading: "
@@ -2518,6 +2532,21 @@ def tool_open_app(args, ctx):
     if look_after:
         return finish(ctx, look_after, text, may_skip=False)
     return {"content": [{"type": "text", "text": text}]}
+
+
+def _elsewhere(ctx, win=None):
+    """KDE: the middle of the window (else of the focused one) is not on the
+    AI's screen. False when that is not known."""
+    if desktop().name != "kde":
+        return False
+    win = win or focused_window(ctx) or {}
+    if not win.get("screen_pos"):
+        return False
+    screen = ctx["screen"]
+    screen.ensure()
+    (x, y), (w, h) = win["screen_pos"], win["layout"]["window_size"]
+    return not (0 <= x + w / 2 < screen.width and
+                0 <= y + h / 2 < screen.height)
 
 
 OPEN_APP_WAIT_S = 6.0          # longest wait for a new program's window
@@ -2818,6 +2847,12 @@ def tool_click(args, ctx):
             return err_result(error)
         # element boxes are already screen pixels: click their centre
         # directly, without the picture-to-screen mapping
+        screen = ctx["screen"]
+        screen.ensure()
+        if not (0 <= el["x"] + el["width"] // 2 < screen.width and
+                0 <= el["y"] + el["height"] // 2 < screen.height):
+            return err_result("\"%s\" is not on the screen you see, so nothing "
+                              "was clicked." % element)
         element_target = (el["x"] + el["width"] // 2,
                           el["y"] + el["height"] // 2)
 
@@ -3505,7 +3540,15 @@ def _runs(text, chars):
 def focus_guard(ctx):
     """Refuse to type or press keys when the focused window changed since
     the model's last picture or click (real mode). Inside run_code its own
-    guard does this. Returns an error result, or None."""
+    guard does this. Never into a window on another screen: the model cannot
+    see it, and it may be the user's call or chat. Returns an error result,
+    or None."""
+    if ctx.get("fake") is None and _elsewhere(ctx):
+        return err_result(
+            "the focused window %r is on another screen, where you cannot "
+            "see it, so nothing was typed. Click in your own window first; "
+            "only if this is the one you need, focus(id) brings it here." %
+            (focused_window(ctx) or {}).get("title"))
     seen = ctx.get("_seen_focus")
     if ctx.get("fake") is not None or ctx.get("_in_code") or seen is None:
         return None
@@ -4682,7 +4725,8 @@ def in_window(func):
         if window is not None:
             if isinstance(window, bool) or not isinstance(window, int):
                 return err_result("window must be a window id from windows().")
-            if (focused_window(ctx) or {}).get("id") != window:
+            if (focused_window(ctx) or {}).get("id") != window or \
+                    not ctx.get("fake") and _elsewhere(ctx):
                 result = tool_focus({"id": window, "look_after": False}, ctx)
                 if result.get("isError"):
                     return result
@@ -5642,6 +5686,7 @@ class Popup:
         self.sights = 0
         self.size = 1.0        # larger on a screen with more pixels
         self.missing = False   # it should be up but cannot be shown
+        self.born = 0.0        # when the process was started
         self.path = os.path.join(private_tmp(),
                                  "qwen-hands-popup-%d" % os.getpid())
 
@@ -5696,17 +5741,7 @@ class Popup:
                             "qt6-declarative")
                         return
                     self.view = {"sight": {"n": 0}} if SHOW else {}
-                    self._write()
-                    self.proc = subprocess.Popen(
-                        [qml, "popup", self.path] if desktop().name == "macos"
-                        else [qml, os.path.join(os.path.dirname(os.path.abspath(
-                            __file__)), "bubble.qml"), "--",
-                            str(self.size), str(banner_top()), self.path],
-                        env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
-                                 QT_QPA_PLATFORM="wayland"),
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True)  # it may outlive the server
+                    self._start(qml)
                 elif not on and running and desktop().name != "macos":
                     if self.leaving:
                         return
@@ -5723,6 +5758,21 @@ class Popup:
                     self._end()
             except (OSError, subprocess.TimeoutExpired) as e:
                 log("popup: %s" % e)
+
+    def _start(self, qml):
+        self.born = time.monotonic()
+        self._write()
+        self.proc = subprocess.Popen(
+            [qml, "popup", self.path] if desktop().name == "macos"
+            else [qml, os.path.join(os.path.dirname(os.path.abspath(
+                __file__)), "bubble.qml"), "--",
+                primary_output_name() or "",
+                str(self.size), str(banner_top()), self.path],
+            env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
+                     QT_QPA_PLATFORM="wayland"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True)  # it may outlive the server
 
     def leave(self):
         """The server ends: what is on show stays for its last seconds and
@@ -5817,6 +5867,14 @@ class Popup:
         with self.lock:
             if self.proc is not None and not self.leaving:
                 self.missing = self.proc.poll() is not None
+                # it ends with its screen (a monitor that lost its signal):
+                # up again. One that cannot be shown here: a try now and then
+                if self.missing and \
+                        time.monotonic() - self.born > POPUP_RETRY_S:
+                    qml = self.command()
+                    if qml is not None:
+                        self._start(qml)
+                        self.missing = False
             self._refresh()
 
     def set_mode(self, mode, why=""):
@@ -6152,6 +6210,7 @@ def _cue_idler(ctx):
 
 STOPPED_POPUP_S = 5  # how long the popup says "Stopped"
 DONE_POPUP_S = 3     # and "Done", after the last step
+POPUP_RETRY_S = 3    # a popup that ended by itself is started again after this
 SAME_TASK_S = 180    # a longer silence, and the steps are counted anew
 
 
@@ -6296,7 +6355,7 @@ def start_kwin_helper():
             log("capture/qh-kwin is not built (run install.sh): slow pictures")
             return None
         cap.grab(0, 0, 8, 8)
-        return CaptureAdapter(cap)
+        return CaptureAdapter(cap, desktop().origin)
     except Exception as e:
         log("no fast pictures from KWin (%s), using spectacle. Up to Plasma "
             "6.7 KWin only allows them after install.sh" % e)
@@ -6316,17 +6375,21 @@ class MacCamera:
 
 
 class CaptureAdapter:
-    """Gives the helper's raw RGB frames the PPM shape grim returns."""
+    """Gives the helper's raw RGB frames the PPM shape grim returns. `origin`
+    says where our screen starts, for a helper that counts from the corner of
+    all screens together."""
 
-    def __init__(self, cap):
-        self.cap = cap
+    def __init__(self, cap, origin=lambda: (0, 0)):
+        self.cap, self.origin = cap, origin
 
     def grab_ppm(self, x, y, w, h):
-        gw, gh, rgb = self.cap.grab(x, y, w, h)
+        ox, oy = self.origin()
+        gw, gh, rgb = self.cap.grab(x + ox, y + oy, w, h)
         return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
 
     def wait(self, x, y, w, h, timeout_ms):
-        return self.cap.wait(x, y, w, h, timeout_ms)
+        ox, oy = self.origin()
+        return self.cap.wait(x + ox, y + oy, w, h, timeout_ms)
 
 
 def make_context(fake_path):

@@ -3,7 +3,9 @@ animations, the stop rules, mixed-layout typing, the focus guard, the
 changed-part crop and the sandbox output tail."""
 
 import io
+import json
 import os
+import pathlib
 import sys
 import tempfile
 import time
@@ -350,6 +352,118 @@ class KDETests(unittest.TestCase):
         d = self.kde([["{a}"]])
         self.assertEqual(d.capture(0, 0, 4, 2)[:11], b"P6\n4 2\n255\n")
         self.assertEqual(d.outputs()["DP-1"]["logical"]["width"], 1920)
+
+    def two_screens(self, windows=(), env=None):
+        """Two screens: the left one 40 pixels lower than the main one,
+        which KWin lists first, so that none is at 0,0."""
+        d = self.kde([[]])
+        self.kwin.grabs = []
+        self.kwin.grab = lambda *box: self.kwin.grabs.append(box) or (
+            box[2], box[3], b"\x01" * (box[2] * box[3] * 3))
+        answer = json.dumps({
+            "active": "{b}", "cursor": [100, 140], "screens": [
+                {"name": "DP-1", "x": 1920, "y": 0, "w": 1920, "h": 1080},
+                {"name": "HDMI-A-1", "x": 0, "y": 40, "w": 1920, "h": 1080}],
+            "windows": [{"id": i, "title": i, "pid": 1, "app": "org.x.chat",
+                         "desktop": 1, "x": x, "y": y, "w": 300, "h": 200}
+                        for i, x, y in windows]})
+        self.kwin.script = lambda path: self.kwin.scripts.append(
+            pathlib.Path(path).read_text()) or ("ok" if "sendClientToScreen" in
+                                   self.kwin.scripts[-1] else answer)
+        for patch in (mock.patch.dict(os.environ, {"QWEN_HANDS_SCREEN": env or ""}),
+                      mock.patch.object(q, "desktop", return_value=d)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return d
+
+    def test_it_looks_and_clicks_on_the_same_screen(self):
+        for name, corner in (("HDMI-A-1", (0, 40)), ("DP-1", (1920, 0))):
+            d = self.two_screens(env=name)
+            s = q.Screen(None)
+            s.ensure()
+            cam = q.CaptureAdapter(self.kwin, d.origin)
+            d.capture(5, 6, 4, 2)
+            cam.grab_ppm(5, 6, 4, 2)
+            seen = (corner[0] + 5, corner[1] + 6, 4, 2)
+            self.assertEqual(self.kwin.grabs, [seen, seen])
+            self.assertEqual((s.x + 5, s.y + 6), seen[:2])  # a click there
+            self.assertEqual(s.layout, (3840, 1120))
+            self.assertEqual(q.primary_output_name(), name)
+
+    def test_without_a_name_the_left_screen_is_used(self):
+        for env in (None, "HDMI-A-9"):
+            self.assertEqual(self.two_screens(env=env).origin(), (0, 40))
+
+    def test_windows_count_from_the_screen_in_use(self):
+        d = self.two_screens([("{a}", 10, 60), ("{b}", 1930, 20)])
+        here, there = d.windows()
+        self.assertEqual(here["screen_pos"], [10, 20])
+        self.assertEqual(there["screen_pos"], [1930, -20])
+        self.assertEqual(d.cursor(), [100, 100])
+        ctx = {"screen": q.Screen(None)}
+        self.assertFalse(q._elsewhere(ctx, here))
+        self.assertTrue(q._elsewhere(ctx, there))
+        d.focus(there["id"])  # focus brings it here
+        self.assertIn('s.name === "HDMI-A-1"', self.kwin.scripts[-1])
+
+    def test_open_app_moves_only_a_new_window(self):
+        d = self.two_screens([("{b}", 1930, 20)])
+        win = d.windows()[0]
+        for command, known, moved in (
+                ("chat", set(), 1), ("chat", {win["id"]}, 0),
+                ("kwrite", set(), 0)):  # a call that came in meanwhile
+            ctx = {"fake": None, "screen": q.Screen(None)}
+            with mock.patch.object(q, "real_spawn"), \
+                    mock.patch.object(q, "note_focus"), \
+                    mock.patch.object(q, "_windows_snapshot",
+                                      return_value=(known, None, [])), \
+                    mock.patch.object(q, "_wait_new_window", return_value=win), \
+                    mock.patch.object(d, "focus") as focus:
+                out = q.tool_open_app({"command": command, "look_after": False}, ctx)
+            self.assertEqual(focus.call_count, moved)
+            self.assertEqual("another screen" in out["content"][0]["text"],
+                             not moved)
+
+    def test_open_app_survives_a_window_that_closed_again(self):
+        d = self.two_screens([("{b}", 1930, 20)])
+        for win in (d.windows()[0], {"id": 7}):
+            ctx = {"fake": None, "screen": q.Screen(None)}
+            with mock.patch.object(q, "real_spawn"), \
+                    mock.patch.object(q, "_windows_snapshot",
+                                      return_value=(set(), None, [])), \
+                    mock.patch.object(q, "_wait_new_window", return_value=win), \
+                    mock.patch.object(d, "focus", side_effect=RuntimeError("gone")):
+                out = q.tool_open_app({"command": "chat", "look_after": False}, ctx)
+            self.assertNotIn("isError", out)
+            self.assertIn("started: chat", out["content"][0]["text"])
+
+    def test_nothing_is_typed_or_clicked_on_the_other_screen(self):
+        d = self.two_screens([("{b}", 1930, 20)])  # it has the focus
+        for more in ({}, {"_in_code": True}):
+            ctx = dict({"fake": None, "screen": q.Screen(None), "map": None}, **more)
+            q.note_focus(ctx)  # the model saw its title in a picture
+            self.assertIn("another screen", q.focus_guard(ctx)["content"][0]["text"])
+        el = {"name": "Leave", "x": 2010, "y": 70, "width": 40, "height": 20}
+        with mock.patch.object(q, "find_element", return_value=(el, None)):
+            out = q.tool_click({"element": "Leave"}, ctx)
+        self.assertIn("nothing was clicked", out["content"][0]["text"])
+        d = self.two_screens([("{b}", 30, 60)])
+        self.assertIsNone(q.focus_guard({"fake": None, "screen": q.Screen(None)}))
+
+    def test_a_moved_window_is_found_at_its_new_place(self):
+        ctx = {"fake": None}
+        for x in (10, 700):
+            win = self.two_screens([("{b}", x, 60)]).windows()[0]
+            self.assertEqual(q.window_origin(ctx, win), (x, 20, None))
+
+    def test_a_slow_picture_is_cut_from_the_same_place(self):
+        from PIL import Image
+        d = self.two_screens()
+        whole = Image.new("RGB", (3840, 1120))
+        whole.putpixel((5, 46), (255, 0, 0))
+        self.kwin.grab = mock.Mock(side_effect=RuntimeError("busy"))
+        d.run = lambda argv, **k: whole.save(argv[-1])
+        self.assertEqual(d.capture(5, 6, 1, 1)[-3:], b"\xff\x00\x00")
 
     def test_layouts(self):
         import qh_desktop

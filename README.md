@@ -89,12 +89,12 @@ Every action can return a fresh picture in the same call, so the model doesn't h
 | Desktop | State |
 |---|---|
 | niri | Works. I use it every day |
-| KDE Plasma 6 | New. Pictures, windows and the popup work in a test session; mouse and typing haven't been tried on a real one yet. Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
+| KDE Plasma 6 | New. Pictures, windows and the popup work in a test session; mouse, typing and two monitors work on the one real desktop tried (Plasma 6.8). Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
 | Sway | Pictures, windows and elements work in a test session |
 | Hyprland, X11 | Written, not tried on a real one yet |
 | macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac with macOS 27, the only one tried. A second display and other Spaces haven't been tried |
 
-It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
+It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE you can choose another with `QWEN_HANDS_SCREEN=DP-1` (names: `kscreen-doctor -o`); a window the AI opens or focuses on another screen is moved to that one. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
 
 ## macOS
 

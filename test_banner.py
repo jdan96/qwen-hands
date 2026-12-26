@@ -203,6 +203,19 @@ class LifeTests(Case):
         self.popup.beat()
         self.assertFalse(self.popup.missing)
 
+    def test_it_comes_back_after_its_screen_went_away(self):
+        self.popup.show(True)
+        self.popup.key("a", ["press", "A"])
+        self.proc.poll.return_value = 0
+        self.popup.beat()  # it died at once: it cannot be shown, no hurry
+        self.assertTrue(self.popup.missing)
+        self.assertEqual(q.subprocess.Popen.call_count, 1)
+        self.popup.born -= q.POPUP_RETRY_S + 1
+        self.popup.beat()
+        self.assertFalse(self.popup.missing)
+        self.assertEqual(q.subprocess.Popen.call_count, 2)
+        self.assertEqual(self.state()[1]["steps"], [["press", "A"]])
+
     def lines(self):
         with open(self.popup.path, encoding="utf-8") as f:
             return f.read().split("\n")
