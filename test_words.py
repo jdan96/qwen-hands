@@ -150,6 +150,36 @@ class FinderTests(unittest.TestCase):
             self.grab, lambda: self.window, lambda: self.stopped, self.nap,
             reader=self, clock=lambda: self.now)
 
+    def test_typing_right_after_a_click_is_compared_with_a_new_picture(self):
+        old = self.picture
+        self.f.note(target=self.click("Next"))
+        self.show(("Name", 300, 300))
+        self.f.note(quick=True)
+        self.assertIs(self.f.before, self.picture)
+        self.f.find(["Name"])  # a field is clicked without a note
+        seen = self.picture
+        self.show(("Name", 300, 300), noise=[(300, 340, 90, 10)])
+        self.f.note(quick=True)  # typed into it since: that is close enough
+        self.assertIs(self.f.before, seen)
+        self.assertIsNot(self.f.before, old)
+
+    def test_a_screen_that_comes_back_is_not_read_again(self):
+        first = (("Next", 700, 600), ("Page 1", 200, 100))
+        self.click("Next")
+        other = [(150, 150, 600, 400)]
+        self.show(("Page 2", 200, 100), noise=other)
+        self.click("Page 2")
+        self.show(*first)
+        reads, read = [], self.read
+        self.f.reader = self
+        self.read = lambda rgb, *a: reads.append(rgb.size) or read(rgb, *a)
+        self.click("Next")
+        self.assertEqual(reads, [])
+        # ...but what is new on it is
+        self.show(*first, ("Delete", 400, 300))
+        self.click("Delete")
+        self.assertTrue(reads)
+
     # the screen
     def show(self, *labels, ink=200, noise=()):
         a = np.full((720, 1280, 3), 30, np.uint8)

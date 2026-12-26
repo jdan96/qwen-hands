@@ -2238,6 +2238,8 @@ def _place_by_sides(ctx, win, size):
         before, (picture, _) = picture, screen_picture(ctx)
         if place and qh_target.sides_stand(before, picture, place, w, h):
             ctx["_sides"][key] = now, place, known
+            ctx["_latest"] = (picture, scale, time.monotonic(),
+                              ctx.get("_acts", 0))
             return (int(round(place[0] / scale)), int(round(place[1] / scale)))
         if time.monotonic() > end:
             return None
@@ -2697,8 +2699,16 @@ def finder(ctx):
             screen = ctx["screen"]
             _wait_for_change(ctx, (0, 0, screen.width, screen.height), seconds)
             pause(ctx, 0.02)
+
+        def grab(rect=None):
+            # the picture that just told where the window is will do
+            last = ctx.pop("_latest", None)
+            if rect is None and last and last[3] == ctx.get("_acts", 0) and \
+                    time.monotonic() - last[2] < 0.02:
+                return last[:2]
+            return screen_picture(ctx, rect)
         ctx["_finder"] = qh_target.Finder(
-            lambda rect=None: screen_picture(ctx, rect),
+            grab,
             lambda: front_rect(ctx),
             lambda: bool(ctx.get("stopped")), nap)
     return ctx["_finder"]

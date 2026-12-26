@@ -23,6 +23,8 @@ REACT_S = 0.7       # a click may show its effect this late
 STAND_S = 0.08      # a window that changed must stand still this long
 BIG = 0.04          # share of the window that changes when a page does
 CELL = 16           # changes are compared in squares of this many pixels
+FRESH_S = 0.3          # so old may the picture from before typing be
+VIEWS_KEPT = 8         # screens whose words are remembered (11 MB each)
 CARET = 4           # so few changed squares are a blinking cursor
 
 Target = collections.namedtuple("Target", "x y box words note")
@@ -109,6 +111,8 @@ class Finder:
         self.pieces = []       # what was read last...
         self.read_from = None  # ...from (picture, places)
         self.compared = []     # [(picture, picture, their changed squares)]
+        self.newest, self.looked = None, -1e9  # last picture in find(), when
+        self.views = []        # [(picture, places, pieces)] seen, last first
         self.forget()
 
     def forget(self):
@@ -125,8 +129,12 @@ class Finder:
         likelier target, and tells whether the action did anything."""
         if target is not None and self.read_from:
             self.before = self.read_from[0]  # find() has just looked
+        elif quick and self.clock() - self.looked < FRESH_S:
+            self.before = self.newest  # typing is not compared that closely
         else:
             self.before = self.grab()[0]
+        if not quick:
+            self.looked = -1e9  # what this does is not in that picture
         self.at, self.quick, self.acted = at, quick, self.clock()
         self.last, self.old = None, []
         if target is not None:
@@ -146,11 +154,12 @@ class Finder:
 
     # -- where to look -----------------------------------------------------
 
-    def _places(self, full, scale):
+    def _places(self, full, scale, rect=False):
         """Rectangles (x0, y0, x1, y1) of the picture to read: the window in
         front, and a menu or list that the last click opened beyond it."""
         height, width = full.shape[:2]
-        rect = self.area()
+        if rect is False:
+            rect = self.area()
         if rect is None:
             return [(0, 0, width, height)]
         x0, y0 = int(rect[0] * scale), int(rect[1] * scale)
@@ -177,6 +186,37 @@ class Finder:
                     box[2] > x1 + CELL or box[3] > y1 + CELL:
                 places.append(box)
         return places
+
+    def _known_view(self, full, places):
+        """When a screen seen before comes back, go on from what was read on
+        it then: _read() reads only what is different now, so that a new
+        dialog or a second button is seen as ever. True when it looks just as
+        it did then: it has arrived, and need not be watched to stand still."""
+        if self.read_from and self.read_from[1] == places:
+            cells = self._changed(self.read_from[0], full)
+            if cells is not None and _share(cells, places)[1] < BIG:
+                return False  # still the one that was read last
+        few = full[8::64, 8::64].astype(int)
+        for view in self.views:
+            if view[1] != places or view[0].shape != full.shape or \
+                    (abs(view[0][8::64, 8::64] - few) > 24).any(
+                        axis=2).mean() > 3 * BIG:
+                continue
+            count, share = _share(changed_cells(view[0], full), places)
+            if share < BIG:
+                self.read_from, self.pieces = view[:2], view[2]
+                return count <= CARET
+        return False
+
+    def _keep_view(self):
+        picture, places = self.read_from
+        few = picture[8::64, 8::64].astype(int)
+        # the newest of those that look alike is enough
+        self.views = [(picture, places, self.pieces)] + [
+            v for v in self.views if v[1] != places or
+            v[0].shape != picture.shape or
+            (abs(v[0][8::64, 8::64] - few) > 24).any(axis=2).mean() > BIG
+        ][:VIEWS_KEPT - 1]
 
     def _read(self, full, scale, places):
         """Read the places, or only what changed in them since last time."""
@@ -385,11 +425,15 @@ class Finder:
             patience = min(patience, SKIP_AFTER_S)
         seen, why = None, None
         while not self.stopped():
-            full, scale = self.grab()
-            now = self.clock()
             m, why, soon = None, None, False
             try:
-                places = self._places(full, scale)
+                # first where the window is: it may take pictures until a new
+                # one has come up, and one from before that is worth nothing
+                rect = self.area()
+                full, scale = self.grab()
+                now = self.clock()
+                self.newest, self.looked = full, now
+                places = self._places(full, scale, rect)
             except NotHere as e:
                 seen, why, self.pieces, self.read_from = None, str(e), [], None
             else:
@@ -403,6 +447,8 @@ class Finder:
                         self._changed(seen[0], full), places)[0] > CARET:
                     self.still = now  # more changed than a blinking cursor
                 seen = (full, places)
+                if self._known_view(full, places):
+                    self.still = min(self.still, now - STAND_S)
                 self._read(full, scale, places)
                 if self.stopped():
                     break
@@ -416,10 +462,15 @@ class Finder:
                     again = self._again(full, m, scale, places)
                 if again is not True:
                     why = again
-                elif now - self.still < STAND_S or \
+                elif now - self.still < STAND_S and not (
+                        # typing moves nothing: it is where it was before
+                        self.quick and self.before is not None and
+                        self.before.shape == full.shape and
+                        not self._new_ones(full, [m])) or \
                         self._too_early(full, m, scale, places):
                     soon = True
                 elif self._stands(full, box or m.box, scale):
+                    self._keep_view()
                     x, y, w, h = (v / scale for v in (box or m.box))
                     return Target(x + w / 2, y + h / 2, (x, y, w, h),
                                   m.piece, why)
