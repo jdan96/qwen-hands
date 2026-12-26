@@ -329,6 +329,36 @@ class NothingIntoTheChatTests(Desk):
         self.assertGreater(self.keys("press", keys="Return")[0], 0)
 
 
+class FocusTests(Desk):
+    """A window gets the focus a moment later than asked for."""
+
+    def seen(self, *windows):
+        left = list(windows)
+        return mock.patch.object(
+            q, "focused_window", lambda ctx, fresh=False:
+            left.pop(0) if len(left) > 1 else left[0])
+
+    def test_focus_waits_a_moment(self):
+        self.desk([SHOP], None)
+        for windows, fails in (((None, FILM, dict(SHOP, id=7)), False),
+                               ((None,), True)):
+            with mock.patch.object(q, "real_niri"), self.seen(*windows):
+                r = q.tool_focus({"id": 7, "look_after": False}, self.ctx)
+            self.assertEqual(bool(r.get("isError")), fails, r)
+
+    def test_letters_for_no_window_open_the_launcher(self):
+        self.desk([], None)
+        for windows, said in (((None,), False),   # a field of a widget
+                              ((None, None, None, SHOP), True)):
+            with mock.patch.object(q, "type_uinput"), \
+                    mock.patch.object(q, "layout_char_map",
+                                      return_value={"a": (30, [])}), \
+                    self.seen(*windows):
+                r = q.tool_type_text({"text": "a", "look_after": False},
+                                     self.ctx)
+            self.assertEqual("opened 'shop'" in q._text_of(r), said, r)
+
+
 class LookAtAWindowTests(Desk):
     def test_one_on_the_other_screen(self):
         self.desk([FILM], "film")

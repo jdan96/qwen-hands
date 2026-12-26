@@ -2516,7 +2516,10 @@ def tool_focus(args, ctx):
         return err_result("focus failed (%s); call windows() to list window "
                           "ids." % e)
     if not fake:  # niri accepts an unknown id silently: check it worked
-        now = focused_window(ctx, fresh=True) or {}
+        end = time.monotonic() + 0.6  # behind a launcher that is closing
+        while (now := focused_window(ctx, fresh=True) or {}).get("id") != wid \
+                and time.monotonic() < end:
+            time.sleep(0.05)
         if now.get("id") != wid:
             return err_result("window %d did not get the focus (it may be "
                               "closed); call windows() to list window ids."
@@ -3657,12 +3660,22 @@ def tool_type_text(args, ctx):
         return err_result(str(e))
     if ctx.get("stopped"):
         return err_result(STOP_MESSAGE)
+    if ctx.get("fake") is None and focus.window is None:
+        end = time.monotonic() + 0.3
+        while not (now := focused_window(ctx, fresh=True)) and \
+                time.monotonic() < end:
+            time.sleep(0.05)
+        if now:  # on KDE's desktop the first letter opens the launcher
+            ctx.setdefault("_notes", []).append(
+                "no window had the keyboard, and the letters opened %r. Look "
+                "where they went." % (now.get("title") or now.get("app_id")))
     if "\n" in text:  # in a launcher, say
         ctx["_opening"] = time.monotonic()
     if look_after:
         return finish(ctx, look_after, "done.")
     return {"content": [{"type": "text",
-                         "text": "typed %d character(s)." % len(text)}]}
+                         "text": with_notes(
+                             ctx, "typed %d character(s)." % len(text))}]}
 
 
 def enter_field(args, ctx):
