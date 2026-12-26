@@ -169,7 +169,7 @@ class HandshakeTests(unittest.TestCase):
         self.assertEqual(names, ["look", "windows", "focus", "open_app",
                                  "move", "click", "elements", "drag",
                                  "scroll", "replay", "set_speed", "type_text",
-                                 "press", "run_actions", "run_code"])
+                                 "press", "run_actions", "do", "run_code"])
         for tool in resp["result"]["tools"]:
             self.assertIn("inputSchema", tool)
 

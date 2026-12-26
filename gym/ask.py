@@ -13,30 +13,24 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from office import TASKS
+from series import TASKS, program
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TRIP = ("Book a one-way trip from Madrid to Lisbon for 2 adults with extra "
-        "luggage, a window seat and a vegetarian meal. Name: Ana Costa, "
-        "e-mail ana@example.com. Pay later at the station. Then tell me the "
-        "booking code.", {
-            "adults": 2, "children": 0, "meal": "Vegetarian", "from": "Madrid",
-            "kind": "One way", "to": "Lisbon", "luggage": True, "terms": True,
-            "seat": "Window seat", "name": "Ana Costa",
-            "email": "ana@example.com", "pay": "Pay later at the station"})
-TASKS = dict(TASKS, trip=TRIP)
 
 
 def outcome(task, log):
     """What the program holds at the end."""
     try:
         with open(log, encoding="utf-8") as f:
-            if task != "trip":
+            if program(task) != "trip":
                 return json.load(f)
             done = [json.loads(line) for line in f if '"done"' in line]
         return done[-1]["data"] if len(done) == 1 else {"booked": len(done)}
     except (OSError, ValueError):
         return None
+
+
+PREPARED = None   # {program: file with prepared functions} for the tool do
 
 
 def one(job):
@@ -45,8 +39,8 @@ def one(job):
     folder = os.path.join(out, name)
     os.makedirs(folder)
     log = os.path.join(folder, "log")
-    app = [os.path.join(HERE, "trip.py"), log, "3"] if task == "trip" else \
-        [os.path.join(HERE, "office.py"), task, log]
+    app = [os.path.join(HERE, "trip.py"), log, "3"] if program(task) == "trip" else \
+        [os.path.join(HERE, "office.py"), program(task), log]
     config = os.path.join(folder, "mcp.json")
     with open(config, "w", encoding="utf-8") as f:
         json.dump({"mcpServers": {"qwen-hands": {
@@ -54,7 +48,9 @@ def one(job):
                 "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
                 "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind", folder, folder,
                 "--unshare-net", "--die-with-parent", "--setenv", "QH_REPO",
-                repo, "python3", os.path.join(HERE, "simdesk.py"), "--mcp"] +
+                repo, "--setenv", "QWEN_HANDS_PREPARED",
+                (PREPARED or {}).get(program(task), "/nonexistent"),
+                "python3", os.path.join(HERE, "simdesk.py"), "--mcp"] +
             app}}}, f)
     # not the marks of the terminal and session this was started from
     env = {k: v for k, v in os.environ.items()
@@ -97,6 +93,8 @@ def one(job):
     got, want = outcome(task, log), TASKS[task][1]
     row = {"task": task, "repo": os.path.basename(repo), "model": model,
            "right": got == want, "s": round((last or 0) - (first or 0), 1),
+           "all_s": round((last or now) - start, 1),
+           "out": (result.get("usage") or {}).get("output_tokens"),
            "hands_s": round(hands, 1), "calls": calls, "errors": errors,
            "usd": round(result.get("total_cost_usd") or 0, 4), "n": n,
            "wrong": None if got == want or not got else {

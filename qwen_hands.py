@@ -29,6 +29,7 @@ import time
 
 from PIL import Image, ImageDraw
 
+import qh_prepared
 import qh_target
 
 MAX_SIDE = int(os.environ.get("QWEN_HANDS_MAX_SIDE", "1280"))  # longest side of a picture, in pixels
@@ -4091,6 +4092,33 @@ TOOLS = [
         },
     },
     {
+        "name": "do",
+        "description": "Run prepared functions: a name and the values, "
+                       "instead of writing every step. All calls run in "
+                       "order as one run_actions, so give the whole task at "
+                       "once: calls=[[\"add_contact\", {\"name\": \"Ana\"}], "
+                       "...]. A run_actions entry ({\"tool\": ...}) may stand "
+                       "between them where something differs. They wait for "
+                       "their targets, so no look is needed first. It stops "
+                       "with a picture at the first step that does not fit. "
+                       "save=[{\"name\", \"about\", \"inputs\": [names], "
+                       "\"actions\": [as in run_actions, with {name} where "
+                       "an input goes]}] keeps functions for later; never "
+                       "with a password in them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "calls": {"type": "array", "items": {},
+                          "description": "[\"function\", {input: value}] "
+                                         "for each step of the task."},
+                "save": {"type": "array", "items": {"type": "object"},
+                         "description": "functions to keep; one of the same "
+                                        "name is replaced."},
+                "look_after": LOOK_AFTER_PROP,
+            },
+        },
+    },
+    {
         "name": "run_code",
         "description": "Run a short Python program that looks, decides and "
                        "acts in a loop, for repetitive work (many clicks, "
@@ -4360,6 +4388,36 @@ for _tool in TOOLS:  # clients may ask the user less for tools that only look
         "look", "windows", "elements")}
 
 
+PREPARED_FILE = os.environ.get("QWEN_HANDS_PREPARED") or os.path.join(
+    os.path.expanduser("~"), ".local", "share", "qwen-hands", "prepared.json")
+
+
+def tool_do(args, ctx):
+    """do(calls) runs prepared functions; do(save) keeps them."""
+    calls, new = args.get("calls"), args.get("save")
+    if (calls is None) == (new is None):
+        return err_result("pass calls=[[\"name\", {values}]] to run "
+                          "functions, or save=[...] to keep new ones.")
+    functions = qh_prepared.load(PREPARED_FILE)
+    try:
+        if new is not None:
+            if not isinstance(new, list) or not new:
+                raise ValueError("save must be a list of functions")
+            for function in map(qh_prepared.checked, new):
+                functions[function["name"]] = function
+            if len(functions) > qh_prepared.MAX_FUNCTIONS:
+                raise ValueError("at most %d functions can be kept"
+                                 % qh_prepared.MAX_FUNCTIONS)
+            qh_prepared.save(PREPARED_FILE, functions)
+            return {"content": [{"type": "text", "text": "Kept:\n" +
+                                 qh_prepared.described(functions)}]}
+        actions = qh_prepared.expand(calls, functions)
+    except (ValueError, OSError) as e:
+        return err_result("%s; nothing ran." % e)
+    return tool_run_actions({"actions": actions, "look_after": args.get(
+        "look_after", True)}, ctx)
+
+
 def list_skills():
     """[(name, first comment line)] of the saved run_code skills."""
     import re
@@ -4409,6 +4467,10 @@ def tools_for_list():
             tool = dict(tool)
             tool["description"] += "\nSaved: %s." % (
                 ", ".join(list_replays()) or "nothing yet")
+        elif tool["name"] == "do":
+            tool = dict(tool)
+            tool["description"] += "\nPrepared:\n%s" % (qh_prepared.described(
+                qh_prepared.load(PREPARED_FILE)) or "nothing yet")
         tools.append(tool)
     return tools
 
@@ -5190,6 +5252,7 @@ TOOL_FUNCS = {
     "type_text": in_window(tool_type_text),
     "press": in_window(tool_press),
     "run_actions": tool_run_actions,
+    "do": tool_do,
     "run_code": tool_run_code,
 }
 for _name in set(RECORDED) & set(TOOL_FUNCS):  # not wait: run_actions' own
@@ -5588,7 +5651,8 @@ def watch_words(ctx, latch, pipe):
 
 CUE_IDLE_S = float(os.environ.get("QWEN_HANDS_CUE_IDLE", "30"))  # stays up through reasoning; hides this long after the last action
 ACTING_TOOLS = {"move", "click", "drag", "scroll", "type_text", "press",
-                "open_app", "focus", "run_actions", "run_code", "replay"}
+                "open_app", "focus", "run_actions", "do", "run_code",
+                "replay"}
 _cue = {"state": None, "last": 0.0, "running": 0, "thread": None,
         "lock": threading.Lock()}
 
@@ -6498,7 +6562,7 @@ def handle(msg, ctx):
             if acting:
                 cue_action(ctx, True)
                 cue_key(ctx, name, arguments)
-                if name not in ("run_actions", "run_code", "move",
+                if name not in ("run_actions", "do", "run_code", "move",
                                 "replay") and \
                         look_after_arg(arguments):
                     settle_begin(ctx)  # so settle() knows what "no change" is
