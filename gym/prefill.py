@@ -73,7 +73,17 @@ def history(folder):
                         c.get("text", "[picture]") for c in got or ())
                     out.append("ANSWER%s %s" % (
                         " (error)" if b.get("is_error") else "", text[:600]))
-    return "\n".join(out)
+    try:
+        with open(os.path.join(folder, "words.jsonl"), encoding="utf-8") as f:
+            views = [json.loads(line) for line in f]
+    except OSError:
+        return "\n".join(out)
+    # a view that a later look only shows more of is not told twice
+    views = [v for i, v in enumerate(views) if not any(
+        set(v) < set(w) for w in views[:i] + views[i + 1:])]
+    return "\n".join(out + ["", "THE WORDS ON EACH SCREEN SEEN, top to "
+                             "bottom (labels are exact; a list may be cut):"] +
+                     ["- " + " | ".join(v) for v in views])
 
 
 def draft(program, base, model, folder, rules=RULES):
@@ -137,7 +147,7 @@ def one(job):
             subprocess.TimeoutExpired) as e:
         print("%s: no draft: %r" % (program, e), flush=True)
         return
-    for n in sorted(plans, key=int):
+    for n in sorted((k for k in plans if k.isdigit()), key=int):
         right, s, note = run(program, int(n), plans[n], folder)
         row = {"task": program + n, "right": right, "run_s": round(s, 1),
                "draft_s": round(took, 1), "drafts": len(plans),

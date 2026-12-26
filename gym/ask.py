@@ -30,6 +30,7 @@ def outcome(task, log):
         return None
 
 
+KEEP_WORDS = False  # write down what each view says (words.jsonl)
 PREPARED = None   # {program: file with prepared functions} for the tool do
 
 
@@ -41,6 +42,7 @@ def one(job):
     log = os.path.join(folder, "log")
     app = [os.path.join(HERE, "trip.py"), log, "3"] if program(task) == "trip" else \
         [os.path.join(HERE, "office.py"), program(task), log]
+    a_book = KEEP_WORDS
     config = os.path.join(folder, "mcp.json")
     with open(config, "w", encoding="utf-8") as f:
         json.dump({"mcpServers": {"qwen-hands": {
@@ -50,7 +52,9 @@ def one(job):
                 "--unshare-net", "--die-with-parent", "--setenv", "QH_REPO",
                 repo, "--setenv", "QWEN_HANDS_PREPARED",
                 (PREPARED or {}).get(program(task), "/nonexistent"),
-                "python3", os.path.join(HERE, "simdesk.py"), "--mcp"] +
+                "--setenv", "SIM_WORDS", os.path.join(folder, "words.jsonl")
+                if a_book else "", "python3",
+                os.path.join(HERE, "simdesk.py"), "--mcp"] +
             app}}}, f)
     # not the marks of the terminal and session this was started from
     env = {k: v for k, v in os.environ.items()
@@ -117,7 +121,11 @@ def main():
     a.add_argument("-r", action="append")
     a.add_argument("-n", type=int, default=1)
     a.add_argument("-j", type=int, default=4)
+    a.add_argument("--words", action="store_true",
+                   help="keep the words of every view, for prefill.py")
     a = a.parse_args()
+    global KEEP_WORDS
+    KEEP_WORDS = a.words
     os.makedirs(a.out, exist_ok=True)
     first = len(os.listdir(a.out))
     jobs = [(os.path.abspath(a.out), m, a.e, os.path.abspath(

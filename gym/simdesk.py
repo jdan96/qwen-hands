@@ -524,8 +524,27 @@ def call(q, ctx, tool, args):
         bool(r.get("isError")), took
 
 
+def keep_words(q, path):
+    """Write down the words of every view the finder reads: what a book of
+    views would know after this run."""
+    seen, read = set(), q.qh_target.Finder._read
+
+    def keeping(self, full, scale, places):
+        read(self, full, scale, places)
+        words = [p.text for p in sorted(self.pieces, key=lambda p: (
+            p.y // 12, p.x)) if p.conf > 60 and len(p.text) > 1]
+        if words and tuple(words) not in seen:
+            seen.add(tuple(words))
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(words, ensure_ascii=False) + "\n")
+    q.qh_target.Finder._read = keeping
+
+
 def serve(q, ctx, inp, out):
     """MCP on stdin and stdout, as main() does it."""
+    words = os.environ.get("SIM_WORDS")   # a file: keep what every view says
+    if words:
+        keep_words(q, words)
     out_q, lock = queue.Queue(), threading.Lock()
     threading.Thread(target=q._reader, args=(ctx, out_q, lock),
                      daemon=True).start()
@@ -535,6 +554,13 @@ def serve(q, ctx, inp, out):
             return
         if item[0] != "parse_error":
             resp = q.run_message(item[1], ctx)
+            if words and item[1].get("method") == "tools/call":
+                try:
+                    f = q.finder(ctx)
+                    full, scale = f.grab()
+                    f._read(full, scale, f._places(full, scale))
+                except Exception as e:
+                    q.log("words: %r" % e)
             if resp is not None:
                 q.send(resp, lock)
 
