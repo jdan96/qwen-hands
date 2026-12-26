@@ -3708,7 +3708,8 @@ def focus_guard(ctx):
     if ctx.get("fake") is None and _elsewhere(ctx):
         return err_result(
             "the focused window %r is on another screen, where you cannot "
-            "see it, so nothing was typed. Click in your own window first; "
+            "see it, so nothing was typed. Click in your own window, or on "
+            "the desktop, first; "
             "only if this is the one you need, focus(id) brings it here." %
             (focused_window(ctx) or {}).get("title"))
     seen = ctx.get("_seen_focus")
