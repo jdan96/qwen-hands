@@ -4255,13 +4255,17 @@ TOOLS = [
                        "you go on from there. Points refer to the picture "
                        "you have now: use them only for what is in it. "
                        "Stops at the first action that fails and says which. "
-                       "Between actions it waits for the screen only where "
-                       "needed (after a click, open_app, focus, Return or a "
-                       "key combo, or when the kind of action changes); add "
-                       "\"settle\": true or false to an action to choose. "
+                       "No waits are needed after a click or a key, nor at "
+                       "the end: it waits for the screen by itself (after a "
+                       "click, open_app, focus, Return or a "
+                       "key combo, or when the kind of action changes; add "
+                       "\"settle\": true or false to an action to choose). "
+                       "Only for what comes later than half a second, such "
+                       "as a reply, add a step: "
                        "{\"tool\": \"wait\", \"args\": {\"text\": \"Saved\"}} "
-                       "waits for words, {\"ms\": 2000, \"until_change\": "
-                       "true} for a change, {\"ms\": 500} for a time.",
+                       "waits for words, {\"ms\": 5000, \"until_change\": "
+                       "true} for one more change after the click's own, "
+                       "{\"ms\": 500} always takes the whole time.",
         "inputSchema": {
             "type": "object",
             "properties": {
