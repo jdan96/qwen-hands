@@ -2525,6 +2525,7 @@ def tool_focus(args, ctx):
     # are stale, so the next elements()/click(mark=N) recomputes them
     ctx.pop("win_origins", None)
     note_focus(ctx)
+    ctx["_opening"] = time.monotonic()  # what comes next is meant for it
     if look_after:
         return finish(ctx, look_after, "done.", may_skip=False)
     return {"content": [{"type": "text", "text": "focused window %d" % wid}]}
@@ -2559,6 +2560,7 @@ def tool_open_app(args, ctx):
         return err_result("could not start the program (%s); check the "
                           "command and try again." % e)
     text = "started: %s" % command
+    ctx["_opening"] = time.monotonic()  # see desktop_counts
     if before is not None:
         # already open: a single-instance app may only raise its window
         wait_s = OPEN_APP_WAIT_RUNNING_S if _app_has_window(argv, before[2]) \
@@ -2725,18 +2727,67 @@ def without_banner(ctx, a, x, y, scale):
     return a
 
 
+def is_chat(ctx, win):
+    """Is it a window of the AI app, or the terminal, this server runs in?"""
+    return ctx.get("fake") is None and bool(win.get("pid")) and \
+        win["pid"] in ctx.setdefault("_ours", parent_pids())
+
+
+def desktop_counts(ctx):
+    """May words on the desktop itself be meant, though a window has the
+    focus? Only KDE says which windows cover it. Not for a field: the text
+    could go to the window. Nor while the plan is in an app, or one was opened
+    just now, or may have been: it means the words of that one."""
+    return ctx.get("fake") is None and desktop().name == "kde" and \
+        not ctx.get("_field") and not ctx.get("_words_app") and \
+        time.monotonic() - ctx.get("_opening", -99) > qh_target.WAIT_S
+
+
+def bare_desktop(ctx, win, why):
+    """The window in front is not one to look in. A widget on the desktop has
+    no window to focus: look for the words there. None = the whole screen,
+    without the windows in ctx["_covered"]; or NotHere(why)."""
+    if not desktop_counts(ctx):
+        raise qh_target.NotHere(why)
+    ctx["_covered"] = [w["covers"] for w in json.loads(
+        real_niri("msg", "-j", "windows")) if w.get("covers")]
+    ctx["_front"] = win.get("id"), None
+    return None
+
+
+def without_windows(ctx, picture, rect):
+    """The picture with the windows of bare_desktop() blank."""
+    a, scale = picture
+    if ctx.get("_covered"):
+        a = a.copy()
+        left, top = rect[:2] if rect else (0, 0)
+        for x, y, w, h in ctx["_covered"]:
+            x0, y0, x1, y1 = (max(0, int(v * scale)) for v in (
+                x - left, y - top, x - left + w, y - top + h))
+            a[y0:y1, x0:x1] = 0
+    return a, scale
+
+
+CHAT_IN_FRONT = "the window in front is the one the user chats with you in: " \
+    "open or focus the app"  # it shows the words of the plan itself
+FRONT_ELSEWHERE = "the window in front is on another screen: open or focus " \
+    "the app"
+
+
 def front_rect(ctx):
     """Screen rectangle of the window in front, where words are looked for;
     None = the whole screen (a launcher has the keyboard, or the place of the
-    window is not known)."""
+    window is not known), or the desktop: see bare_desktop."""
+    ctx["_covered"] = None
     win = focused_window(ctx)
     if not win:
         return None
-    if ctx.get("fake") is None and win.get("pid") and \
-            win["pid"] in ctx.setdefault("_ours", parent_pids()):
-        # the chat shows the words of the plan itself
-        raise qh_target.NotHere("the window in front is the one the user "
-                                "chats with you in: open or focus the app")
+    if is_chat(ctx, win):
+        return bare_desktop(ctx, win, CHAT_IN_FRONT)
+    if ctx.get("fake") is None and _elsewhere(ctx, win):
+        return bare_desktop(ctx, win, FRONT_ELSEWHERE)
+    if ctx.get("_beside"):
+        return bare_desktop(ctx, win, "")
     app, was = (win.get("pid"), win.get("app_id")), ctx.get("_words_app")
     if was and app[0] != was[0] and app[1] != was[1] and \
             "portal" not in str(app[1]).lower():
@@ -2759,11 +2810,27 @@ def finder(ctx):
             screen = ctx["screen"]
             _wait_for_change(ctx, (0, 0, screen.width, screen.height), seconds)
             pause(ctx, 0.02)
+
+        def grab(rect=None):
+            if not rect:  # first: it says which windows to leave out
+                try:
+                    ctx["_area"] = front_rect(ctx)
+                except Exception as e:  # NotHere, or no answer: for area()
+                    ctx["_area"] = e
+                ctx["_finder"].covered = ctx["_covered"] or []
+            return without_windows(ctx, screen_picture(ctx, rect), rect)
+
+        def area():
+            if isinstance(ctx["_area"], Exception):
+                raise ctx["_area"]
+            return ctx["_area"]
         ctx["_finder"] = qh_target.Finder(
-            lambda rect=None: screen_picture(ctx, rect),
-            lambda: front_rect(ctx),
-            lambda: bool(ctx.get("stopped")), nap)
+            grab, area, lambda: bool(ctx.get("stopped")), nap)
     return ctx["_finder"]
+
+
+DESKTOP_WAIT_S = 0.5  # for words beside the window in front: all has been
+                      # still for long by then
 
 
 def by_words(args, tool="click"):
@@ -2796,10 +2863,33 @@ def target_by_words(args, ctx, words="text", seen_only=False):
     if seen_only:  # waiting for another app's words: the plan expects it
         ctx.pop("_words_app", None)
     ctx.pop("_front", None)
+    ctx["_field"] = field
+
+    def find(wait_s):
+        return finder(ctx).find(wanted, near, field, optional=optional,
+                                wait_s=wait_s, seen_only=seen_only)
     try:
-        found = finder(ctx).find(wanted, near, field, optional=optional,
-                                 wait_s=None if wait_ms is None
-                                 else wait_ms / 1000.0, seen_only=seen_only)
+        try:
+            found = find(None if wait_ms is None else wait_ms / 1000.0)
+        except qh_target.Missing as e:
+            if ctx.get("_covered"):
+                win = focused_window(ctx) or {}
+                return None, err_result("%s. Only the desktop was searched: %s."
+                                        % (e, CHAT_IN_FRONT if is_chat(ctx, win)
+                                           else FRONT_ELSEWHERE))
+            if not ctx.get("_front") or not desktop_counts(ctx):
+                raise
+            ctx["_beside"] = True  # it is not in the window in front
+            try:
+                found = find(DESKTOP_WAIT_S)
+            except qh_target.NotThere:
+                raise e
+            finally:
+                ctx.pop("_beside")
+            if found:
+                ctx.setdefault("_notes", []).append(
+                    "%r is on the desktop, not in the window in front"
+                    % wanted[0])
     except qh_target.NotThere as e:
         return None, err_result("%s." % e)
     except (OSError, RuntimeError, ValueError,
@@ -2993,6 +3083,8 @@ def tool_click(args, ctx):
     if failure:
         return failure
     note_focus(ctx)  # the click may have focused another window: expected
+    if not words:  # or it opens one, from a task bar: see desktop_counts
+        ctx["_opening"] = time.monotonic()
     if look_after:
         return finish(ctx, look_after, "done.")
     where = ("%r" % words.words) if words \
@@ -3552,6 +3644,8 @@ def tool_type_text(args, ctx):
         return err_result(str(e))
     if ctx.get("stopped"):
         return err_result(STOP_MESSAGE)
+    if "\n" in text:  # in a launcher, say
+        ctx["_opening"] = time.monotonic()
     if look_after:
         return finish(ctx, look_after, "done.")
     return {"content": [{"type": "text",
@@ -3701,6 +3795,8 @@ def tool_press(args, ctx):
             codes[-1] = spot[0]  # e.g. ctrl+z on an AZERTY layout
     if key.lower() in ("return", "enter", "kp_enter"):
         ctx["_nav"] = True  # Return may load a page: settle waits for it
+    if opens_another("press", args):
+        ctx["_opening"] = time.monotonic()
     if ctx.get("fake") is None and all(codes) and \
             os.environ.get("QWEN_HANDS_KEYS", "uinput") != "wtype":
         pointer = ctx["pointer"]
@@ -5169,10 +5265,10 @@ def replay_step(ctx, step):
         return _text_of(result) if result.get("isError") else None
     places = None
     if step.get("words"):  # by its label, wherever that is now
-        ctx.pop("_front", None)
+        ctx["_field"] = bool(step.get("is_field"))  # see desktop_counts
         try:
             found = finder(ctx).find(
-                [step["words"]], field=bool(step.get("is_field")),
+                [step["words"]], field=ctx["_field"],
                 at=(step["spots"][0]["x"], step["spots"][0]["y"]))
         except qh_target.NotThere as e:
             return "%s" % e

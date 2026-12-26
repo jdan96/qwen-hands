@@ -1,0 +1,211 @@
+"""Words on the desktop itself (KDE's widgets), with a window in front that is
+not the place to look in: the chat, one on another screen, or one beside them.
+The server's real-mode code on a pretend KWin with two screens."""
+
+import json
+import os
+import time
+import types
+import unittest
+from unittest import mock
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+import qh_desktop
+import qwen_hands as q
+from test_words import piece
+
+CHAT, APP = 1, 2  # the programs
+
+
+def window(name, pid, x, y, w, h, bar=0, shown=True):
+    """`bar`: so tall a title bar is above it."""
+    return {"id": name, "title": name, "app": "org.example." + name,
+            "pid": pid, "desktop": 1, "x": x, "y": y, "w": w, "h": h,
+            "shown": shown, "frame": [x, y - bar, w, h + bar]}
+
+
+CHAT_AWAY = window("chat", CHAT, 2000, 50, 900, 900)
+CHAT_HERE = window("chat", CHAT, 0, 30, 900, 1050, bar=30)
+FILM = window("film", APP, 1920, 0, 1920, 1080)
+SHOP = window("shop", APP, 1000, 500, 800, 500)
+
+
+@unittest.skipIf(np is None, "needs numpy")
+class Desk(unittest.TestCase):
+    """Two screens; the AI's is the left one. Words are drawn as marks, and
+    the pretend reader reads them."""
+
+    def desk(self, windows, active, *labels):
+        """labels: (words, x, y)"""
+        self.windows, self.active = list(windows), active
+        self.names = [text for text, _, _ in labels]
+        a = np.full((1080, 1920, 3), 60, np.uint8)
+        for n, (text, x, y) in enumerate(labels):
+            a[y:y + 14:2, x:x + 8 * len(text)] = 230
+            a[y, x] = (1, n, 77)
+        self.picture = a
+        kde = qh_desktop.KDE(runner=lambda argv, **k: "", helper=self)
+        for name, value in (
+                ("desktop", lambda: kde),
+                ("parent_pids", lambda: {CHAT}),
+                ("cue", mock.Mock()), ("cue_key", mock.Mock()),
+                ("show_found", mock.Mock()),
+                ("_wait_for_change", lambda ctx, rect, s: time.sleep(s)),
+                ("capture", lambda ctx, x, y, w, h, side=None:
+                 kde.capture(x, y, w, h))):
+            patch = mock.patch.object(q, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.dict(os.environ, {"QWEN_HANDS_SCREEN": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.ctx = {"fake": None, "screen": q.Screen(None), "speed": "instant",
+                    "pointer": mock.Mock()}
+        self.ctx["map"] = q.Map(self.ctx["screen"], None)
+        q.finder(self.ctx).reader = self
+
+    # KWin
+    def script(self, path):
+        return json.dumps({
+            "active": self.active, "cursor": [5, 5], "windows": self.windows,
+            "screens": [{"name": "A", "x": 0, "y": 0, "w": 1920, "h": 1080},
+                        {"name": "B", "x": 1920, "y": 0, "w": 1920, "h": 1080}]})
+
+    def grab(self, x, y, w, h):
+        return w, h, self.picture[y:y + h, x:x + w].tobytes()
+
+    # the text reader
+    def read(self, rgb, scale=1.0, stop=None):
+        ys, xs = np.nonzero((rgb[..., 0] == 1) & (rgb[..., 2] == 77))
+        return [piece(self.names[rgb[y, x, 1]], int(x), int(y))
+                for y, x in zip(ys, xs)]
+
+    def find(self, text, **more):
+        """(x of what was found or None, why not)."""
+        found, error = q.target_by_words(
+            dict({"text": text, "wait_ms": 300}, **more), self.ctx)
+        return found and found.x, q._text_of(error) if error else ""
+
+
+class DesktopWordsTests(Desk):
+    def test_the_focus_is_on_the_other_screen(self):
+        for windows, active in (([CHAT_AWAY], "chat"), ([FILM], "film")):
+            self.desk(windows, active, ("Rain", 1200, 300))
+            x, why = self.find("Rain")
+            self.assertTrue(x, why)
+
+    def test_the_chat_beside_it_shows_the_same_words(self):
+        self.desk([CHAT_HERE], "chat", ("Rain", 1200, 300), ("Rain", 100, 300))
+        self.assertGreater(self.find("Rain")[0] or 0, 1190)
+        self.desk([CHAT_HERE], "chat", ("Rain", 100, 300), ("Wind", 100, 8))
+        for word in ("Rain", "Wind"):  # "Wind" is in its title bar
+            x, why = self.find(word)
+            self.assertIsNone(x)
+            self.assertIn("chats with you", why)
+
+    def test_the_words_of_a_window_still_need_its_focus(self):
+        for front, say in ((CHAT_AWAY, "chats with you"),
+                           (FILM, "on another screen")):
+            self.desk([SHOP, front], front["id"], ("Pay", 1100, 600))
+            x, why = self.find("Pay")
+            self.assertIsNone(x)
+            self.assertIn("Only the desktop was searched", why)
+            self.assertIn(say, why)
+
+    def test_a_window_that_does_not_show_covers_nothing(self):
+        self.desk([dict(SHOP, shown=False), FILM], "film", ("Pay", 1100, 600))
+        self.assertTrue(self.find("Pay")[0])
+
+    def test_beside_the_window_in_front(self):
+        self.desk([SHOP], "shop", ("Rain", 200, 300), ("Pay", 1100, 600))
+        self.assertLess(self.find("Rain")[0], 400)
+        self.assertIn("on the desktop", self.ctx["_notes"][0])
+        self.assertGreater(self.find("Pay")[0], 1000)  # as ever
+        self.assertEqual(len(self.ctx["_notes"]), 1)
+
+    def test_the_window_in_front_comes_first(self):
+        self.desk([SHOP], "shop", ("Pay", 200, 300), ("Pay", 1100, 600))
+        self.assertGreater(self.find("Pay")[0], 1000)
+        # it is there, but not clear which: no reason to look elsewhere
+        self.desk([SHOP], "shop", ("Pay", 200, 300), ("Pay", 1100, 600),
+                  ("Pay", 1100, 700))
+        self.assertIn("2 times", self.find("Pay")[1])
+
+    def test_not_while_the_plan_is_in_an_app_or_one_opens(self):
+        for windows, front in (([CHAT_AWAY], "chat"), ([SHOP], "shop")):
+            for state in ({"_opening": time.monotonic()},
+                          {"_words_app": (APP, "org.example.shop")}):
+                self.desk(windows, front, ("Save", 200, 300))
+                self.ctx.update(state)
+                self.assertIsNone(self.find("Save")[0], (front, state))
+
+    def test_not_after_a_click_that_may_open_an_app(self):
+        """On a task bar, say: an icon on the desktop can have the name that
+        is meant in the app."""
+        self.desk([CHAT_AWAY], "chat", ("Music", 200, 300))
+        r = q.tool_click({"points": [[5, 700]], "look_after": False}, self.ctx)
+        self.assertIn("clicked", q._text_of(r))
+        self.assertIsNone(self.find("Music")[0])
+
+    def test_no_field(self):
+        """If the click did not take the keyboard, the text would go to the
+        window in front, in place of what that has."""
+        for windows, front in (([CHAT_AWAY], "chat"), ([SHOP], "shop")):
+            self.desk(windows, front, ("City", 200, 300))
+            found, error = q.target_by_words({"field": "City",
+                                              "wait_ms": 200}, self.ctx)
+            self.assertIsNone(found)
+            self.assertNotIn("no field", q._text_of(error))
+            step = {"tool": "click", "args": {}, "words": "City",
+                    "is_field": True, "spots": [{"x": 200, "y": 300}]}
+            self.ctx["_field"] = False  # from the call before
+            with mock.patch.object(q, "wait_for_app", return_value=None), \
+                    mock.patch.object(q.qh_target, "WAIT_S", 0.2):
+                self.assertNotIn("no field", q.replay_step(self.ctx, step))
+
+    def test_other_desktops_do_as_before(self):
+        self.desk([CHAT_HERE], "chat", ("Rain", 1200, 300))
+        with mock.patch.object(q, "desktop", return_value=types.SimpleNamespace(
+                name="sway")), self.assertRaisesRegex(
+                    q.qh_target.NotHere, "chats with you"):
+            q.bare_desktop(self.ctx, {"id": 1}, q.CHAT_IN_FRONT)
+
+
+class NextWordsTests(Desk):
+    """After a click on a widget the desktop has the focus (or nothing has):
+    the shop is no longer left out of the picture. That is not what the click
+    did."""
+
+    def clicks(self, *words):
+        """(the places of the clicks, the answer) of a plan."""
+        at = []
+        self.ctx["pointer"].glide.side_effect = lambda x, y, s: at.append(x)
+        self.ctx["pointer"].press.side_effect = lambda *_: setattr(
+            self, "active", self.after)
+        r = q.tool_run_actions({"look_after": False, "actions": [
+            {"tool": "click", "args": {"text": w, "wait_ms": 1500}}
+            for w in words]}, self.ctx)
+        return at, q._text_of(r)
+
+    def test_a_window_is_not_new(self):
+        for self.after in ("desk", None):
+            self.desk([CHAT_AWAY, SHOP], "chat", ("Rain", 200, 300),
+                      ("Open", 200, 400), ("Open", 1100, 600))
+            at, text = self.clicks("Rain", "Open")
+            self.assertEqual(len(at), 1)  # it clicked in the shop
+            self.assertIn("'Open' is there 2 times", text)
+
+    def test_nor_a_reason_to_click_again(self):
+        for self.after in ("desk", None):
+            self.desk([CHAT_AWAY, SHOP], "chat", ("Next", 200, 300),
+                      ("Day 1", 200, 200), ("Pay", 1100, 600))
+            at, text = self.clicks("Next", "Next")
+            self.assertEqual(len(at), 1)
+            self.assertIn("nothing changed after the click", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

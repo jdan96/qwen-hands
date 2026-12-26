@@ -373,6 +373,9 @@ KWIN_WINDOWS_JS = """
 const out = {active: null, windows: [], screens: [],
              cursor: [workspace.cursorPos.x, workspace.cursorPos.y]};
 const list = workspace.stackingOrder || workspace.windowList();
+// newer ones: each screen can have its own virtual desktop
+const at = o => o && workspace.currentDesktopForScreen ?
+    workspace.currentDesktopForScreen(o) : workspace.currentDesktop;
 for (const w of list) {
     if (!w.caption && String(w.resourceClass) === "qml") {  // our popup
         // Plasma 6.7 and later: keep it out of the AI's pictures
@@ -380,13 +383,17 @@ for (const w of list) {
         continue;
     }
     if (!w.normalWindow && !w.dialog) continue;
-    const g = w.clientGeometry || w.frameGeometry;
+    const g = w.clientGeometry || w.frameGeometry, f = w.frameGeometry;
+    const on = Array.from(w.desktops || []);  // none: on all of them
     const id = String(w.internalId);
     if (w.active) out.active = id;
     out.windows.push({id: id, title: w.caption, pid: w.pid,
         app: String(w.desktopFileName || w.resourceClass),
         desktop: w.desktops && w.desktops.length ? w.desktops[0].x11DesktopNumber : null,
-        x: g.x, y: g.y, w: g.width, h: g.height});
+        x: g.x, y: g.y, w: g.width, h: g.height,
+        shown: !w.minimized && (!on.length || on.some(d =>
+            d.x11DesktopNumber === at(w.output).x11DesktopNumber)),
+        frame: [f.x, f.y, f.width, f.height]});
 }
 for (const s of workspace.screens || [])
     out.screens.push({name: s.name, x: s.geometry.x, y: s.geometry.y,
@@ -528,6 +535,10 @@ class KDE(_FullScreenshot):
                          w["id"] == data["active"], True, w["desktop"],
                          w["x"], w["y"], w["w"], w["h"])
             win["kde_id"] = w["id"]
+            if w.get("shown"):  # with its title bar: what it covers
+                x, y, *size = w["frame"]
+                win["covers"] = [x - self._screen[1], y - self._screen[2],
+                                 *size]
             found.append(win)
         return found
 
