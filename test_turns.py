@@ -51,7 +51,8 @@ class Base(unittest.TestCase):
                            on_stop=lambda: None)
 
     def stop_after(self, seconds):
-        threading.Timer(seconds, self.latch().on_move, (500,)).start()
+        threading.Timer(seconds, self.latch().stop,
+                        ("you moved the mouse",)).start()
 
 
 class StoppedPlanTests(Base):
@@ -91,7 +92,7 @@ class StoppedPlanTests(Base):
         """While the screen settles after a step that failed, or after a click
         without a picture."""
         def moved(*_, **__):
-            self.latch().on_move(500)
+            self.latch().stop("you moved the mouse")
         bad = {"tool": "click", "args": {"points": []}}
         with mock.patch.object(q, "settle", moved):
             text = text_of(self.call("run_actions", actions=[bad]))
@@ -119,15 +120,13 @@ class WhatAStopEndsTests(Base):
         self.press.assert_not_called()
 
     def test_esc_twice_while_a_tool_runs(self):
-        """The first Esc stops it as any key does, and the answer is out
-        before the second."""
         latch = self.latch()
-        threading.Timer(0.5, latch.on_key, ("esc",)).start()
+        for seconds in (0.5, 0.7):
+            threading.Timer(seconds, latch.on_key, ("esc",)).start()
         text = text_of(self.call("run_actions", actions=[
             CLICK, wait(1500), CLICK]))
-        self.assertIn("they pressed Esc. Do nothing more", text)
-        latch.on_key("esc")
-        self.assertEqual(self.ctx["stopped_why"], "you pressed Esc twice")
+        self.assertIn("they pressed Esc twice. Do nothing more", text)
+        self.assertEqual(self.press.call_count, 1)
 
 
 class SentTogetherTests(Base):

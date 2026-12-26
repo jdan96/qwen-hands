@@ -8,6 +8,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -137,16 +138,53 @@ class StopLatchTests(unittest.TestCase):
     def setUp(self):
         self.now = [100.0]
         self.active = [True]
+        patch = mock.patch.object(q, "STOP_AFTER_S", 2)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.ctx = {"stopped": False}
         self.latch = q.StopLatch(self.ctx, active=lambda: self.active[0],
                                  clock=lambda: self.now[0], on_stop=lambda: None)
 
-    def test_typing_while_active_stops(self):
-        self.latch.on_key("other")
+    def keep(self, event, *args, times=11, every=0.25):
+        """The user does it again and again. -> stopped after so many s."""
+        start = self.now[0]
+        for _ in range(times):
+            event(*args)
+            if self.ctx["stopped"]:
+                return self.now[0] - start
+            self.now[0] += every
+
+    def test_only_esc_stops(self):
+        with mock.patch.object(q, "STOP_AFTER_S", None):
+            for event, arg in ((self.latch.on_key, "other"),
+                               (self.latch.on_move, 100),
+                               (self.latch.on_input, "you clicked")):
+                self.keep(event, arg, times=40)
+                self.assertFalse(self.ctx["stopped"], event)
+                self.assertEqual(self.ctx["user_at"], self.now[0] - 0.25)
+
+    def test_seconds_can_be_set(self):
+        for event, arg in ((self.latch.on_key, "other"),
+                           (self.latch.on_move, 100),
+                           (self.latch.on_input, "you clicked")):
+            self.ctx["stopped"] = False
+            self.now[0] += 60
+            self.assertIsNone(self.keep(event, arg, times=8), event)
+            self.now[0] += 1.5  # a rest: it counts from the start again
+            self.assertIsNone(self.keep(event, arg, times=8), event)
+            self.now[0] += 1.5
+            self.assertEqual(self.keep(event, arg), 2, event)
+
+    def test_the_first_push_stops_when_so_set(self):
+        with mock.patch.object(q, "STOP_AFTER_S", 0):
+            self.latch.on_move(500)
         self.assertTrue(self.ctx["stopped"])
 
-    def test_buttons_and_wheel_stop(self):
-        self.latch.on_input()
+    def test_esc_twice_stops_at_once(self):
+        self.latch.on_key("esc")
+        self.assertFalse(self.ctx["stopped"])
+        self.now[0] += 0.3
+        self.latch.on_key("esc")
         self.assertTrue(self.ctx["stopped"])
 
     def test_nothing_latches_while_idle(self):
@@ -158,14 +196,10 @@ class StopLatchTests(unittest.TestCase):
         self.assertFalse(self.ctx["stopped"])
 
     def test_small_moves_do_not_stop(self):
-        for _ in range(5):
-            self.latch.on_move(10)
-        self.assertFalse(self.ctx["stopped"])
-        self.latch.on_move(50)
-        self.assertTrue(self.ctx["stopped"])
+        self.assertIsNone(self.keep(self.latch.on_move, 20, times=40))
 
     def test_enter_rearms_only_after_quiet(self):
-        self.latch.on_input()
+        self.latch.stop()
         self.now[0] += 1
         self.ctx["refused_at"] = self.now[0]  # the model is still trying
         self.latch.on_key("enter")
@@ -179,12 +213,63 @@ class StopLatchTests(unittest.TestCase):
         latch = q.StopLatch(self.ctx, active=lambda: True,
                             busy=lambda: False, clock=lambda: self.now[0],
                             on_stop=lambda: None)
-        for key in ("other", "other", "enter"):
-            latch.on_key(key)
-        latch.on_input()
+        self.keep(latch.on_key, "other", times=40)
+        self.keep(latch.on_input, times=40)
         self.assertFalse(self.ctx["stopped"])
-        latch.on_move(500)  # but taking the mouse does
+        self.keep(latch.on_move, 500)  # but taking the mouse does
         self.assertTrue(self.ctx["stopped"])
+
+
+class BumpTests(unittest.TestCase):
+    """A push of the user's mouse: the AI waits, and aims again."""
+
+    def setUp(self):
+        self.ctx = {"fake": None, "stopped": False, "pointer": mock.Mock()}
+        self.pointer = self.ctx["pointer"]
+
+    def bump(self):
+        self.ctx["user_at"] = time.monotonic()
+
+    def click(self, **more):
+        start = time.monotonic()
+        with mock.patch.object(q, "show_aim", return_value=0), \
+                mock.patch.object(q, "ms", return_value=0):
+            r = q.click_at(self.ctx, [(5, 5)], **more)
+        return r, time.monotonic() - start
+
+    def test_a_click_waits_and_goes_where_it_was_aimed(self):
+        self.pointer.glide.side_effect = lambda *_: self.bump()
+        r, took = self.click()
+        self.assertIsNone(r)
+        self.assertGreater(took, q.USER_QUIET_S * 0.9)
+        self.assertEqual([c[0] for c in self.pointer.method_calls],
+                         ["glide", "nudge", "press", "release"])
+        self.pointer.reset_mock()
+        self.pointer.glide.side_effect = None
+        self.assertLess(self.click()[1], 0.1)  # and the next one does not
+        self.pointer.nudge.assert_not_called()
+
+    def test_the_window_in_front_is_looked_at_again(self):
+        self.bump()
+        answers = [None, {"isError": True}]
+        r, _ = self.click(check=lambda ctx: answers.pop(0))
+        self.assertTrue(r["isError"])
+        self.pointer.press.assert_not_called()
+
+    def test_a_stop_ends_the_wait(self):
+        self.bump()
+        threading.Timer(0.1, self.ctx.update, ({"stopped": True},)).start()
+        start = time.monotonic()
+        with self.assertRaises(q.Stopped):
+            self.click()
+        self.assertLess(time.monotonic() - start, 0.25)
+        self.pointer.press.assert_not_called()
+
+    def test_a_mouse_that_drifts_does_not_hold_it_up_for_ever(self):
+        self.ctx["user_at"] = time.monotonic() + 60
+        with mock.patch.object(q, "USER_WAIT_S", 0.1):
+            self.assertIsNone(self.click()[0])
+        self.pointer.press.assert_called_once()
 
 
 class TypingTests(unittest.TestCase):

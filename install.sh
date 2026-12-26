@@ -25,7 +25,7 @@ Next:
       Codex:        codex mcp add qwen-hands -- $SHOWN "$HERE/qwen_hands.py"
  2. Open it and ask:  Use qwen-hands to list my open windows.
  3. When it asks whether it may use a tool, answer with the keyboard:
-    moving the mouse, or pressing Esc twice, stops the AI.
+    pressing Esc twice stops the AI.
 To test your mouse and the stop first (the pointer moves for 3 seconds):
       $SHOWN check.py --mouse
 DONE

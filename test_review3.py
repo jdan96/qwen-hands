@@ -676,7 +676,7 @@ class LastReview(unittest.TestCase):
         latch = q.StopLatch(ctx, active=lambda: True, on_stop=lambda: None)
         latch.device = "Test mouse"
         with mock.patch.object(q, "log") as log:
-            latch.on_move(500)
+            latch.stop("you moved the mouse")
         self.assertIn("Test mouse", log.call_args[0][0])
         got = q.handle({"id": 1, "method": "tools/call", "params": {
             "name": "look", "arguments": {}}}, ctx)
