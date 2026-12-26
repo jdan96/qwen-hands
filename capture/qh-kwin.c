@@ -5,6 +5,7 @@
  * Same line protocol as qh-capture, stdin -> stdout, one reply per line:
  *   grab X Y W H             ok W H\n + W*H*3 bytes RGB | err MSG
  *   wait X Y W H TIMEOUT_MS  changed | timeout | err MSG
+ *   pointer X Y W H          shown | hidden | err MSG
  *   script PATH              data N\n + N bytes | err MSG
  * A script answers with callDBus(QH_DEST, "/qh", "qh.Reply", "Reply", TEXT);
  * QH_DEST is defined for it.
@@ -50,7 +51,7 @@ static int format_kind(uint32_t f) {
     return f >= 4 && f <= 6 ? 1 : f >= 16 && f <= 18 ? 2
          : f == 19 || f == 20 ? 3 : f == 21 || f == 22 ? 4 : 0;
 }
-static int grab(int x, int y, int w, int h, struct frame *f, char *err, size_t errn) {
+static int grab(int x, int y, int w, int h, int cursor, struct frame *f, char *err, size_t errn) {
     sd_bus_error e = SD_BUS_ERROR_NULL;
     sd_bus_message *m = NULL, *r = NULL;
     uint32_t width = 0, height = 0, stride = 0, format = 0;
@@ -62,7 +63,7 @@ static int grab(int x, int y, int w, int h, struct frame *f, char *err, size_t e
             "/org/kde/KWin/ScreenShot2", "org.kde.KWin.ScreenShot2", "CaptureArea");
     if (k >= 0)
         k = sd_bus_message_append(m, "iiuua{sv}h", x, y, (uint32_t)w, (uint32_t)h,
-                2, "native-resolution", "b", 0, "include-cursor", "b", 0, p[1]);
+                2, "native-resolution", "b", 0, "include-cursor", "b", cursor, p[1]);
     if (k >= 0) k = sd_bus_call(bus, m, 5000000, &e, &r);
     close(p[1]);
     sd_bus_message_unref(m); /* drops our copy of the write end */
@@ -138,7 +139,7 @@ out:
 static void cmd_grab(int x, int y, int w, int h) {
     struct frame f = {0};
     char err[256];
-    if (grab(x, y, w, h, &f, err, sizeof err) < 0) { reply_err(err); return; }
+    if (grab(x, y, w, h, 0, &f, err, sizeof err) < 0) { reply_err(err); return; }
     printf("ok %u %u\n", f.w, f.h);
     fwrite(f.rgb, 1, (size_t)f.w * f.h * 3, stdout);
     fflush(stdout);
@@ -150,12 +151,12 @@ static void cmd_wait(int x, int y, int w, int h, int timeout) {
     struct frame a = {0}, b = {0};
     char err[256];
     double end = now_ms() + timeout;
-    if (grab(x, y, w, h, &a, err, sizeof err) < 0) { reply_err(err); return; }
+    if (grab(x, y, w, h, 0, &a, err, sizeof err) < 0) { reply_err(err); return; }
     const char *answer = "timeout";
     while (now_ms() < end) {
         double left = end - now_ms();
         usleep((useconds_t)((left < 30 ? left : 30) * 1000));
-        if (grab(x, y, w, h, &b, err, sizeof err) < 0) { free(a.rgb); reply_err(err); return; }
+        if (grab(x, y, w, h, 0, &b, err, sizeof err) < 0) { free(a.rgb); reply_err(err); return; }
         int same = a.w == b.w && a.h == b.h && !memcmp(a.rgb, b.rgb, (size_t)a.w * a.h * 3);
         free(b.rgb);
         b.rgb = NULL;
@@ -164,6 +165,23 @@ static void cmd_wait(int x, int y, int w, int h, int timeout) {
     free(a.rgb);
     puts(answer);
     fflush(stdout);
+}
+
+/* Is the pointer drawn inside this rectangle? A program can hide it over its
+ * own window (KDE's text editors do while someone types), and KWin does not
+ * say so: compare a picture with the pointer to one without. */
+static void cmd_pointer(int x, int y, int w, int h) {
+    struct frame a = {0}, b = {0};
+    char err[256];
+    if (grab(x, y, w, h, 0, &a, err, sizeof err) < 0 ||
+        grab(x, y, w, h, 1, &b, err, sizeof err) < 0) reply_err(err);
+    else {
+        int same = a.w == b.w && a.h == b.h && !memcmp(a.rgb, b.rgb, (size_t)a.w * a.h * 3);
+        puts(same ? "hidden" : "shown");
+        fflush(stdout);
+    }
+    free(a.rgb);
+    free(b.rgb);
 }
 
 static int on_reply(sd_bus_message *m, void *d, sd_bus_error *e) {
@@ -235,10 +253,12 @@ int main(void) {
             cmd_grab(x, y, w, h);
         else if (sscanf(line, "wait %d %d %d %d %d", &x, &y, &w, &h, &t) == 5 && w > 0 && h > 0)
             cmd_wait(x, y, w, h, t);
+        else if (sscanf(line, "pointer %d %d %d %d", &x, &y, &w, &h) == 4 && w > 0 && h > 0)
+            cmd_pointer(x, y, w, h);
         else if (sscanf(line, "script %999[^\n]", path) == 1)
             cmd_script(path);
         else
-            reply_err("usage: grab X Y W H | wait X Y W H TIMEOUT_MS | script PATH");
+            reply_err("usage: grab X Y W H | wait X Y W H TIMEOUT_MS | pointer X Y W H | script PATH");
     }
     return 0;
 }

@@ -139,6 +139,14 @@ class Capture:
             f"wait {int(x)} {int(y)} {int(w)} {int(h)} {max(0, int(timeout_ms))}", read,
             deadline=max(0, timeout_ms) / 1000.0 + 5.0)
 
+    def pointer_shown(self, x, y, w, h):
+        """qh-kwin only: is the pointer drawn inside this rectangle?"""
+        def read(head, out):
+            if head not in ("shown", "hidden"):
+                raise CaptureError(f"bad reply: {head!r}")
+            return head == "shown"
+        return self._request(f"pointer {int(x)} {int(y)} {int(w)} {int(h)}", read)
+
     def script(self, path):
         """qh-kwin only: run a KWin script file; the text it sends back."""
         return self.data(f"script {path}")

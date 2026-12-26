@@ -311,6 +311,8 @@ class PopupStateTests(unittest.TestCase):
                   mock.patch.object(q, "noctalia_popup", return_value=False),
                   mock.patch.object(q, "desktop", return_value=types.
                                     SimpleNamespace(name="kde")),
+                  # never the real KWin's effects
+                  mock.patch.object(q, "popup_commands", return_value=[]),
                   mock.patch.dict(os.environ)):
             p.start()
             self.addCleanup(p.stop)

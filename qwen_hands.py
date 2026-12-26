@@ -1426,6 +1426,7 @@ class Pointer:
         self.y = None
         self.axes = None   # the layout size the device was made for
         self._ensure_lock = threading.Lock()
+        self._writing = threading.RLock()  # nudge() comes from another thread
 
     def ensure(self):
         """Create the UInput device on first real use (never in fake mode).
@@ -1485,16 +1486,28 @@ class Pointer:
         """Move to a screen pixel; record it in fake mode."""
         self.ensure()
         x, y = int(round(x)), int(round(y))
-        self.x, self.y = x, y
         if self.ui is None:
+            self.x, self.y = x, y
             self.fake.record("pointer", x=x, y=y)
             return
-        screen = self.ctx["screen"]
-        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_X,
-                      screen.x + x)
-        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_Y,
-                      screen.y + y)
-        self.ui.syn()
+        screen, ec = self.ctx["screen"], self.evdev.ecodes
+        with self._writing:
+            self.x, self.y = x, y
+            self._write((ec.EV_ABS, ec.ABS_X, screen.x + x),
+                        (ec.EV_ABS, ec.ABS_Y, screen.y + y))
+
+    def _write(self, *events):
+        with self._writing:
+            for event in events:
+                self.ui.write(*event)
+            self.ui.syn()
+
+    def nudge(self):
+        """One pixel aside and back, for programs that hid the pointer."""
+        with self._writing:
+            x, y = self.x, self.y
+            self.move(x - 1 if x else 1, y)
+            self.move(x, y)
 
     def button(self, name, down):
         """Press (`down` true) or release a button by name; fake-mode only
@@ -1509,8 +1522,7 @@ class Pointer:
             self.fake.record("button", button=name, down=bool(down))
             return
         code = getattr(self.evdev.ecodes, "BTN_%s" % name.upper())
-        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_KEY, code, 1 if down else 0))
 
     def key(self, key_name, down):
         """Press or release a keyboard key (an evdev KEY_* name), real mode."""
@@ -1518,8 +1530,7 @@ class Pointer:
         if down:
             may_act(self.ctx)
         code = getattr(self.evdev.ecodes, key_name)
-        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_KEY, code, 1 if down else 0))
 
     def key_code(self, code, down, undo=False):
         """Press or release a key by its evdev number, real mode. `undo`:
@@ -1527,8 +1538,7 @@ class Pointer:
         self.ensure()
         if down and not undo:
             may_act(self.ctx)
-        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_KEY, code, 1 if down else 0))
 
     def escape(self):
         """Tap Esc, also after a stop: it calls off a drag."""
@@ -1550,9 +1560,8 @@ class Pointer:
         if self.ui is None:
             self.fake.record("wheel", notches=int(notches))
             return
-        self.ui.write(self.evdev.ecodes.EV_REL, self.evdev.ecodes.REL_WHEEL,
-                            int(notches))
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_REL, self.evdev.ecodes.REL_WHEEL,
+                     int(notches)))
 
     def glide(self, x, y, duration):
         """Move to (x, y) along a straight line in ~8 ms steps, easing out.
@@ -5971,14 +5980,43 @@ done"""
 
 def popup_commands(state):
     """What shows `state` outside this process: the Noctalia popup, and the
-    green qwen-hands cursor while the AI drives (the user's own after)."""
+    green qwen-hands cursor while the AI drives (the user's own after). On
+    KDE the pointer stays in view as long as the AI drives."""
     commands = []
     if noctalia_popup():
         commands.append(["noctalia", "msg", "plugin", "jdan/timeline:timeline",
                          "all", "hands", state])
     if desktop().name == "niri" and shutil.which("qh-cursor"):
         commands.append(["qh-cursor", "on" if state == "busy" else "off"])
+    if desktop().name == "kde" and state != "stopped":  # idle comes after it
+        # KWin's "Hide Cursor" effect takes the pointer away at the first
+        # letter typed, until the mouse moves. Off while the AI drives, in the
+        # running KWin only; back when the user's settings have it on by then
+        call = "busctl --user call org.kde.KWin /Effects " \
+            "org.kde.kwin.Effects %s s hidecursor"
+        commands.append((call % "unloadEffect").split() if state == "busy" else
+                        ["sh", "-c", 'test "$(kreadconfig6 --file kwinrc '
+                         '--group Plugins --key hidecursorEnabled)" = true && '
+                         + call % "loadEffect"])
     return commands
+
+
+def keep_pointer_shown(ctx):
+    """KDE's text editors and terminals hide the pointer over their text at
+    each key, and when it rests there for 5 s; motion brings it back. Only
+    when it is hidden: then it is over that text, where one pixel changes
+    nothing. Over a menu it is in view, and motion would choose an entry."""
+    look = getattr(ctx.get("capture"), "pointer_shown", None)
+    pointer = ctx.get("pointer")
+    if look is None or pointer is None or pointer.x is None:
+        return
+    x, y = pointer.x, pointer.y
+    if look(x - 24, y - 24, 48, 48):
+        return
+    at = desktop().cursor()  # the user may have moved it: leave it there
+    if at and abs(at[0] - x) < 2 and abs(at[1] - y) < 2 and \
+            (pointer.x, pointer.y) == (x, y) and not ctx.get("stopped"):
+        pointer.nudge()
 
 
 def share_popup(up):
@@ -6198,6 +6236,13 @@ def _cue_idler(ctx):
         try:
             _popup.beat()
             now = time.monotonic()
+            if _cue["state"] == "busy" and now > ctx.get("_nudge_at", 0):
+                try:
+                    keep_pointer_shown(ctx)
+                except (OSError, RuntimeError, ValueError, KeyError) as e:
+                    # a locked screen, or a helper from before: install.sh
+                    ctx["_nudge_at"] = now + 30
+                    log("cannot tell whether the pointer is hidden: %s" % e)
             if _cue["state"] == "busy" and _cue["running"] == 0 and (
                     _cue.get("over") or now - _cue["last"] > CUE_IDLE_S):
                 cue(ctx, "idle")
@@ -6390,6 +6435,11 @@ class CaptureAdapter:
     def wait(self, x, y, w, h, timeout_ms):
         ox, oy = self.origin()
         return self.cap.wait(x + ox, y + oy, w, h, timeout_ms)
+
+    def pointer_shown(self, x, y, w, h):
+        """KWin only: see keep_pointer_shown."""
+        ox, oy = self.origin()
+        return self.cap.pointer_shown(x + ox, y + oy, w, h)
 
 
 def make_context(fake_path):

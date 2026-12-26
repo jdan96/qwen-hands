@@ -94,7 +94,7 @@ Every action can return a fresh picture in the same call, so the model doesn't h
 | Hyprland, X11 | Written, not tried on a real one yet |
 | macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac with macOS 27, the only one tried. A second display and other Spaces haven't been tried |
 
-It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE you can choose another with `QWEN_HANDS_SCREEN=DP-1` (names: `kscreen-doctor -o`); a window the AI opens or focuses on another screen is moved to that one. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
+It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE you can choose another with `QWEN_HANDS_SCREEN=DP-1` (names: `kscreen-doctor -o`); a window the AI opens or focuses on another screen is moved to that one. On KDE it can only type characters that are on your keyboard layout, so no emoji there. KWin's "Hide Cursor" effect is off while the AI drives, and a pointer that KWrite, Kate or Konsole hides over its text is brought back within half a second, so you can see where the AI is; your settings stay as they are.
 
 ## macOS
 
