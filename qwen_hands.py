@@ -2185,6 +2185,9 @@ def _find_window_origin(ctx, fake, win, layout):
     return ox, oy, None
 
 
+SIDES_SOON_S = 0.15  # so long a window may take to come up where it was
+
+
 def _place_by_sides(ctx, win, size):
     """Where a tiled window of a known size is on the screen, from its sides;
     None when that is not clear. Its own screenshot goes through the user's
@@ -2211,12 +2214,30 @@ def _place_by_sides(ctx, win, size):
             order = (ids.index(win["id"]), len(ids))
     end = time.monotonic() + 0.4  # a new window slides into place
     picture, scale = screen_picture(ctx)
+    # where it was before the windows changed: a dialog that came and went
+    # moved nothing, and with the same windows of this size in the same order
+    # the same sides mean the same place
+    # (a dialog opens as a new window each time, so its id does not matter)
+    key, now = tuple(size), (order, scale)
+    was = ctx.setdefault("_sides", {}).get(key)
+    if was and was[0] != now:
+        was = None
+    soon = time.monotonic() + SIDES_SOON_S
     while not ctx.get("stopped"):
         w, h = size[0] * scale, size[1] * scale
-        place = qh_target.window_place(
-            picture, w, h, 0 if scale == int(scale) else 1, order)
+        if was and qh_target.sides_at(picture, was[2], w, h):
+            place, known = was[1], was[2]
+        elif was and time.monotonic() < soon:
+            pause(ctx, 0.01)
+            picture, _ = screen_picture(ctx)  # not drawn yet, most likely
+            continue
+        else:
+            known = []
+            place = qh_target.window_place(
+                picture, w, h, 0 if scale == int(scale) else 1, order, known)
         before, (picture, _) = picture, screen_picture(ctx)
         if place and qh_target.sides_stand(before, picture, place, w, h):
+            ctx["_sides"][key] = now, place, known
             return (int(round(place[0] / scale)), int(round(place[1] / scale)))
         if time.monotonic() > end:
             return None

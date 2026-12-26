@@ -623,10 +623,35 @@ def window_places(picture, w, h, loose=0):
     return found
 
 
-def window_place(picture, w, h, loose=0, order=(0, 1)):
+def sides_at(picture, places, w, h):
+    """True when a w x h window's four sides are still at each of the places
+    where window_places() found them: a look at a few lines instead of the
+    whole picture."""
+    H, W = picture.shape[:2]
+    w, h = int(round(w)), int(round(h))
+    cut = min(24, w // 5, h // 5)
+    sure = SIDE_SURE if min(w, h) >= 400 else SIDE_SMALL
+
+    def seen(lines, at, lo, hi):
+        if at <= 0 or at >= lines.shape[1]:
+            return at in (0, lines.shape[1])  # it ends with the picture
+        a = lines[max(0, lo):hi:4, at].astype(int)
+        b = lines[max(0, lo):hi:4, at - 1]
+        return len(a) and (abs(a - b).max(axis=-1) >=
+                           SIDE_STEP).mean() >= sure
+    turned = picture.swapaxes(0, 1)
+    return bool(places) and all(
+        x >= 0 and y >= 0 and x + w <= W and y + h <= H and
+        all(seen(picture, v, y + cut, y + h - cut) for v in (x, x + w)) and
+        all(seen(turned, v, x + cut, x + w - cut) for v in (y, y + h))
+        for x, y in places)
+
+
+def window_place(picture, w, h, loose=0, order=(0, 1), known=None):
     """(x, y) of the window in front, or None when that is not clear. order =
     (n, of): it is the n-th, from the left, of so many windows of this size;
-    the others may be out of view, the one in front is not."""
+    the others may be out of view, the one in front is not. `known`: a list
+    that gets the places this was told from, for sides_at()."""
     found = window_places(picture, w, h, loose)
     if not found or found[0][0] < (SIDE_SURE if min(w, h) >= 400
                                    else SIDE_SMALL):
@@ -634,6 +659,8 @@ def window_place(picture, w, h, loose=0, order=(0, 1)):
     best, (n, of) = found[0][0], order
     good = [f[1:] for f in found
             if f[0] >= (0.88 if best >= 0.9 else 0.7) * best]
+    if known is not None:
+        known[:] = good
     if len(good) == of:
         return sorted(good)[n]
     if len(good) > 1:

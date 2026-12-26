@@ -338,6 +338,21 @@ class WindowPlaceTests(unittest.TestCase):
         self.assertEqual(qh_target.window_place(a, 700, 600), (317, 43))
         self.assertIsNone(qh_target.window_place(a, 640, 500))
 
+    def test_the_place_it_had_before(self):
+        a, known = self.screen((317, 43, 700, 600)), []
+        qh_target.window_place(a, 700, 600, known=known)
+        self.assertEqual(known, [(317, 43)])
+        self.assertTrue(qh_target.sides_at(a, known, 700, 600))
+        for moved in ((318, 43, 700, 600), (317, 90, 700, 600),
+                      (317, 43, 700, 580), (0, 0, 1280, 720)):
+            self.assertFalse(qh_target.sides_at(
+                self.screen(moved), known, 700, 600), moved)
+        self.assertFalse(qh_target.sides_at(self.screen(), known, 700, 600))
+        self.assertFalse(qh_target.sides_at(a, [], 700, 600))
+        self.assertFalse(qh_target.sides_at(a, [(900, 43)], 700, 600))
+        whole = self.screen((0, 0, 700, 720))
+        self.assertTrue(qh_target.sides_at(whole, [(0, 0)], 700, 720))
+
     def test_a_field_is_not_the_bottom_of_a_dialog(self):
         """A note covers the top of the dialog, and one of its fields ends as
         far from the top of the screen as the dialog is tall."""
