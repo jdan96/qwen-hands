@@ -423,8 +423,8 @@ class Link:
             self.ctx["screen"].checked = 0.0
         if what.get("mouse") == "user":
             self.taken()
-        elif what.get("mouse") == "ai" and not self.free.is_set():
-            self.returned(what.get("after") or 0)
+        elif what.get("after") is not None:  # they had it: now, or before
+            self.returned(what["after"])     # this server started
 
     def taken(self):
         self.free.clear()
@@ -498,6 +498,7 @@ class Link:
         """The first answer after they gave it back: what they did shows in a
         picture. An action is not done, it was meant for the old screen."""
         seconds, self.had = self.had, None
+        self.say({"told": True})
         told = RETURNED % span(seconds)
         acting = name in self.hands.ACTING_TOOLS
         self.ctx["screen"].refresh()

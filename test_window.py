@@ -331,6 +331,13 @@ class LinkTests(unittest.TestCase):
         self.assertIn("nothing was done", text_of(result))
         self.assertIsNone(self.call("click", x=1, y=1))
 
+    def test_a_server_that_starts_after_it_learns_it_too(self):
+        self.tell(mouse="ai", after=4, x=":77")
+        self.assertTrue(until(lambda: self.link.had))
+        self.assertIn("for 4.0 s", text_of(self.call("press", key="a")))
+        self.assertEqual(self.hears(), {"told": True})
+        self.assertIsNone(self.call("press", key="a"))
+
     def test_a_look_in_vain_ends_the_turn_at_last(self):
         self.take()
         with mock.patch.object(qh_window, "PATIENCE_S", (("", 0.05),)):
@@ -364,15 +371,18 @@ class LinkTests(unittest.TestCase):
             self.assertIn("has ended", text_of(self.call(name)))
 
     def test_the_first_words_fit_a_hidden_desktop(self):
-        told = qh_window.instructions(self.ctx, q.SERVER_INSTRUCTIONS)
+        def first_words(ctx):
+            with mock.patch.dict(os.environ, QWEN_HANDS_PAUSE="0"):
+                return q.handle({"jsonrpc": "2.0", "id": 1, "params": {},
+                                 "method": "initialize"},
+                                ctx)["result"]["instructions"]
+        real, told = first_words({}), first_words(self.ctx)
         for word in ("real mouse", "dark strip", "moving the mouse"):
-            self.assertIn(word, q.SERVER_INSTRUCTIONS)
+            self.assertIn(word, real)
             self.assertNotIn(word, told)
         self.assertIn("in a hidden desktop", told)
         self.assertIn("takes over there by pressing Esc twice.", told)
         self.assertNotIn("  ", told)
-        self.assertEqual(qh_window.instructions({}, q.SERVER_INSTRUCTIONS),
-                         q.SERVER_INSTRUCTIONS)
 
     def test_every_ai_app_gets_its_patience(self):
         for name in ("claude-code", "codex", "", "qwen-code", "??"):
@@ -493,6 +503,15 @@ class InsideTests(unittest.TestCase):
         self.do('workspace "hands"')
         self.do('[app_id="qwen-hands"] focus')
 
+    def play(self, *keys):
+        """The user takes over, presses these and gives it back."""
+        self.to_the_window()
+        self.press(ESC, ESC)
+        time.sleep(0.3)
+        self.press(*keys)
+        self.press(RIGHT_CTRL)
+        time.sleep(0.1)
+
     def cli(self, *args):
         p = subprocess.run([sys.executable, qh_hidden.__file__] + list(args),
                            env=self.env, capture_output=True, text=True,
@@ -599,11 +618,21 @@ class InsideTests(unittest.TestCase):
         self.assertTrue(until(self.windows))
         code, told = self.cli("list")
         self.assertEqual(told.split()[:4], ["notes", "800x600", "no", "AI"])
+        self.play(KEY_A)  # no AI has seen it yet: none has to know
         # an AI finds it by its name, and leaves it as it is
         self.serve(QWEN_HANDS_HIDDEN_NAME="Notes")
         self.call("click", points=[[400, 300]])
         self.call("type_text", text="x")
-        self.assertTrue(until(lambda: "text x" in self.said()))
+        self.assertTrue(until(lambda: "text ax" in self.said()))
+        self.server.stdin.close()
+        self.server.wait(10)
+        # it comes back, and its picture is an old one
+        self.play(KEY_B)
+        self.serve(QWEN_HANDS_HIDDEN_NAME="notes")
+        self.assertIn("nothing was done", self.call("type_text", text="NO"))
+        self.call("type_text", text="y")
+        self.assertTrue(until(lambda: self.said()[-1] == "text axby"),
+                        self.said())
         self.server.stdin.close()
         self.server.wait(10)
         code, told = self.cli("close", "notes")

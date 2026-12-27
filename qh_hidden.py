@@ -270,9 +270,12 @@ class Keeper:
                                    program run in there}
       {"as": "hands"}              a qwen_hands.py -> {"mouse": "ai"|"user",
                                    "x": the X display}, and the mouse again
-                                   whenever that changes
+                                   whenever that changes; "after": the user
+                                   had it for so many seconds, and no AI has
+                                   been told
       {"banner": ...}              what it does now, for the line
       {"free": true}               it has let go of the mouse
+      {"told": true}               the AI knows that the user had it
       {"may": "go on"}             the user has written to the AI
       {"do": "open"|"show"|"close"|"list", ...}
     """
@@ -294,6 +297,7 @@ class Keeper:
         self.last = self.about["name"] or "Hidden desktop"
         self.dismissed = self.focused = False
         self.theirs, self.since, self.take_by = False, 0.0, None
+        self.worked, self.had = False, None     # has an AI; "after", above
         self.closing = None     # since when its windows are asked to close
         self.over, self.errors = False, 0
 
@@ -565,9 +569,10 @@ class Keeper:
         if "as" in what:
             about.update({k: what.get(k) for k in ("as", "pid")})
             if what["as"] == "hands":
+                self.worked = True
                 self.answer(guest, {
                     "mouse": "user" if self.theirs else "ai",
-                    "x": self.env.get("DISPLAY")})
+                    "after": self.had, "x": self.env.get("DISPLAY")})
             else:
                 self.meet(what)
                 self.answer(guest, {"env": self.env})
@@ -576,6 +581,8 @@ class Keeper:
             about["banner"] = what["banner"]
         elif "free" in what:
             about["free"] = True
+        elif "told" in what:
+            self.had = None
         elif "may" in what:
             if self.theirs and not self.focused:
                 self.give_back()
@@ -790,8 +797,10 @@ class Keeper:
             self.theirs, self.take_by = False, None
             if self.view:
                 self.view.hands(False)
-            self.tell_hands({"mouse": "ai", "after": round(
-                time.monotonic() - self.since, 1)})
+            seconds = round(time.monotonic() - self.since, 1)
+            if self.worked:  # also for one that starts later: the same AI may
+                self.had = seconds          # come back with a new server
+            self.tell_hands({"mouse": "ai", "after": seconds})
 
     # -- its end -------------------------------------------------------------
 
