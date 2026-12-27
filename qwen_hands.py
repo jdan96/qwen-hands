@@ -1469,6 +1469,10 @@ class Pointer:
         screen.ensure()
         # compositors spread an absolute pointer over all outputs together
         axes = screen.layout
+        if os.environ.get("QWEN_HANDS_SEAT"):  # on the hidden desktop
+            import qh_hidden
+            self.axes, self.ui = axes, qh_hidden.Seat(axes)
+            return
 
         def abs_code(code, maximum):
             info = evdev.AbsInfo(value=0, min=0, max=maximum,
@@ -3288,6 +3292,8 @@ def dead_sequences(dead, chars):
 def caps_lock_on():
     """True when Caps Lock is on (Linux: the light of any keyboard)."""
     import glob
+    if os.environ.get("QWEN_HANDS_SEAT"):
+        return False  # that light is the user's; the hidden keyboard is ours
     for path in glob.glob("/sys/class/leds/*::capslock/brightness"):
         try:
             with open(path) as f:
@@ -6803,7 +6809,11 @@ def main(argv=None):
     if not fake_path:
         # Real mode only: watch real mice/keyboards for a user takeover.
         # Fake mode never touches real devices, so never start it there.
-        if desktop().name != "macos":  # there: with the first action
+        if os.environ.get("QWEN_HANDS_SEAT"):
+            # the user's mouse and keys mean nothing here: they are at work
+            # elsewhere, and the hidden desktop cannot touch what they do
+            ctx["watching"] = True
+        elif desktop().name != "macos":  # there: with the first action
             start_evdev_watcher(ctx)
 
     out_q = queue.Queue()

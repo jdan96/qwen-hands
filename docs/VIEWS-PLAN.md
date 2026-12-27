@@ -111,7 +111,10 @@ From the feedback report:
 
 ### 6. The hidden desktop
 - `qh_hidden.py`: a headless sway with its own bus and virtual pointer, for jobs in programs that are not open. The user's mouse and keyboard stay free. The pointer must exist before the first program starts.
-- Tried by hand: starts, opens real programs, reads them, clicks in them.
+- Built: `python3 qh_hidden.py` is an MCP server like `qwen_hands.py` (first `hidden/build.sh`). Starts in about 0.5 s and ends without leftovers.
+- First runs: text typed into Kate was saved exactly; 4 of 5 stored plans right. The fifth clicks fixed points made for another screen size: **a stored plan never holds points**.
+- Known limits: a program that is already open on the user's desktop may answer there instead (a browser with the same profile); no X11 programs yet; drawn by the processor, so not for games. It uses the user's own files and settings.
+- The stop keys do not work there on purpose (the user is typing elsewhere): it is stopped from the chat. A small view of what goes on in there is still missing.
 
 ### 7. Learning ahead
 - `explore(window, budget)`: on the hidden desktop only; goes where predictions are weakest. Opens menus and pages; never sends, deletes, buys, saves or signs in.
