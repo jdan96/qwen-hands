@@ -363,6 +363,17 @@ class LinkTests(unittest.TestCase):
         for name in ("look", "click", "windows"):
             self.assertIn("has ended", text_of(self.call(name)))
 
+    def test_the_first_words_fit_a_hidden_desktop(self):
+        told = qh_window.instructions(self.ctx, q.SERVER_INSTRUCTIONS)
+        for word in ("real mouse", "dark strip", "moving the mouse"):
+            self.assertIn(word, q.SERVER_INSTRUCTIONS)
+            self.assertNotIn(word, told)
+        self.assertIn("in a hidden desktop", told)
+        self.assertIn("takes over there by pressing Esc twice.", told)
+        self.assertNotIn("  ", told)
+        self.assertEqual(qh_window.instructions({}, q.SERVER_INSTRUCTIONS),
+                         q.SERVER_INSTRUCTIONS)
+
     def test_every_ai_app_gets_its_patience(self):
         for name in ("claude-code", "codex", "", "qwen-code", "??"):
             next(s for key, s in qh_window.PATIENCE_S if key in name)

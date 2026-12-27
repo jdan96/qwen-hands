@@ -6996,7 +6996,7 @@ def handle(msg, ctx):
             else PROTOCOL_VERSIONS[-1],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
-            "instructions": SERVER_INSTRUCTIONS,
+            "instructions": qh_window.instructions(ctx, SERVER_INSTRUCTIONS),
         }}
 
     if method == "notifications/initialized":

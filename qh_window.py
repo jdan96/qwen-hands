@@ -11,6 +11,7 @@ says, where it opens, and who has the mouse in there.
 
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -574,10 +575,27 @@ def line_popup(hands, link):
     return Line()
 
 
+def instructions(ctx, text):
+    """What the AI reads first, as it is in a hidden desktop."""
+    if ctx.get("_link"):
+        for what, instead in (
+                (r"drives the user's real mouse and keyboard",
+                 "drives a mouse and keyboard of its own in a hidden desktop, "
+                 "while the user goes on with theirs elsewhere"),
+                (r"The user stops you by [^.]*\.",
+                 "The user may watch in a window, and takes over there by "
+                 "pressing Esc twice."),
+                (r" The dark strip .*?\.(?= |$)", "")):
+            text = re.sub(what, instead, text)
+    return text
+
+
 def join(hands, ctx):
-    """Called once by the server that runs in a hidden desktop."""
+    """Called once by the server that runs in a hidden desktop. One that shall
+    have the banner of the real desktop (without QWEN_HANDS_NO_CUE) is a test
+    of that banner: it stays as it is."""
     path = os.environ.get("QWEN_HANDS_DESK")
-    if not path:
+    if not path or not os.environ.get("QWEN_HANDS_NO_CUE"):
         return
     try:
         link = Link(hands, ctx, path)
@@ -586,19 +604,11 @@ def join(hands, ctx):
         return
     ctx["_link"] = link
     hands.STOP_MESSAGE = TAKEN % back_key()
-    hands.SERVER_INSTRUCTIONS = hands.SERVER_INSTRUCTIONS.replace(
-        "qwen-hands drives the user's real mouse and keyboard.",
-        "qwen-hands drives a mouse and keyboard of its own in a hidden "
-        "desktop, while the user goes on with theirs elsewhere.").replace(
-        "The user stops you by moving the mouse or pressing Esc twice.",
-        "The user may watch in a window, and takes over there by pressing Esc "
-        "twice.").replace(
-        "The dark strip at the top centre of the screen is qwen-hands' own "
-        "sign for the user (it names your step): not part of any app, and it "
-        "does not react to clicks. ", "")
-    if os.environ.pop("QWEN_HANDS_NO_CUE", None):  # else it has a banner
-        hands.noctalia_popup = lambda: False
-        hands._popup = line_popup(hands, link)
+    del os.environ["QWEN_HANDS_NO_CUE"]  # the line is the banner
+    # a pause by a movement and questions on the screen need the real one
+    os.environ["QWEN_HANDS_PAUSE"] = "0"
+    hands.noctalia_popup = lambda: False
+    hands._popup = line_popup(hands, link)
 
 
 if __name__ == "__main__":
