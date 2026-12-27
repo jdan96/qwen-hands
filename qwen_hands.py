@@ -252,7 +252,7 @@ def _wait_for_change(ctx, rect, seconds):
     if cap is None or seconds <= 0.02 or not hasattr(cap, "wait"):
         return
     x, y, w, h = rect
-    top = max(0, SETTLE_SKIP_TOP - y)
+    top = max(0, (settle_mask()[0] and SETTLE_SKIP_TOP) - y)
     if h - top < 20:
         return
     try:
@@ -269,6 +269,8 @@ def settle_mask():
         return SETTLE_SKIP_TOP, SETTLE_BAR_H, SETTLE_BUBBLE_HALF_W
     if desktop().name == "macos":  # qh-mac draws its own
         return 56, 0, 380
+    if not _popup.over_programs:
+        return 0, 0, 0
     return banner_top() + max(int(BANNER_H * _popup.size), int(
         _popup.tall + 14)), banner_top(), int(BANNER_HALF_W * _popup.size)
 
@@ -6325,6 +6327,7 @@ class Popup:
     """bubble.qml: one `qml` process while the AI drives. Needs Qt 6 and
     layer-shell-qt (both part of KDE Plasma). `view` is what Banner.qml
     shows: the steps and which one it is on."""
+    over_programs = True   # it hides a part of the screen the AI works on
 
     def __init__(self):
         self.lock = threading.Lock()

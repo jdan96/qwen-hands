@@ -13,8 +13,11 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
+
+import numpy as np
 
 import qh_hidden
 import qh_window
@@ -383,6 +386,21 @@ class LinkTests(unittest.TestCase):
         self.assertIn("in a hidden desktop", told)
         self.assertIn("takes over there by pressing Esc twice.", told)
         self.assertNotIn("  ", told)
+
+    def test_no_banner_covers_the_screen_in_there(self):
+        """The line is in the user's window: words at the top centre are read
+        like all others, and a change there counts."""
+        ctx = {"fake": None, "capture": mock.Mock(),
+               "screen": types.SimpleNamespace(width=1600, height=1000)}
+        a = np.full((1000, 1600, 3), 200, np.uint8)
+        with mock.patch.object(q, "_popup", qh_window.line_popup(
+                q, self.link)), mock.patch.dict(q._cue, state="busy"):
+            self.assertIs(q.without_banner(ctx, a, 0, 0, 1.0), a)
+            tiles = q._tile_rects((0, 0, 1600, 1000), 1600, 1000, 1600)
+            self.assertEqual(sum((x1 - x0) * (y1 - y0)
+                                 for x0, y0, x1, y1 in tiles), 1600 * 1000)
+            q._wait_for_change(ctx, (0, 0, 1600, 1000), 0.1)
+        ctx["capture"].wait.assert_called_with(0, 0, 1600, 1000, 100)
 
     def test_every_ai_app_gets_its_patience(self):
         for name in ("claude-code", "codex", "", "qwen-code", "??"):

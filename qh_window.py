@@ -550,6 +550,8 @@ def line_popup(hands, link):
     """hands.Popup, with the line of the window as its banner."""
 
     class Line(hands.Popup):
+        over_programs = False  # it is in the user's window, not in there
+
         @staticmethod
         def command():
             return "qh-window"
