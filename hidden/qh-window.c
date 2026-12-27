@@ -22,8 +22,8 @@
  *   quit           so does the end of the input
  * Writes lines: "shown W H" the first picture is on the screen; "take" Esc
  * twice; "give" the button, or its key; "in" and "out" the user's keys come
- * here, or not any more; "area W H" the room for the picture, once it has
- * settled; "close" the user closes the window.
+ * here, or not any more; "area W H" the room for the picture in the units of
+ * their desktop, once it has settled; "close" the user closes the window.
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -1831,7 +1831,7 @@ int main(int argc, char **argv) {
             next_arrow();
         if (win.area_changed && t - win.area_changed >= 0.3) {
             win.area_changed = 0;
-            tell("area\t%d\t%d", win.area_w, win.area_h);
+            tell("area\t%d\t%d", win.w, win.h - (win.fullscreen ? 0 : LINE));
         }
 
         while (wl_display_prepare_read(in.display))

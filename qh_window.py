@@ -21,6 +21,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOW = os.path.join(HERE, "hidden", "qh-window")
 APP_ID = "qwen-hands"
+LINE = 34  # its height, as in qh-window.c
 GREEN, AMBER, GREY = "3ddc84", "f0b35a", "c9cdd0"
 TAKE = "Esc twice to take over"
 GIVE = "Let the AI go on"
@@ -169,8 +170,8 @@ class Niri(Place):
     """All of them on one named workspace, a row of its own at the top: it
     comes with the first window and goes with the last one."""
 
-    def __init__(self, path, name, folder):
-        self.path, self.name = path, name
+    def __init__(self, path, name, folder, size=(16, 10)):
+        self.path, self.name, self.size = path, name, size
         self.mark = os.path.join(folder, "qwen-hands-workspace")
         self.space = self.events = None
 
@@ -221,18 +222,26 @@ class Niri(Place):
 
     def opened(self, pid):
         """A new window has the focus until it is moved away, which is at
-        once: niri hands the focus back to the window that had it."""
+        once: niri hands the focus back to the window that had it. Then it
+        gets as wide as its picture is at the height of the row."""
         if self.events is None:
             return
         with self.events, self.events.makefile() as f:
-            for line in f:
-                win = json.loads(line).get("WindowOpenedOrChanged", {}).get(
-                    "window")
-                if win and win.get("pid") == pid:
-                    if win.get("workspace_id") != self.space:
-                        self.do("MoveWindowToWorkspace", window_id=win["id"],
-                                reference={"Id": self.space}, focus=False)
-                    return
+            win = next(w for w in (
+                json.loads(line).get("WindowOpenedOrChanged", {}).get("window")
+                for line in f) if w and w.get("pid") == pid)
+        if win["workspace_id"] != self.space:
+            self.do("MoveWindowToWorkspace", window_id=win["id"],
+                    reference={"Id": self.space}, focus=False)
+        if not self.size:
+            return
+        output = next(w["output"] for w in self.spaces()
+                      if w["id"] == self.space)
+        room = self.ask("Outputs")["Outputs"][output]["logical"]["width"]
+        wide = (win["layout"]["window_size"][1] - LINE) * \
+            self.size[0] / self.size[1]
+        self.do("SetWindowWidth", id=win["id"], change={
+            "SetProportion": min(100, 1 + 100 * wide / room)})
 
     def after(self):
         try:
@@ -247,11 +256,11 @@ class Niri(Place):
         self.do("UnsetWorkspaceName", reference={"Id": space})
 
 
-def place(outside, name):
+def place(outside, name, size):
     """How the window gets to its place on the desktop of `outside`."""
     if name and outside.get("NIRI_SOCKET"):
         return Niri(outside["NIRI_SOCKET"], name,
-                    outside.get("XDG_RUNTIME_DIR") or "/tmp")
+                    outside.get("XDG_RUNTIME_DIR") or "/tmp", size)
     if name and outside.get("SWAYSOCK"):
         return Sway(outside["SWAYSOCK"], name)
     return Place()
@@ -280,7 +289,7 @@ class View:
         """The window counts, not its place."""
         try:
             what(*args)
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, LookupError, StopIteration) as e:
             self.log.write(("window: %r\n" % e).encode())
             self.log.flush()
 
@@ -393,6 +402,8 @@ class Link:
 
     def hear(self, line):
         what = json.loads(line or "{}")
+        if "size" in what:  # of the screen in here: read it anew
+            self.ctx["screen"].checked = 0.0
         if what.get("mouse") == "user":
             self.taken()
         elif what.get("mouse") == "ai" and not self.free.is_set():

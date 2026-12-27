@@ -215,6 +215,12 @@ def remove(folder):
         pass
 
 
+def size_of(text):
+    """(1920, 1080) of "1920x1080@120Hz"."""
+    w, h = text.lower().partition("@")[0].split("x")
+    return int(w), int(h)
+
+
 def card_with_screen():
     """The graphics card the user's screen is on: pictures drawn there can be
     shown without leaving it. None when that is not known."""
@@ -266,6 +272,7 @@ class Keeper:
         self.empty = time.monotonic()      # since when there is no window
         self.had_window = self.opened = self.visited = False
         self.view, self.wanted = None, self.about["view"]
+        self.last = self.about["name"] or "Hidden desktop"
         self.dismissed = self.focused = False
         self.theirs, self.since, self.take_by = False, 0.0, None
         self.closing = None     # since when its windows are asked to close
@@ -593,7 +600,7 @@ class Keeper:
     def called(self):
         """The name of the program in here, for the window's title."""
         if not self.windows:
-            return self.about["name"] or "Hidden desktop"
+            return self.last
         win = next((w for w in self.windows if w["focused"]), self.windows[0])
         app = win["app"].lower()
         if not hasattr(self, "menu"):
@@ -602,8 +609,9 @@ class Keeper:
             for ident, (name, _) in qh_apps.entries().items():
                 self.menu.setdefault(ident.lower(), name)
                 self.menu.setdefault(ident.lower().split(".")[-1], name)
-        return self.menu.get(app) or win["title"] or win["app"] or \
-            self.about["name"] or "Hidden desktop"
+        self.last = self.menu.get(app) or win["title"] or win["app"] or \
+            self.last
+        return self.last
 
     # -- the window on the user's desktop ------------------------------------
 
@@ -623,7 +631,10 @@ class Keeper:
             self.view = qh_window.View(
                 os.path.join(self.folder, self.env["WAYLAND_DISPLAY"]),
                 self.called() + " - qwen-hands", env,
-                qh_window.place(outside, self.about["workspace"]), self.log,
+                qh_window.place(
+                    outside, self.about["workspace"],
+                    None if self.about["resize"] else
+                    size_of(self.about["size"])), self.log,
                 ends_with_us)
             self.watch(self.view.it.stdout, self.view_says)
         elif self.view and not want:
@@ -663,8 +674,12 @@ class Keeper:
                 if not self.view:
                     return
             elif what == "area" and self.about["resize"]:
-                self.ask_sway(0, "output HEADLESS-1 mode %dx%d" % (
-                    max(320, int(more[0])), max(200, int(more[1]))))
+                self.about["size"] = "%dx%d" % (
+                    max(320, int(more[0])), max(200, int(more[1]))) + \
+                    "".join(self.about["size"].partition("@")[1:])
+                self.ask_sway(0, "output HEADLESS-1 mode " +
+                              self.about["size"])
+                self.tell_hands({"size": self.about["size"]})
 
     def at_work(self):
         return any(g["as"] for g in self.guests.values())
@@ -682,11 +697,12 @@ class Keeper:
 
     # -- who has the mouse ---------------------------------------------------
 
-    def hands(self, what):
+    def tell_hands(self, what):
         for guest, about in list(self.guests.items()):
             if about["as"] == "hands":
-                about["free"] = what["mouse"] != "user"
-                about["banner"] = None  # what it did before is over
+                if "mouse" in what:
+                    about["free"] = what["mouse"] != "user"
+                    about["banner"] = None  # what it did before is over
                 self.answer(guest, what)
 
     def take(self):
@@ -695,7 +711,7 @@ class Keeper:
             self.theirs, self.since = True, time.monotonic()
             self.take_by = self.since + 1.2
             self.closing = None  # they answer what it asks
-            self.hands({"mouse": "user"})
+            self.tell_hands({"mouse": "user"})
 
     def mind_the_mouse(self, now):
         if self.take_by and (now >= self.take_by or all(
@@ -709,8 +725,8 @@ class Keeper:
             self.theirs, self.take_by = False, None
             if self.view:
                 self.view.hands(False)
-            self.hands({"mouse": "ai",
-                        "after": round(time.monotonic() - self.since, 1)})
+            self.tell_hands({"mouse": "ai", "after": round(
+                time.monotonic() - self.since, 1)})
 
     # -- its end -------------------------------------------------------------
 
