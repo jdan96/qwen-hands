@@ -3,9 +3,11 @@ Claude Code and the hands ready when the sentence is over.
 
     python3 qh_speak.py --setup      once: the speech model (0.33 GB) and a
                                      Python for the listener
-    python3 qh_speak.py --key KEY_F13            e.g. in niri's config.kdl:
-        F13 repeat=false { spawn "python3" "/path/qh_speak.py" "--key" "KEY_F13"; }
-    python3 qh_speak.py --key KEY_F14 --hidden   the hands work on a hidden
+    python3 qh_speak.py --key KEY_SCROLLLOCK     from a key of the desktop,
+                                     as evdev calls it. niri's config.kdl:
+        Scroll_Lock repeat=false { spawn "python3" "/path/qh_speak.py" "--key" "KEY_SCROLLLOCK"; }
+        (niri has other names for some: its XF86Tools is KEY_F13)
+    python3 qh_speak.py --key KEY_PAUSE --hidden     the hands work on a hidden
                                      desktop (qh_hidden.py), not on this one
 
 Hold the key and speak, or press it shortly before and after. The first press
@@ -271,13 +273,16 @@ def setup():
     if '"final"' not in out.stdout:
         raise SystemExit("the listener does not work: " + (
             out.stdout.strip() or out.stderr.strip()))
-    print("Ready:", os.path.dirname(model))
+    print("Ready: %s\nNow it needs a key. On niri, for example:\n"
+          '    Scroll_Lock repeat=false { spawn "python3" "%s" "--key" '
+          '"KEY_SCROLLLOCK"; }' % (os.path.dirname(model),
+                                  os.path.join(HERE, "qh_speak.py")))
 
 
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--key", help="the key that started this, as evdev calls "
-                   "it: KEY_F13, or BTN_SIDE of a mouse")
+                   "it: KEY_SCROLLLOCK, or BTN_SIDE of a mouse")
     p.add_argument("--hidden", action="store_true",
                    help="work on a hidden desktop, not on this one")
     p.add_argument("--setup", action="store_true")
