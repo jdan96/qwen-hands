@@ -7,7 +7,9 @@ without a screen, a message bus of its own and a mouse and keyboard that exist
 only in there (hidden/qh-seat), then runs qwen_hands.py inside. All of it ends
 with the server. QWEN_HANDS_HIDDEN_SIZE=1600x1000 sets the size of the screen,
 QWEN_HANDS_HIDDEN_VIEW=1 opens a small window that shows what happens there,
-QWEN_HANDS_HIDDEN_FILM=FOLDER keeps every picture.
+QWEN_HANDS_HIDDEN_FILM=FOLDER keeps every picture. QWEN_HANDS_HIDDEN_X=1 is for
+games and other X11 programs: they get a display of their own and the graphics
+card draws.
 """
 
 import os
@@ -26,7 +28,7 @@ OUTSIDE = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK",
            "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "XAUTHORITY",
            "AT_SPI_BUS_ADDRESS", "XDG_SESSION_ID", "QWEN_HANDS_DESKTOP")
 CONFIG = """output HEADLESS-1 resolution %s
-xwayland disable
+xwayland %s
 default_border none
 default_floating_border none
 focus_on_window_activation focus
@@ -77,6 +79,7 @@ def inside(argv):
     env, started = os.environ, []
     folder = env["XDG_RUNTIME_DIR"]
     log = open(os.path.join(folder, "log"), "ab")
+    x11 = env.get("QWEN_HANDS_HIDDEN_X") == "1"
 
     def start(*command):
         started.append(subprocess.Popen(
@@ -93,10 +96,21 @@ def inside(argv):
     try:
         config = os.path.join(folder, "sway.conf")
         with open(config, "w", encoding="utf-8") as f:
-            f.write(CONFIG % env.get("QWEN_HANDS_HIDDEN_SIZE", "1600x1000"))
+            f.write(CONFIG % (env.get("QWEN_HANDS_HIDDEN_SIZE", "1600x1000"),
+                              "force" if x11 else "disable"))
         start("sway", "-c", config)
         env["SWAYSOCK"] = os.path.join(folder, wait_for("sway-ipc"))
         env["WAYLAND_DISPLAY"] = wait_for("wayland-")
+        if x11:
+            # only sway knows which number its X display got
+            subprocess.call(["swaymsg", "-q", "exec", "echo $DISPLAY > "
+                             + os.path.join(folder, "x-new") + " && mv "
+                             + os.path.join(folder, "x-new") + " "
+                             + os.path.join(folder, "x-display")],
+                            stdout=log, stderr=log)
+            with open(os.path.join(folder, wait_for("x-display")),
+                      encoding="utf-8") as f:
+                env["DISPLAY"] = f.read().strip()
         # programs tell what is in their windows over the same bus
         env["AT_SPI_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
         for registry in ("/usr/lib/at-spi2-registryd",
@@ -138,7 +152,9 @@ def main(argv):
         env.update(
             XDG_RUNTIME_DIR=folder, WLR_BACKENDS="headless",
             WLR_LIBINPUT_NO_DEVICES="1", XDG_SESSION_TYPE="wayland",
-            WLR_RENDERER=env.get("WLR_RENDERER", "pixman"),
+            WLR_RENDERER=env.get("WLR_RENDERER") or (
+                "gles2" if env.get("QWEN_HANDS_HIDDEN_X") == "1"
+                else "pixman"),
             QWEN_HANDS_SEAT="1", QWEN_HANDS_NO_CUE="1",
             QT_QPA_PLATFORM="wayland", GDK_BACKEND="wayland",
             QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", GTK_A11Y="atspi")
