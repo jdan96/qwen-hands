@@ -591,13 +591,20 @@ class Hands:
         self.q.cue_stopped(self.ctx)
 
     def again(self):
-        """A new spoken request ends a stop, as Enter in the chat does, and a
-        pause in which the hands wait for the user (qh_pause)."""
+        """A new spoken request ends a pause in which the hands wait for the
+        user (qh_pause), and a stop, as Enter in the chat does. But first the
+        plan that was stopped has to end: it would go on, too."""
+        if self.ctx.get("pauser"):
+            self.ctx["pauser"].go()
+        self.jobs.put(("job", self._again))
+
+    def _again(self):
+        link = self.ctx.get("_link")  # to the window of a hidden desktop
+        if link and not link.free.is_set():
+            return  # the user has the mouse in there
         with self.ctx["cancel_lock"]:
             if not self.ctx.get("cancelled"):
                 self.ctx["stopped"] = False
-        if self.ctx.get("pauser"):
-            self.ctx["pauser"].go()
 
     def _do(self, step):
         if step.kind == "open":

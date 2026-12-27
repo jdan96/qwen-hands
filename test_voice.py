@@ -984,11 +984,15 @@ class HandsTests(unittest.TestCase):
         got = []
         self.hands.start(SimpleNamespace(kind=kind, name=name, value=value),
                          lambda *a: got.append(a))
-        if kind != "stop":
+        self.main()
+        return got[0]
+
+    def main(self):
+        """The server's main thread has time for the voice."""
+        while not self.jobs.empty():
             word, job = self.jobs.get_nowait()
             self.assertEqual(word, "job")
             job()
-        return got[0]
 
     def test_windows_by_any_of_their_names(self):
         names = self.hands.windows()
@@ -1023,8 +1027,51 @@ class HandsTests(unittest.TestCase):
     def test_a_new_request_says_go_on(self):
         self.ctx.update(stopped=True, pauser=mock.Mock())
         self.hands.again()
+        self.main()
         self.assertFalse(self.ctx["stopped"])
         self.ctx["pauser"].go.assert_called_once_with()
+
+    def test_a_stopped_plan_does_not_go_on_with_the_next_request(self):
+        """Even when that comes while a slow step of it still runs."""
+        q, begun, done = self.q, threading.Event(), []
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ctx = q.make_context(os.path.join(folder.name, "log"))
+        hands = qh_voice.Hands(q, ctx, self.jobs)
+
+        def slow(args, ctx):
+            begun.set()
+            time.sleep(0.6)
+            return {"content": []}
+
+        def main():  # of the server: the plan, and then what the voice wants
+            q.handle({"id": 1, "method": "tools/call", "params": {
+                "name": "run_actions", "arguments": {"actions": [
+                    {"tool": "press", "args": {"key": "a"}},
+                    {"tool": "move", "args": {"x": 5, "y": 5}}]}}}, ctx)
+            done.append("over")
+            while "said" not in done:
+                self.jobs.get(timeout=5)[1]()
+        with mock.patch.dict(q.TOOL_FUNCS, press=slow, move=lambda *_: done
+                             .append("moved") or {"content": []},
+                             open_app=lambda *_: done.append("opened") or {
+                                 "content": []}):
+            server = threading.Thread(target=main)
+            server.start()
+            begun.wait(5)
+            hands.stop()
+            hands.start(SimpleNamespace(kind="open", name="X", value="x"),
+                        lambda ok, text: done.append("said"))
+            server.join(10)
+        self.assertEqual(done, ["over", "opened", "said"])
+
+    def test_a_request_while_the_user_has_the_hidden_desktop(self):
+        """Their mouse in there: what they interrupted stays interrupted."""
+        free = threading.Event()
+        self.ctx.update(stopped=True, _link=SimpleNamespace(free=free))
+        self.hands.again()
+        self.main()
+        self.assertTrue(self.ctx["stopped"])
 
     def test_places_are_told_in_pixels_of_the_last_picture(self):
         class Map:
