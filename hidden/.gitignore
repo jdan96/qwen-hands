@@ -1,4 +1,5 @@
 qh-seat
+qh-window
 *-protocol.h
 *-protocol.c
 __pycache__/
