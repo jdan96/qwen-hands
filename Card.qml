@@ -39,12 +39,12 @@ Item {
 
     onViewChanged: {
         if (!view.id || view.id === last.id) return;
-        last.id = view.id;
+        last.id = view.id; last.at = Date.now();
         open = false; at = 0; sent = false; field.text = ""; page.contentY = 0;
         secs = view.wait || 0;
     }
     onTypingChanged: if (typing) take()
-    QtObject { id: last; property int id: -1 }
+    QtObject { id: last; property int id: -1; property double at: 0 }
 
     onVisibleChanged: body.out = visible
     function take() { (writes ? field : keys).forceActiveFocus(); }
@@ -68,7 +68,13 @@ Item {
             if (card.secs === 0) card.say({late: true});
         }
     }
-    HoverHandler { id: over; property double moved: 0; onPointChanged: moved = Date.now() }
+    HoverHandler {   // a pointer that lay here when the card came up is no sign
+        id: over
+        property double moved: 0
+        property point from
+        onHoveredChanged: { from = point.position; moved = 0; }
+        onPointChanged: if (Math.abs(point.position.x - from.x) + Math.abs(point.position.y - from.y) > 4) { from = point.position; moved = Date.now(); }
+    }
 
     Item {   // the keys, while no field has them
         id: keys
@@ -184,7 +190,8 @@ Item {
                         id: touch
                         anchors.fill: parent; hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: card.pick(choice.index)
+                        // one that was on its way to something else is no answer
+                        onClicked: if (Date.now() - last.at > 500) card.pick(choice.index)
                     }
                 }
             }

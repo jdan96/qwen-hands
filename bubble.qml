@@ -98,6 +98,7 @@ QtObject {
     }
     property Window knob: Window {   // "Go on", over the right end of the banner
         visible: banner.mode === "offer" && !banner.away && !app.open && !app.hide
+        onVisibleChanged: if (visible) press.since = Date.now()
         color: "transparent"
         width: 64 * app.size; height: 28 * app.size
         flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
@@ -117,7 +118,12 @@ QtObject {
                 text: "Go on"; color: "#0d0f10"
                 font { family: face.name; pixelSize: 13 * app.size }
             }
-            MouseArea { id: press; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onPressed: app.tell({go: true}) }
+            MouseArea {   // not a click that was on its way to something else
+                id: press
+                property double since: 0
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onPressed: if (Date.now() - since > 400) app.tell({go: true})
+            }
         }
         FontLoader { id: face; source: "font/Outfit-Regular.ttf" }
     }

@@ -145,6 +145,22 @@ def nobody_answers(s):
 
 
 @case
+def it_comes_up_under_the_pointer(s):
+    """A click that was on its way to something else is no answer, and a
+    pointer that lies there does not hold up the rule for silence."""
+    s.user.jump(MIDDLE - 80, 65)  # where the first choice will be
+    s.number = s.hands.start("ask", question="Which invoice?",
+                             choices=CHOICES, wait_s=2)
+    lab.until(lambda: s.heard("tall") and s.heard("tall")[-1] > 60, 6)
+    s.user.click()
+    start = time.monotonic()
+    said, _, _ = s.told(6)
+    assert "did not answer" in said, said
+    same(s.heard("pick"), [], "picked")
+    return "after %.1f s" % (time.monotonic() - start)
+
+
+@case
 def they_are_about_to_answer(s):
     """Whoever moves the mouse on it gets the time they need."""
     ask(s, wait_s=2)
