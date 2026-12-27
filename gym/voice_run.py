@@ -27,16 +27,16 @@ import voice_ways  # noqa: E402
 TASKS = [("quiet/en05-ryan.wav", lambda s: dict(s, saved=s["saved"] + 1)),
          ("quiet/en11-ryan.wav", lambda s: dict(
              s, language="Portuguese", saved=s["saved"] + 1)),
-         ("quiet/es11-davefx.wav", lambda s: dict(
-             s, language="Portuguese", saved=s["saved"] + 1)),
          ("quiet/pt11-faber.wav", lambda s: dict(
-             s, language="Spanish", saved=s["saved"] + 1))]
+             s, language="Spanish", saved=s["saved"] + 1)),
+         ("quiet/es11-davefx.wav", lambda s: dict(
+             s, language="Portuguese", saved=s["saved"] + 1))]
 
 
 class Desk:
     """The voice inside the pretend desktop, seen from here."""
 
-    def __init__(self, folder, models, on_send):
+    def __init__(self, folder, models, on_send, **more):
         self.port = os.path.join(folder, "voice")
         repo = os.path.dirname(HERE)
         self.config, self.events, self.log = voice_ways.desk(
@@ -44,7 +44,8 @@ class Desk:
             QWEN_HANDS_EARS_PYTHON=os.path.join(
                 repo, ".venv", "bin", "python"),
             QWEN_HANDS_EARS_MODEL=os.path.join(
-                os.path.abspath(models), "transcribe", qh_voice.MODEL))
+                os.path.abspath(models), "transcribe", qh_voice.MODEL),
+            **more)
         self.on_send, self.lines = on_send, []
 
     def connect(self, seconds=20):

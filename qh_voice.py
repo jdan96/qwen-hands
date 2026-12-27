@@ -10,10 +10,8 @@ to the AI as text.
 Two ways to use it:
 
 1. By itself, with a chat of its own: see qh_talk.py.
-2. Inside the qwen-hands server of a running chat: set QWEN_HANDS_TALK_KEY
-   (e.g. KEY_RIGHTCTRL) in the settings of that server. The sentence arrives
-   in the chat as a "channel" message; Claude Code only accepts those when it
-   was started with --dangerously-load-development-channels server:qwen-hands
+2. In a chat that is running: see qh_said.py. The hands may be on the hidden
+   desktop there.
 
 python3 qh_talk.py --setup gets the speech model (0.33 GB) and its Python.
 """
@@ -22,6 +20,7 @@ import json
 import os
 import queue
 import re
+import selectors
 import shlex
 import subprocess
 import sys
@@ -29,10 +28,12 @@ import threading
 import time
 
 import qh_early
+import qh_said
 import qh_this
 import qh_where
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HIDDEN = bool(os.environ.get("QWEN_HANDS_SEAT"))  # the hands, not the user
 HOLD_S = 0.35    # a shorter press starts listening, the next one ends it
 SILENT_S = 10.0  # ...or so long without a word: it was an accident
 THREADS = int(os.environ.get("QWEN_HANDS_EARS_THREADS", "3"))
@@ -66,11 +67,15 @@ class Ears:
             if not os.path.exists(path):
                 raise OSError("%s is missing: run python3 %s --setup" % (
                     path, os.path.join(HERE, "qh_talk.py")))
+        env = dict(os.environ)
+        if HIDDEN:  # its folder is in that of the user's own desktop
+            env.setdefault("PIPEWIRE_RUNTIME_DIR", os.path.dirname(
+                env.get("XDG_RUNTIME_DIR", "")))
         self.p = subprocess.Popen(
             [python, os.path.join(HERE, "qh_ears.py"), model, "--threads",
              str(THREADS), *(["--file", file] if file else []), *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env)
         threading.Thread(target=self._run, args=(on,), daemon=True).start()
 
     def _run(self, on):
@@ -147,6 +152,7 @@ class Voice:
            eyes() -> a function that finds the user's pointer, or None
            start(step, then) does a step; then(ok, text) reports it
            stop() ends what the hands are doing, at once
+           drop() the same, because it is not what was meant
            look() -> what the window in front shows, as text for the AI
            under(x, y), in_picture(x, y): see qh_this.told
            again() -> a stop is over: there is a new request
@@ -215,15 +221,10 @@ class Voice:
         """It had gone up again before anybody could see it."""
         self._soon(lambda: self._key(False, self.pressed))
 
-    def other_key(self, escape=False):
-        """Another key while the talk key is down: that was a shortcut, not
-        speech. Between two presses only Escape calls it off."""
+    def call_off(self, held=False):
+        """Forget what is being said. held: only while the key is down."""
         if self.down or self.state != "idle":
-            self._soon(self._other_key, escape)
-
-    def _other_key(self, escape):
-        if self.state == "held" or self.state == "open" and escape:
-            self._call_off()
+            self._soon(self._call_off, held)
 
     def moved(self):
         """The user moved the mouse."""
@@ -268,7 +269,9 @@ class Voice:
     def _end(self):
         self._close().ears.stop()
 
-    def _call_off(self):
+    def _call_off(self, held=False):
+        if self.state != "held" and (held or self.state != "open"):
+            return
         s = self._close()
         s.over = True
         s.ears.cancel()
@@ -337,7 +340,7 @@ class Voice:
                 self._finished(s.notes[-1])
         else:
             if qh_early.corrects(text):
-                self.hands.stop()
+                self.hands.drop()
             ask()
 
     def _ask(self, s, text, event):
@@ -405,8 +408,9 @@ class Hands:
     other in the server's main thread, with the popup and the stop.
     jobs: put(("job", function)) runs it there."""
 
-    def __init__(self, server, ctx, jobs):
+    def __init__(self, server, ctx, jobs, said=None):
         self.q, self.ctx, self.jobs = server, ctx, jobs
+        self.said = said     # of a running chat
         self.programs = None, None
 
     def _call(self, tool, **args):
@@ -479,7 +483,8 @@ class Hands:
             if p.conf >= 55 and 2 <= len(p.text.strip()) <= 48])
 
     def eyes(self):
-        if not isinstance(self.ctx.get("capture"), self.q.CaptureAdapter):
+        if HIDDEN or not isinstance(self.ctx.get("capture"),
+                                    self.q.CaptureAdapter):
             return None
 
         def start():
@@ -536,6 +541,10 @@ class Hands:
                                 stopped_why="you said stop")
         self.q.cue_stopped(self.ctx)
 
+    def drop(self):
+        if not self.said:  # that ends the call itself, with the words
+            self.stop()
+
     def again(self):
         """A new spoken request ends a stop, as Enter in the chat does."""
         with self.ctx["cancel_lock"]:
@@ -566,7 +575,7 @@ class Hands:
 session = None   # of qh_talk.py, when that started this server
 
 
-def attach(server, ctx, jobs, stdout_lock):
+def attach(server, ctx, jobs):
     """The server calls this when it starts. Nothing listens unless a talk
     key is set or this process was started by one."""
     if session:
@@ -576,16 +585,21 @@ def attach(server, ctx, jobs, stdout_lock):
     if not name:
         return
 
+    said = qh_said.Said(server, ctx, qh_early.corrects)
+
     def send(text):
-        server.send({"jsonrpc": "2.0",
-                     "method": "notifications/claude/channel",
-                     "params": {"content": text}}, stdout_lock)
-    voice = Voice(Hands(server, ctx, jobs), send, lambda *a: ctx.get(
+        if not said.send(text):
+            voice.tell("off", "this chat does not listen: see qh_said.py")
+    voice = Voice(Hands(server, ctx, jobs, said), send, lambda *a: ctx.get(
         "show_words", show_nothing)(*a))
     ctx["voice"], ctx["talk"] = voice, talk(voice, name)
-    ctx["capabilities"] = {"experimental": {"claude/channel": {}}}
-    ctx["instructions"] = (" A <channel source=\"qwen-hands\"> message is "
-                           "what the user just said to you. " + SPOKEN)
+    ctx["run"], ctx["instructions"] = said.run, " " + SPOKEN
+    if HIDDEN:  # nobody watches the user's keyboard there
+        threading.Thread(target=watch, args=(ctx["talk"], name),
+                         daemon=True).start()
+
+
+SHORTCUTS = ("CTRL", "ALT", "SHIFT", "META")
 
 
 def talk(voice, name):
@@ -599,7 +613,32 @@ def talk(voice, name):
             if value != 2:  # 2: it is still down
                 voice.key(value == 1)
             return True
-        if value == 1 and pressed < 0x100:  # not a mouse button
-            voice.other_key(pressed == ecodes.KEY_ESC)
+        if value == 1 and pressed == ecodes.KEY_ESC:
+            voice.call_off()
+        elif value == 1 and pressed < 0x100 and name.endswith(SHORTCUTS):
+            voice.call_off(held=True)  # Ctrl+C is not speech
         return False
     return on_key
+
+
+def watch(on_key, name, again_s=2.0):
+    """Reads the keyboards that have the talk key, for nothing else."""
+    import evdev
+    code, known = getattr(evdev.ecodes, name), {}
+    keys = selectors.DefaultSelector()
+    while True:
+        for path in set(evdev.list_devices()) - set(known):
+            try:
+                known[path] = d = evdev.InputDevice(path)
+                if code in d.capabilities().get(evdev.ecodes.EV_KEY, ()):
+                    keys.register(d, selectors.EVENT_READ)
+            except OSError:  # not ready yet
+                known.pop(path, None)
+        for key, _ in keys.select(again_s):  # then: is there a new one?
+            try:
+                for e in key.fileobj.read():
+                    if e.type == evdev.ecodes.EV_KEY:
+                        on_key(e.code, e.value)
+            except OSError:  # unplugged
+                keys.unregister(key.fileobj)
+                known.pop(key.fileobj.path, None)

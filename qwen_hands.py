@@ -6996,7 +6996,7 @@ def handle(msg, ctx):
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
             "protocolVersion": pv if pv in PROTOCOL_VERSIONS
             else PROTOCOL_VERSIONS[-1],
-            "capabilities": {"tools": {}, **ctx.get("capabilities", {})},
+            "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
             "instructions": SERVER_INSTRUCTIONS + ctx.get("instructions", ""),
         }}
@@ -7264,7 +7264,7 @@ def main(argv=None):
     stdout_lock = threading.Lock()
     if os.environ.get("QWEN_HANDS_TALK_KEY") or "qh_voice" in sys.modules:
         import qh_voice
-        qh_voice.attach(sys.modules[__name__], ctx, out_q, stdout_lock)
+        qh_voice.attach(sys.modules[__name__], ctx, out_q)
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)
     reader.start()
@@ -7284,7 +7284,7 @@ def main(argv=None):
             continue
         msg = payload
         try:
-            resp = run_message(msg, ctx)
+            resp = ctx.get("run", run_message)(msg, ctx)  # see qh_said
         except Exception as e:  # belt and suspenders: never crash
             log("handler crashed: %r" % e)
             resp = {"jsonrpc": "2.0", "id": (msg.get("id")

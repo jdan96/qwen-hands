@@ -32,7 +32,7 @@ os.environ.setdefault("QWEN_HANDS_EARS_PYTHON", os.path.join(
 
 import qh_this  # noqa: E402
 import qh_voice  # noqa: E402
-from voice_lines import LINES  # noqa: E402
+from voice_lines import LINES, MORE, POINT  # noqa: E402
 from voice_text import errors, plain, understood  # noqa: E402
 
 os.environ.setdefault("QWEN_HANDS_EARS_MODEL", os.path.join(
@@ -51,12 +51,6 @@ FREE = ["Ask to open the program you use most.",
         "Ask for something, and correct yourself in the middle."]
 SPOTS = {"red": (.18, .35, "#e5484d"), "blue": (.82, .35, "#3e8bff"),
          "green": (.18, .78, "#30a46c"), "yellow": (.82, .78, "#f5d90a")}
-POINT = [("Move this over there.", "en", "red", "blue"),
-         ("Copia esto y pégalo ahí.", "es", "green", "yellow"),
-         ("Move isto para ali.", "pt", "blue", "green"),
-         ("Copy this and put it here.", "en", "yellow", "red"),
-         ("Mueve este archivo allí.", "es", "blue", "red"),
-         ("Copia isto e cola aqui.", "pt", "red", "green")]
 LANGUAGE = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 
 
@@ -185,10 +179,11 @@ class Window(W.QWidget):
             self.hint.setText("Listening. Let go when you have finished.")
             wav = os.path.join(self.folder, "%03d.wav" % self.at)
             events = self.events = []
-            file = CLIPS and os.path.join(CLIPS, "quiet", "%s-%s.wav" % (
-                self.page.get("id", "en01"), {"en": "ryan", "es": "davefx",
-                                              "pt": "faber"}[self.page.get(
-                                                  "lang", "en")]))
+            clip = self.page.get("id", "en01")
+            file = CLIPS and os.path.join(
+                CLIPS, "more" if clip in [m[0] for m in MORE] else "quiet",
+                "%s-%s.wav" % (clip, {"en": "ryan", "es": "davefx", "pt":
+                                      "faber"}[self.page.get("lang", "en")]))
             try:
                 self.ears = qh_voice.Ears(lambda ev: self.event_came.emit(
                     events, ev), file, ["--keep", wav])

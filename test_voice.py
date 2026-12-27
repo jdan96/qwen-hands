@@ -12,11 +12,18 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import qh_early
+import qh_said
 import qh_talk
 import qh_voice
 import qh_where
 from qh_early import Names
 from qh_voice import Voice
+
+try:
+    from evdev import ecodes as ec
+except ImportError:
+    ec = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -65,6 +72,8 @@ class FakeHands:
 
     def stop(self):
         self.did.append("stop")
+
+    drop = stop
 
     def again(self):
         self.did.append("again")
@@ -136,7 +145,7 @@ class KeyTests(Base):
 
     def test_a_shortcut_is_no_speech(self):
         self.press(True)
-        self.voice.other_key()
+        self.voice.call_off(held=True)
         self.settle()
         self.press(False, 1.0)
         self.assertEqual(FakeEars.all[0].told, ["cancel"])
@@ -147,16 +156,16 @@ class KeyTests(Base):
     def test_between_two_presses_only_escape_calls_it_off(self):
         self.press(True)
         self.press(False, 0.1)
-        self.voice.other_key()
+        self.voice.call_off(held=True)
         self.settle()
         self.assertEqual(self.voice.state, "open")
-        self.voice.other_key(escape=True)
+        self.voice.call_off()
         self.settle()
         self.assertEqual(self.voice.state, "idle")
         self.assertEqual(FakeEars.all[0].told, ["cancel"])
 
     def test_nothing_is_heard_without_the_key(self):
-        self.voice.other_key()
+        self.voice.call_off()
         self.voice.moved()
         self.settle()
         self.assertEqual(FakeEars.all, [])
@@ -183,7 +192,7 @@ class KeyTests(Base):
         for _ in range(3):
             self.voice.key(True)
             self.voice.moved()
-            self.voice.other_key()
+            self.voice.call_off()
             self.voice.key(False)
         self.assertLess(time.monotonic() - start, 0.1)
         gate.set()
@@ -392,15 +401,12 @@ class FollowTests(unittest.TestCase):
                          [(0, 1, 5), (3, 4, 9)])
 
 
+@unittest.skipUnless(ec, "no evdev")
 class WatcherTests(unittest.TestCase):
     """What the server's watcher of the real mouse and keyboard passes on."""
 
     def test_the_talk_key_stops_nothing(self):
         import qwen_hands as q
-        try:
-            from evdev import ecodes as ec
-        except ImportError:
-            self.skipTest("no evdev")
 
         class End(BaseException):
             pass
@@ -438,7 +444,7 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(voice.key.mock_calls,
                          [mock.call(True), mock.call(False)])
         latch.return_value.on_key.assert_called_once_with("other")  # the A
-        voice.other_key.assert_called_once_with(False)
+        voice.call_off.assert_not_called()  # they may be playing meanwhile
         latch.return_value.on_move.assert_called_once_with(40)
 
     def test_a_movement_reaches_the_voice(self):
@@ -447,6 +453,70 @@ class WatcherTests(unittest.TestCase):
         latch = q.StopLatch({"voice": voice}, active=lambda: False)
         latch.on_move(3)
         voice.moved.assert_called_once_with()
+
+
+    def test_what_calls_a_sentence_off(self):
+        for name, key, calls in (
+                ("KEY_F13", ec.KEY_W, []),
+                ("KEY_F13", ec.KEY_ESC, [mock.call()]),
+                ("KEY_RIGHTCTRL", ec.KEY_C, [mock.call(held=True)]),
+                ("KEY_RIGHTCTRL", ec.BTN_LEFT, []),
+                ("KEY_RIGHTCTRL", ec.KEY_ESC, [mock.call()])):
+            voice = mock.Mock()
+            self.assertFalse(qh_voice.talk(voice, name)(key, 1))
+            self.assertEqual(voice.call_off.mock_calls, calls, name)
+
+    def test_the_hidden_desktop_reads_only_keyboards_with_the_key(self):
+        class End(BaseException):
+            pass
+
+        class Device:
+            def __init__(self, path, keys):
+                self.path, self.keys, self.reads = path, keys, 0
+                self.fd, self.other = os.pipe()
+                os.write(self.other, b"x")
+
+            def fileno(self):
+                return self.fd
+
+            def capabilities(self):
+                return {ec.EV_KEY: self.keys}
+
+            def read(self):
+                self.reads += 1
+                if self.reads > 1:
+                    raise OSError("unplugged")
+                return [SimpleNamespace(type=ec.EV_KEY, code=ec.KEY_F13,
+                                        value=1),
+                        SimpleNamespace(type=ec.EV_SYN, code=0, value=0)]
+        there = {"a": Device("a", [ec.KEY_F13]), "b": Device("b", [ec.KEY_A])}
+        rounds, got = [], []
+
+        def devices():
+            rounds.append(1)
+            if len(rounds) > 3:
+                raise End
+            return list(there)
+        evdev = mock.Mock(ecodes=ec, list_devices=devices,
+                          InputDevice=there.get)
+        with mock.patch.dict(sys.modules, {"evdev": evdev}), \
+                self.assertRaises(End):
+            qh_voice.watch(lambda *a: got.append(a), "KEY_F13", 0.01)
+        self.assertEqual(got, [(ec.KEY_F13, 1)])
+        self.assertEqual(there["b"].reads, 0)
+        for d in there.values():
+            os.close(d.fd), os.close(d.other)
+
+    def test_the_microphone_of_the_users_own_desktop(self):
+        with mock.patch.object(qh_voice, "HIDDEN", True), \
+                mock.patch.object(qh_voice, "ears_place", lambda: (
+                    sys.executable, __file__)), \
+                mock.patch.dict(os.environ, XDG_RUNTIME_DIR="/run/x/hidden"), \
+                mock.patch.object(qh_voice.subprocess, "Popen") as popen:
+            popen.return_value.stdout = []
+            qh_voice.Ears(lambda event: None)
+        self.assertEqual(popen.call_args.kwargs["env"][
+            "PIPEWIRE_RUNTIME_DIR"], "/run/x")
 
 
 CLAUDE = r"""
@@ -503,7 +573,10 @@ class AloneTests(unittest.TestCase):
                        QWEN_HANDS_SEAT="1", QWEN_HANDS_VOICE_STAY="1",
                        QWEN_HANDS_EARS_PYTHON=ears, HOME=d,
                        QWEN_HANDS_EARS_MODEL=ears)
+            # never the real keyboard
             code = ("import sys, threading, time; import qh_talk, qh_voice\n"
+                    "qh_voice.watch = lambda *a: None\n"
+                    "qh_talk.is_down = lambda key: True\n"
                     "def up():\n"
                     "    while not qh_voice.session: time.sleep(.01)\n"
                     "    time.sleep(.5); qh_voice.session.voice.key(False)\n"
@@ -550,6 +623,126 @@ class AloneTests(unittest.TestCase):
         voice.tapped()
         voice._jobs.join()
         self.assertEqual(voice.state, "open")
+
+
+class SaidTests(unittest.TestCase):
+    """The way into a running chat: the hook that waits, and the answers of
+    the tools."""
+
+    def setUp(self):
+        import qwen_hands
+        self.q = qwen_hands
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = mock.patch.dict(os.environ, QWEN_HANDS_SAID=os.path.join(
+            folder.name, "said"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.ctx = {"cancel_lock": threading.Lock(), "cancel_ids": [],
+                    "stopped": False}
+        self.said = qh_said.Said(self.q, self.ctx, qh_early.corrects)
+        self.addCleanup(self.said.socket.close)
+        self.hooks = []
+
+    def hook(self):
+        """The real one, as Claude Code starts it."""
+        self.said.met = False
+        p = subprocess.Popen([sys.executable, "-S", qh_said.__file__],
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        end = time.monotonic() + 5
+        while not self.said.met and time.monotonic() < end:
+            time.sleep(0.005)
+        return p
+
+    def call(self, during=lambda: None, name="press"):
+        """A tool call; during() happens while it runs."""
+        def handle(msg, ctx):
+            self.ran = True
+            during()
+            return {"id": msg["id"], "result": {"content": [
+                {"type": "text", "text": "stopped" if ctx["stopped"]
+                 else "done"}]}}
+        self.ran = False
+        with mock.patch.object(self.q, "handle", handle):
+            r = self.said.run({"id": 5, "method": "tools/call", "params": {
+                "name": name}}, self.ctx)
+        self.assertEqual(r["id"], 5)
+        return [c["text"] for c in r["result"]["content"]]
+
+    def test_an_idle_chat_is_woken(self):
+        p = self.hook()
+        self.assertTrue(self.said.send("make it louder"))
+        self.assertEqual(p.wait(5), 2)
+        self.assertEqual(p.stderr.read(), qh_said.WAKE + "make it louder")
+
+    def test_one_hook_waits_and_none_stays(self):
+        first, second = self.hook(), self.hook()
+        self.assertEqual(first.wait(5), 0)
+        self.said._wake("x")
+        self.assertEqual(second.wait(5), 2)
+
+    def test_words_during_a_call_go_along_with_its_answer(self):
+        self.assertEqual(self.call(lambda: self.said.send("and save it")),
+                         ["done", qh_said.ALONG + "and save it"])
+        self.assertEqual(self.call(), ["done"])
+
+    def test_a_correction_ends_the_call_and_is_its_answer(self):
+        self.assertEqual(self.call(lambda: self.said.send("No, the other.")),
+                         [qh_said.INSTEAD + "No, the other."])
+        self.assertFalse(self.ctx["stopped"])
+        self.assertEqual(self.call(), ["done"])
+
+    def test_a_correction_before_a_call_takes_its_place(self):
+        self.said.send("no, the other one")
+        self.assertEqual(self.call(), [qh_said.INSTEAD + "no, the other one"])
+        self.assertFalse(self.ran)
+
+    def test_what_is_said_between_two_calls_is_kept(self):
+        self.assertFalse(self.said.send("and save it"))  # no hook was here
+        self.assertEqual(self.call(name="hook"), ["done"])
+        p = self.hook()
+        self.assertEqual(p.wait(5), 2)
+        self.assertEqual(self.call(), ["done"])
+
+    def test_the_hook_ends_with_the_server(self):
+        p = self.hook()
+        self.said.waiter.close()
+        self.assertEqual(p.wait(5), 0)
+
+    def test_the_hook_starts_before_the_server(self):
+        self.said.socket.close()
+        os.unlink(os.environ["QWEN_HANDS_SAID"])
+        with mock.patch.object(qh_said, "WAIT_S", 0):
+            self.assertEqual(qh_said.main(), 0)
+        p = subprocess.Popen([sys.executable, "-S", qh_said.__file__],
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.stderr.close)
+        time.sleep(0.3)
+        self.assertIsNone(p.poll())
+        said = qh_said.Said(self.q, self.ctx, qh_early.corrects)
+        self.addCleanup(said.socket.close)
+        said.send("make it louder")
+        self.assertEqual(p.wait(5), 2)
+
+    def test_the_hook_and_the_server_find_each_other(self):
+        code = ("import os, subprocess, sys; print(os.getpid(), flush=True)\n"
+                "for how in ('exec', 'true;'):\n"
+                "    subprocess.run(how + ' %s -c \"import qh_said;"
+                "print(qh_said.place())\"', shell=True)\n" % sys.executable)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "claude")
+            with open(path, "w") as f:
+                f.write("#!%s\n%s" % (sys.executable, code))
+            os.chmod(path, 0o755)
+            env = dict(os.environ, PYTHONPATH=HERE)
+            del env["QWEN_HANDS_SAID"]
+            out = subprocess.run([path], env=env, capture_output=True,
+                                 text=True).stdout.split()
+        self.assertEqual(out[1], out[2])
+        self.assertTrue(out[1].endswith("qwen-hands-said." + out[0]), out)
 
 
 class HandsTests(unittest.TestCase):

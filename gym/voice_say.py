@@ -1,13 +1,14 @@
 """Make the test speech for gym/voice_engines.py with Piper voices, as files;
 nothing is played.
 
-    PIPER_PYTHON gym/voice_say.py OUT_FOLDER VOICE_FOLDER...
+    PIPER_PYTHON gym/voice_say.py OUT_FOLDER VOICE_FOLDER... [--more]
 
 Each clip is OUT/<condition>/<id>-<voice>.wav (16 kHz, one channel, 0.3 s
 before the first word, 0.25 s after the last) and a line in OUT/clips.json:
 {file, id, lang, voice, condition, text, must, end: when the last word
 ends}. A synthetic voice is easier than a person: it
 has one accent, never mumbles and stands at one distance from the microphone.
+--more: only OUT/more, the sentences of the other tests.
 """
 import glob
 import json
@@ -19,7 +20,7 @@ from voice_calm import onnx_options  # before numpy: it sets the thread counts
 
 import numpy as np
 
-from voice_lines import LINES, NAMES, OPEN
+from voice_lines import LINES, MORE, NAMES, OPEN
 
 RATE = 16000
 # voice file, speaker, short name. The l2arctic ones speak English with the
@@ -124,6 +125,8 @@ def loud_end(x):
 
 
 def main(out, *folders):
+    more = "--more" in folders
+    folders = [f for f in folders if f != "--more"]
     speaker, clips, rnd = Speaker(folders), [], np.random.default_rng(3)
     babble = np.concatenate([speaker.say(
         "The enemy is behind the gate, take the left road and hold your fire "
@@ -159,6 +162,11 @@ def main(out, *folders):
         x = np.resize(babble[a:], n)
         return x / np.sqrt(np.mean(x ** 2))
 
+    for key, lang, text in MORE:
+        clip("more", key, lang, text, "", None, VOICES[lang][0])
+    del clips[:]
+    if more:
+        return
     for key, lang, text, must, say in LINES:
         for voice in VOICES[lang]:
             clip("quiet", key, lang, text, must, say, voice)

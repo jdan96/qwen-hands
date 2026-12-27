@@ -85,6 +85,8 @@ class Later:
     def stop(self):
         self._soon(lambda hands: hands.stop())
 
+    drop = stop
+
     def eyes(self):
         """Its first look waits, in the thread of Follow."""
         later = self
@@ -136,9 +138,11 @@ class Session:
         if ctx.get("show_words"):
             self.voice.show = ctx["show_words"]
         self.hands.arrive(Hands(server, ctx, jobs))
-        if not os.environ.get("QWEN_HANDS_SEAT"):
-            threading.Thread(target=self._still_down, args=(ctx,),
-                             daemon=True).start()
+        if qh_voice.HIDDEN:
+            threading.Thread(target=qh_voice.watch, args=(
+                ctx["talk"], self.key), daemon=True).start()
+        threading.Thread(target=self._still_down, args=(ctx,),
+                         daemon=True).start()
 
     def _still_down(self, ctx):
         """The key may have gone up before anybody watched it: a tap."""

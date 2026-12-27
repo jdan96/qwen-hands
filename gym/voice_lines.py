@@ -179,3 +179,16 @@ NAMES = [
     ("Flatseal", "Flat sil", "Flét sil"),
 ]
 OPEN = {"en": "Open {}.", "es": "Abre {}.", "pt": "Abre o {}."}
+
+# for the other tests: while the first word is said the pointer is at the
+# first colour, then it goes to the second
+POINT = [("Move this over there.", "en", "red", "blue"),
+         ("Copia esto y pégalo ahí.", "es", "green", "yellow"),
+         ("Move isto para ali.", "pt", "blue", "green"),
+         ("Copy this and put it here.", "en", "yellow", "red"),
+         ("Mueve este archivo allí.", "es", "blue", "red"),
+         ("Copia isto e cola aqui.", "pt", "red", "green")]
+
+MORE = [("count", "en", "One, two, three, four, five."),
+        ("no", "en", "No, I mean English.")] + [
+    ("this%d" % k, lang, text) for k, (text, lang, _, _) in enumerate(POINT)]

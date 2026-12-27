@@ -10,7 +10,7 @@ VOICE_PORT  a socket file. The server then runs with its real main loop and
             Lines from it: {"show": [...]} what the bubble would show,
             {"heard": {...}} from the listener, {"step": [kind, name]} done
             without the AI, {"send": text} for the AI; each has "t".
-VOICE_WAY   "channel": the text goes into the running chat instead"""
+VOICE_WAY   "running": the text goes into the running chat, see qh_said.py"""
 import json
 import os
 import signal
@@ -54,9 +54,9 @@ def with_voice(q, ctx, inp, out):
                 on(event)
             super().__init__(both, file)
 
-    def attach(server, ctx, jobs, stdout_lock, _old=qh_voice.attach):
+    def attach(server, ctx, jobs, _old=qh_voice.attach):
         ctx["show_words"] = lambda *a: tell(show=a)
-        _old(server, ctx, jobs, stdout_lock)
+        _old(server, ctx, jobs)
         voice = ctx["voice"]
         voice.ears_for = Ears
         start = voice.hands.start
@@ -65,8 +65,16 @@ def with_voice(q, ctx, inp, out):
             tell(step=step[:2])
             start(step, then)
         voice.hands.start = step_too
-        if os.environ.get("VOICE_WAY") != "channel":
-            voice.send = lambda text: tell(send=text)
+        into_the_chat = voice.send
+        running = os.environ.get("VOICE_WAY") == "running"
+        if not running:
+            voice.hands.said = None
+
+        def send(text):
+            tell(send=text)
+            if running:
+                into_the_chat(text)
+        voice.send = send
 
         def listen():
             while True:
