@@ -90,19 +90,35 @@ What `do` and `go` learn stays on your computer, in `~/.local/share/qwen-hands`.
 
 ## A desktop of its own
 
-On Linux, the AI can also work on a hidden desktop, while you go on with your own mouse and keyboard. This is new. It needs `sway`, and one build:
+On Linux, the AI can also work on a hidden desktop, while you go on with your own mouse and keyboard. It needs `sway`, and one build:
 
 ```bash
 sudo pacman -S --needed sway && sh hidden/build.sh
-claude mcp add --scope user qwen-hands-hidden -- python3 "$PWD/qh_hidden.py"
+claude mcp add --env QWEN_HANDS_HIDDEN_VIEW=1 --scope user qwen-hands-hidden -- python3 "$PWD/qh_hidden.py"
 ```
 
-With `QWEN_HANDS_HIDDEN_VIEW=1` a small window shows what happens there. Good to know:
+A window shows live what happens there, with a line that says what the AI is doing. You only watch: your mouse and keys do nothing in there. Press **Esc twice** in that window to take over. The AI lets go, and your mouse and keyboard work in there. **Right Ctrl**, or the button in the line, lets the AI go on; it learns that the screen may have changed.
+
+The window opens without taking your focus. On niri, these windows get a row of their own above the others, called "hands", which comes with the first one and goes with the last. On Sway they open on a workspace with that name. I haven't tried it on other desktops yet, and the window needs Wayland.
+
+A program that should stay open when the AI's session ends, like a game, gets a desktop with a name:
+
+```bash
+python3 qh_hidden.py open --name game --size 1920x1080 PROGRAM
+python3 qh_hidden.py list          # what runs there, and who has the mouse
+python3 qh_hidden.py show game     # its window, if you closed it
+python3 qh_hidden.py close game    # asks its programs to close, so they can save
+```
+
+The AI works in it if its server has `QWEN_HANDS_HIDDEN_NAME=game`.
+
+Good to know:
 
 - It uses your real files and settings; only the screen, mouse and keyboard are separate.
-- The stop keys don't work there, because you may be typing elsewhere. Stop it from your AI app.
 - A program that is already open on your desktop may open its new window there instead.
-- It runs Wayland programs only, and isn't made for games.
+- Closing the window doesn't stop the AI. Without an AI at work in there, it closes the programs, like any window.
+- When the AI's session ends, the programs it opened are asked to close. If one asks about unsaved work, its window stays until you answer.
+- Programs in there make no sound, unless you allow it. This and the size are under Settings below.
 
 ## Desktops
 
@@ -166,6 +182,7 @@ Install your distro's versions of these, then run `SKIP_PACKAGES=1 ./install.sh`
 - `tesseract` and its English language data, for clicking by name and `replay`. Other languages work too if you install their data
 - `qml6` and `layer-shell-qt` for the popup
 - `python-gobject` and `at-spi2-core` for `elements`
+- `sway` for the hidden desktop, and for its window the development files of EGL, GLES, gbm, pango and fontconfig
 
 The script also gives you access to `/dev/uinput` (the virtual mouse) and adds you to the `input` group, so qwen-hands can notice when you take over. Any program you run can then read your keyboard and mouse directly.
 
@@ -213,6 +230,20 @@ Environment variables for the server:
 | `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |
 | `QWEN_HANDS_TIMING` | Path of a file that gets one line per call: how long it took and on what |
 | `QWEN_HANDS_FAKE` | Path of a log file. Nothing real happens; every action is written there |
+
+For the hidden desktop (`qh_hidden.py`):
+
+| Variable | What it does |
+|---|---|
+| `QWEN_HANDS_HIDDEN_VIEW=1` | Shows it in a window. With `open` there is always one |
+| `QWEN_HANDS_HIDDEN_NAME` | Works in the desktop with that name. If there is none, it starts one |
+| `QWEN_HANDS_HIDDEN_SIZE` | Size of its screen, `1600x1000` by default. `1920x1080@120Hz` also sets how often it can draw |
+| `QWEN_HANDS_HIDDEN_RESIZE=1` | Its screen gets the size of the window, instead of being scaled to it |
+| `QWEN_HANDS_HIDDEN_WORKSPACE` | Where the window opens on niri and Sway, `hands` by default. Empty: where your desktop puts it |
+| `QWEN_HANDS_HIDDEN_BACK` | The keys that give the mouse back to the AI, `Control_R Pause` by default |
+| `QWEN_HANDS_HIDDEN_SOUND=1` | Its programs may play sound |
+| `QWEN_HANDS_HIDDEN_X=1` | The graphics card draws, even when no window shows it. For games |
+| `QWEN_HANDS_HIDDEN_FILM` | A folder that gets a picture of every change, at most ten a second |
 
 **Two settings for Claude Code.** They save the first look and the last answer of a task. In my test (three rounds of 20 small jobs) the jobs took about 10% less time. The first one sends the words of the window in front along with your request, only when you mention qwen-hands or it acted in the last 10 minutes. The second one ends the turn as soon as the end of the task is proven. Add them to `~/.claude/settings.json`:
 
