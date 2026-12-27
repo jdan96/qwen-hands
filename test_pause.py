@@ -380,6 +380,22 @@ class StepTests(Case):
         self.assertEqual(len(tries), 2)
         self.assertIn((300, 300), self.sent)  # what it was over is under it
 
+    def test_a_tool_that_says_itself_what_is_left(self):
+        """A form: the values that have no place yet, not all of them."""
+        ran = []
+
+        def fill(args, ctx):
+            ran.append(args["values"])
+            if len(ran) == 1:
+                self.pauser.on_move(90)
+                ctx["_left"] = {"values": {"City": "Leon"}}
+                self.pauser.gate()
+            return {"content": [{"type": "text", "text": "filled."}]}
+        values = {"Name": "Ana", "City": "Leon"}
+        result = self.step(fill, "fill", {"values": values})
+        self.assertEqual(result["content"][0]["text"], "filled.")
+        self.assertEqual(ran, [values, {"City": "Leon"}])
+
     def test_a_program_that_is_not_paused_runs_once(self):
         do, tries = self.cut(lambda ctx: None)
         self.step(do)

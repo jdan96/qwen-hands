@@ -5861,7 +5861,8 @@ TOOL_FUNCS = {
 }
 for _name in set(RECORDED) & set(TOOL_FUNCS):  # not wait: run_actions' own
     TOOL_FUNCS[_name] = recorded(_name, TOOL_FUNCS[_name])
-for _name in qh_pause.STEPS:  # outermost: a pause may cut each of them short
+for _name in set(qh_pause.STEPS) & set(TOOL_FUNCS):
+    # outermost: a pause may cut each of them short
     TOOL_FUNCS[_name] = qh_pause.resumable(_name, TOOL_FUNCS[_name])
 batch_wait = qh_pause.resumable("wait", batch_wait)
 

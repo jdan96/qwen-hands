@@ -63,7 +63,8 @@ NOT_FOR_WINDOWS = {113, 114, 115, 119, 163, 164, 165, 166, 168, 190, 200, 201,
 LOOKING = ("look", "elements")       # only for the user's own windows
 ANYWHERE = ("open_app", "focus")     # they do not care what is in front
 BLIND = ("press", "type_text")       # they go where the keyboard is
-STEPS = LOOKING + ANYWHERE + BLIND + ("click", "move", "drag", "scroll", "go")
+STEPS = LOOKING + ANYWHERE + BLIND + ("click", "move", "drag", "scroll", "go",
+                                      "fill")
 
 
 # --------------------------------------------------------------------------
@@ -704,7 +705,11 @@ class Pauser:
                 ctx["_finder"].read_from, ctx["_finder"].views = None, []
             if ctx.get("_guide"):
                 ctx["_guide"].pending = None  # not by that click alone
-            rest = left_of(name, todo, sent, bool(result))
+            rest, left = left_of(name, todo, sent, bool(result)), \
+                ctx.pop("_left", None)
+            if left is not None:  # a form knows which values have no place
+                rest = left if left.get("values") or left.get("if_there") or \
+                    ctx.get("_ahead") else None
             if rest is None:
                 return result or {"content": [{"type": "text",
                                                "text": "done."}]}
