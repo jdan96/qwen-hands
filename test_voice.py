@@ -726,6 +726,24 @@ sys.stdin.read()""")
         self.wait("result", 2)
         self.assertTrue(chat.idle.is_set())
 
+    def test_an_answer_that_was_ended_is_not_a_result(self):
+        """It ends as with a real Claude Code: an error, and the next begins."""
+        chat = self.chat("""for line in sys.stdin:
+    if json.loads(line)["type"] == "control_request":
+        say(type="result", subtype="error_during_execution", is_error=True)
+        sys.stdin.readline()
+        say(type="result", subtype="success", result="the other one")
+        say(type="result", subtype="error_during_execution")
+    else:
+        say(type="system", subtype="init", session_id="s")""")
+        chat.ask("open the settings")
+        self.wait("ready")
+        chat.interrupt()
+        chat.ask("no, the other one")
+        self.wait("result", 2)  # an error that nobody asked for is one, too
+        self.assertEqual([k for k, _ in self.got],
+                         ["ready", "cut", "result", "result"])
+
     def test_one_that_has_ended_takes_nothing_from_the_next(self):
         chat = self.chat("""sys.stdin.readline()
 say(type="result", result="one")""")
@@ -865,6 +883,15 @@ class AloneTests(unittest.TestCase):
         ctx["show_words"] = lambda *a: shown.append("another")
         session.voice.tell("off")
         self.assertEqual(shown[-1], "another")
+
+    def test_only_a_whole_answer_ends_the_turn(self):
+        session, shown, hands = self.session(), [], FakeHands()
+        session.voice.show = lambda *a: shown.append(a)
+        session.hands.arrive(hands)
+        session._on_chat("cut", {"subtype": "error_during_execution"}, 0)
+        self.assertEqual((shown, hands.turns), ([], 0))
+        session._on_chat("result", {"result": "Done."}, 0)
+        self.assertEqual((shown, hands.turns), ([("done", "Done.")], 1))
 
     def test_claude_ends_by_itself(self):
         session, shown = self.session(), []
