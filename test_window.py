@@ -86,6 +86,14 @@ class WordsTests(unittest.TestCase):
             "total": (3, 75)}}), "3 steps in 1 min 15 s")
 
 
+    def test_a_title_that_no_window_can_have(self):
+        """4096 bytes are too much for the desktop: it ends such a window."""
+        with mock.patch.object(qh_window.subprocess, "Popen") as popen:
+            qh_window.View("wayland-1", "\u00e9" * 5000 + "\n", {},
+                           qh_window.Place(), mock.Mock())
+        self.assertEqual(popen.call_args[0][0][1:],
+                         ["wayland-1", "\u00e9" * 300])
+
     def test_two_ais_in_one_desktop(self):
         """What one of them has done does not hide what the other one does."""
         folder = self.enterContext(tempfile.TemporaryDirectory())

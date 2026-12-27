@@ -299,7 +299,7 @@ class View:
         self.buffer, self.seen = b"", False  # it has shown a picture
         self._try(where.before)
         self.it = subprocess.Popen(
-            [WINDOW, source, title], env=env, stdin=subprocess.PIPE,
+            [WINDOW, source, plain(title)], env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=log, preexec_fn=preexec,
             bufsize=0)  # so that nothing is left to write when it is gone
         self.title = title
