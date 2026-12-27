@@ -186,6 +186,26 @@ class TakingTheMouseTests(Case):
             self.key(0x110)
             self.assertTrue(self.goes_on())
 
+    def test_a_picture_for_the_ai_does_not_end_it(self):
+        """What the user did is not forgotten because the AI looked."""
+        self.pauser.waits(1)
+        self.tap(30)
+        self.assertTrue(until(lambda: self.mode() == "offer"))
+        was = self.pauser.before
+        self.pauser.seen()
+        self.assertIsNot(self.pauser.before, was)
+        time.sleep(0.4)
+        self.assertTrue(self.pauser.paused)
+        self.assertEqual(self.mode(), "offer")
+
+    def test_no_picture_of_the_window_the_user_is_in(self):
+        self.pauser.on_move(90)
+        self.saw()
+        self.ctx["_waits"] = "paused"  # the call ends, the pause does not
+        self.assertIsNone(self.pauser.away())
+        self.front = MAIL
+        self.assertIn("No picture", self.pauser.away())
+
     def test_who_takes_it_again_at_once_gets_longer(self):
         with mock.patch.object(qh_pause, "AT_ONCE_S", 9):
             rests = []
@@ -259,6 +279,39 @@ class WhenItGoesOnTests(Case):
         t.join(5)
         self.assertIn("in the chat", got[0]["content"][0]["text"])
         self.assertEqual(self.ctx["_waits"], "paused")
+
+    def allows(self, *codes):
+        """The user is in their chat (it is Mail's window here) and presses
+        these; then the AI's next call begins."""
+        self.pauser.on_move(90)
+        self.saw()
+        self.front = MAIL
+        self.tap(*codes)
+        self.assertTrue(until(lambda: self.pauser.did.get(2)))
+        self.pauser.begins()
+
+    def test_allowing_the_call_in_the_chat_says_go_on(self):
+        with mock.patch.object(q, "parent_pids", lambda: {20}):
+            self.allows(0x110)
+            self.assertTrue(self.goes_on(0.3))
+            self.allows(2)  # the "1" of a list of answers
+            self.assertTrue(self.goes_on(0.3))
+
+    def test_nothing_else_does(self):
+        with mock.patch.object(q, "parent_pids", lambda: {10}):
+            self.allows(0x110)  # a click in another window
+        with mock.patch.object(q, "parent_pids", lambda: {20}):
+            self.tap(30, 31, 32, 33)
+            until(lambda: "typed" in self.pauser.did.get(2, ()))
+            self.pauser.begins()  # they are writing something there
+            time.sleep(0.3)
+            self.assertTrue(self.pauser.paused)
+            with mock.patch.object(qh_pause, "YES_S", 0.1):
+                self.tap(0x110)
+                time.sleep(0.2)
+                self.pauser.begins()  # that click was for something else
+            time.sleep(0.3)
+            self.assertTrue(self.pauser.paused)
 
     def test_another_call_ends_a_waiting_one(self):
         self.key(0x110)  # held down

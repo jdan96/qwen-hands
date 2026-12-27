@@ -5053,7 +5053,7 @@ def tools_for_list():
     """TOOLS, with the saved skills named in run_code's description. Only the
     names: a comment comes from a program, and would be read as our words."""
     tools = []
-    for tool in TOOLS:
+    for tool in TOOLS if talks() else qh_talk.silent(TOOLS):
         if tool["name"] == "run_code":
             tool = dict(tool)
             names = [n for n, _ in list_skills()]
@@ -5973,13 +5973,18 @@ class StopLatch:
             self.stop("you moved the mouse")
 
 
+def talks():
+    """Can the banner show a pause and a question on this desktop? Elsewhere,
+    and with QWEN_HANDS_PAUSE=0, a movement stops the AI for good."""
+    return os.environ.get("QWEN_HANDS_PAUSE") != "0" and \
+        not os.environ.get("QWEN_HANDS_NO_CUE") and \
+        desktop().name not in ("macos", "gnome", "x11")
+
+
 def new_latch(ctx):
-    """What hears of the user's input: a pause where the banner can show it
-    (QWEN_HANDS_PAUSE=0: never), else a movement stops the AI for good."""
+    """What hears of the user's input: a pause, or the end of it."""
     latch = StopLatch(ctx, may_allow=lambda: enter_is_for_ai(ctx))
-    if os.environ.get("QWEN_HANDS_PAUSE") != "0" and ctx.get("fake") is None \
-            and not os.environ.get("QWEN_HANDS_NO_CUE") and \
-            desktop().name != "macos" and not noctalia_popup() and \
+    if talks() and ctx.get("fake") is None and not noctalia_popup() and \
             _popup.command():
         q = sys.modules[__name__]
         ctx["pauser"] = latch = qh_pause.Pauser(ctx, q, latch)
@@ -7089,11 +7094,9 @@ SERVER_INSTRUCTIONS = (
     "each remark makes them wait. In the call "
     "that ends the task always give finish={when, say}: words that will "
     "prove it and your closing sentence; after TASK DONE write nothing "
-    "more. Without it, end with one short sentence. What only the user can "
-    "decide you ask with ask(), on their screen. The dark strip at the top "
-    "centre of the screen is qwen-hands' own sign for the user (it names your "
-    "step): not part of any app, never click it. When the user takes the "
-    "mouse, the hands wait and go on by themselves; Esc twice stops you.")
+    "more. Without it, end with one short sentence. The dark strip at the top centre of the "
+    "screen is qwen-hands' own sign for the user (it names your step): not "
+    "part of any app, never click it.")
 if sys.platform == "darwin":
     SERVER_INSTRUCTIONS += (
         " This is a Mac: super is the Command key and alt is Option, so copy "
@@ -7129,7 +7132,8 @@ def handle(msg, ctx):
             else PROTOCOL_VERSIONS[-1],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
-            "instructions": SERVER_INSTRUCTIONS,
+            "instructions": SERVER_INSTRUCTIONS + (
+                qh_talk.TALKS if talks() else qh_talk.STOPS),
         }}
 
     if method == "notifications/initialized":

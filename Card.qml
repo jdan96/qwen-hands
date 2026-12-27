@@ -17,6 +17,7 @@ Item {
     property bool typing: false      // it has the keyboard
     signal heard(var what)
     signal keyboard(bool wanted)     // it wants it, or gives it back
+    property double since: 0         // when it came up, or came back
 
     readonly property string kind: view.kind || ""
     readonly property var choices: view.choices || []
@@ -39,12 +40,12 @@ Item {
 
     onViewChanged: {
         if (!view.id || view.id === last.id) return;
-        last.id = view.id; last.at = Date.now();
+        last.id = view.id; since = Date.now();
         open = false; at = 0; sent = false; field.text = ""; page.contentY = 0;
         secs = view.wait || 0;
     }
     onTypingChanged: if (typing) take()
-    QtObject { id: last; property int id: -1; property double at: 0 }
+    QtObject { id: last; property int id: -1 }
 
     onVisibleChanged: body.out = visible
     function take() { (writes ? field : keys).forceActiveFocus(); }
@@ -191,7 +192,7 @@ Item {
                         anchors.fill: parent; hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         // one that was on its way to something else is no answer
-                        onClicked: if (Date.now() - last.at > 500) card.pick(choice.index)
+                        onClicked: if (Date.now() - card.since > 500) card.pick(choice.index)
                     }
                 }
             }

@@ -129,8 +129,8 @@ With `QWEN_HANDS_HIDDEN_VIEW=1` a small window shows what happens there. Good to
 | Desktop | State |
 |---|---|
 | niri | Works. I use it every day |
-| KDE Plasma 6 | New. Pictures, windows and the popup work in a test session; mouse and typing haven't been tried on a real one yet. Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
-| Sway | Pictures, windows and elements work in a test session |
+| KDE Plasma 6 | New. Pictures, windows, the banner and its questions work in a test session; mouse and typing haven't been tried on a real one yet. Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
+| Sway | Pictures, windows, elements, the banner and its questions work in a test session |
 | Hyprland, X11 | Written, not tried on a real one yet |
 | macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac with macOS 27, the only one tried. A second display and other Spaces haven't been tried |
 

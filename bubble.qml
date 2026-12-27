@@ -66,7 +66,7 @@ QtObject {
                     app.show = true;
                     if (v.sight.n !== lock.sight.n) lock.sight = v.sight;
                 }
-                if (!v.card || v.card.id !== card.view.id) app.typing = false;
+                if (!v.card || v.card.id !== card.view.id || app.hide) app.typing = false;
                 if (v.card && JSON.stringify(v.card) !== JSON.stringify(card.view)) card.view = v.card;
                 app.open = !!v.card;
                 if ((v.keys || 0) !== app.keys) { app.keys = v.keys || 0; app.typing = app.open && app.keys > 0; }
@@ -139,7 +139,7 @@ QtObject {
         LayerShell.Window.keyboardInteractivity: app.typing ? LayerShell.Window.KeyboardInteractivityExclusive : LayerShell.Window.KeyboardInteractivityNone
         LayerShell.Window.exclusionZone: -1
         onHeightChanged: if (app.open) app.tell({tall: height})
-        onVisibleChanged: if (visible) app.tell({tall: height}); else off.restart()
+        onVisibleChanged: if (visible) { card.since = Date.now(); app.tell({tall: height}); } else off.restart()
         onActiveChanged: app.tell({typing: active && app.typing})
         Card {
             id: card

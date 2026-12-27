@@ -43,6 +43,11 @@ GONE_S = 0.4           # longest wait for a card to leave the screen
 WAKE_S = 1.5           # so long qh_reply.py looks for the server
 REPLY_S = 6.0          # a short answer stays so long when they can reply
 NOT_READ = "Noted. The AI reads it with your next message in the chat."
+# for the AI, at the end of what it is told about the hands
+TALKS = " What only the user can decide you ask with ask(), on their screen. "\
+    "When they take the mouse, the hands wait and go on by themselves; Esc "\
+    "twice stops you."
+STOPS = " The user stops you by moving the mouse or pressing Esc twice."
 
 
 # --------------------------------------------------------------------------
@@ -51,6 +56,16 @@ NOT_READ = "Noted. The AI reads it with your next message in the chat."
 
 def begin(ctx, q, pauser):
     ctx["talk"] = Talk(ctx, q, pauser)
+
+
+def silent(tools):
+    """The tools for a desktop where nothing can be said on the screen."""
+    tools = [json.loads(json.dumps(t).replace(
+        "focus, open_app or ask", "focus or open_app"))
+        for t in tools if t["name"] != "ask"]
+    for tool in tools:
+        tool["inputSchema"].get("properties", {}).pop("say", None)
+    return tools
 
 
 def say(ctx, text):
@@ -517,14 +532,16 @@ class Talk:
     def _give_way(self, number):
         """Two AIs may work by turns: while the other one acts, this card is
         not in its way (it would read it, or click on it). Nor does it lie
-        under a newer one of the other's."""
+        under a newer one of the other's. But nobody loses the line they are
+        writing."""
         while True:
             time.sleep(0.4)
             with self.come:
                 if not self.card or self.card["id"] != number:
                     return
-                other = another_acts(self.q._turn) or not on_top(
-                    self.q.private_tmp())
+                other = not self.typing and (
+                    another_acts(self.q._turn) or
+                    not on_top(self.q.private_tmp()))
                 if other != self.hidden:
                     self.hidden = other
                     self.popup._change(hide=other)
@@ -654,9 +671,12 @@ def listen(proc, heard, log):
 
 def outlives(popup):
     """Does what stands there stay when the server ends? An answer does; a
-    question would have nobody to hear the reply."""
-    return popup.proc is not None and bool(popup.view.get("alone")) and \
-        (popup.view.get("card") or {}).get("kind") == "answer"
+    question would have nobody to hear the reply. (Nor does one that is
+    hidden: nobody would be left to show it again.)"""
+    view = popup.view
+    return popup.proc is not None and bool(view.get("alone")) and \
+        not view.get("hide") and \
+        (view.get("card") or {}).get("kind") == "answer"
 
 
 def leave_card(popup, folder):

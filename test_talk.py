@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import wave
 from unittest import mock
@@ -103,6 +104,16 @@ class AskTests(Case):
         self.talk.hidden = False
         self.tap(29, 29)
         self.assertGreater(self.view["keys"], 0)
+
+    def test_it_makes_room_but_not_while_they_write(self):
+        with mock.patch.object(qh_talk, "another_acts", lambda turn: True):
+            self.ask()
+            self.assertTrue(until(lambda: self.view.get("hide"), 2))
+        self.assertTrue(until(lambda: not self.view["hide"], 2))
+        self.heard({"typing": True})
+        with mock.patch.object(qh_talk, "another_acts", lambda turn: True):
+            time.sleep(0.6)
+            self.assertFalse(self.view["hide"])
 
     def test_nothing_that_cannot_be_asked(self):
         for args in ({}, {"question": " "}, {"question": "A?", "choices": "B"},
@@ -276,8 +287,9 @@ class AnswerTests(Case):
         for kind, want in (("answer", True), ("ask", False)):
             popup.view = {"alone": True, "card": {"kind": kind}}
             self.assertEqual(qh_talk.outlives(popup), want)
-        popup.view = {"card": {"kind": "answer"}}
-        self.assertFalse(qh_talk.outlives(popup))
+        for view in ({}, {"alone": True, "hide": True}):
+            popup.view = dict(view, card={"kind": "answer"})
+            self.assertFalse(qh_talk.outlives(popup))
 
     def test_the_closing_sentence_may_be_a_whole_answer(self):
         _, say = q.finish_arg({"finish": {"when": "Saved", "say":
@@ -444,6 +456,38 @@ class SmallThingsTests(unittest.TestCase):
         self.assertTrue(qh_talk.another_acts(turn))
         other.communicate()
         self.assertFalse(qh_talk.another_acts(turn))
+
+    def test_where_the_banner_cannot_ask(self):
+        """There the AI is told what it always was, and gets no tool that
+        would only fail."""
+        def offered(name, **env):
+            with mock.patch.object(q, "desktop", lambda: types.SimpleNamespace(
+                    name=name)), mock.patch.dict(os.environ, env):
+                tools = {t["name"]: t for t in q.tools_for_list()}
+                text = q.handle({"id": 1, "method": "initialize",
+                                 "params": {}}, {})["result"]["instructions"]
+            return tools, text
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("QWEN_HANDS_NO_CUE", "QWEN_HANDS_PAUSE")}
+        with mock.patch.dict(os.environ, clean, clear=True):
+            for name in ("niri", "kde", "sway", "hyprland"):
+                tools, text = offered(name)
+                self.assertIn("ask", tools)
+                self.assertIn("say", tools["do"]["inputSchema"]["properties"])
+                self.assertIn("ask()", text)
+            for where in (offered("macos"), offered("gnome"), offered("x11"),
+                          offered("niri", QWEN_HANDS_PAUSE="0"),
+                          offered("niri", QWEN_HANDS_NO_CUE="1")):
+                tools, text = where
+                self.assertNotIn("ask", tools)
+                self.assertNotIn(" ask", tools["run_actions"]["inputSchema"]
+                                 ["properties"]["actions"]["description"])
+                for name in ("run_actions", "do", "run_code"):
+                    self.assertNotIn("say", tools[name]["inputSchema"]
+                                     ["properties"])
+                self.assertNotIn("ask()", text)
+                self.assertIn("stops you by moving the mouse", text)
+        self.assertIn("ask", [t["name"] for t in q.TOOLS])  # it is a copy
 
     def test_only_the_newest_card_of_several_servers_is_seen(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
