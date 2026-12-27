@@ -1773,6 +1773,7 @@ def tool_look(args, ctx):
         def read_label():
             win = focused_window(ctx) or {}
             ctx["_seen_focus"] = (win.get("id"), win.get("title"))
+            label["id"] = win.get("id")
             app = win.get("app_id") or "?"
             title = win.get("title") or ""
             label["v"] = ("%s (%s)" % (title, app) if title else app) \
@@ -1813,6 +1814,7 @@ def tool_look(args, ctx):
 
     if label_thread is not None:
         label_thread.join(2)
+    ctx["_pic"] = "id" in label and (png, (gx, gy, gw, gh), label["id"])
     text = "%dx%d px, focused window: %s" % (
         src_w, src_h, label["v"] if "v" in label else focused_label(ctx))
     text += "\n" + scale_note(ctx, (gx, gy, gw, gh), src_w)
@@ -2954,6 +2956,9 @@ def tool_click(args, ctx):
                 targets.append(map_.check(p[0], p[1]))
             except ValueError as e:
                 return err_result(str(e))
+        wrong = moved_since(ctx, targets)
+        if wrong:
+            return err_result(wrong)
     if words:
         finder(ctx).note(targets[-1], words,
                          quick=args.get("field") is not None)
@@ -3723,6 +3728,61 @@ def focus_guard(ctx):
                       "type." % (seen[1], now.get("title")))
 
 
+MOVED_BOX = (220, 130)  # half the size of the place that is compared: also
+#                         the words around it, as buttons may look the same
+MOVED_TILE = 12         # it is compared in squares, so that one word counts
+MOVED_SHARE = 0.15      # of the pixels of a square may look different
+
+
+def looks_other(was, now):
+    """Do two pictures of a place differ by as much as a word?"""
+    import numpy as np
+    size = max(1, was.width // 2), max(1, was.height // 2)
+    a, b = (np.asarray(i.resize(size, Image.BOX), np.int16)
+            for i in (was, now))
+    off = np.abs(a - b).max(axis=2) > 48
+    t = MOVED_TILE
+    return any(off[y:y + t, x:x + t].mean() > MOVED_SHARE
+               for y in range(0, off.shape[0], t)
+               for x in range(0, off.shape[1], t)
+               if min(off.shape[0] - y, off.shape[1] - x) >= t // 2 or
+               off.shape[0] < t or off.shape[1] < t)
+
+
+def moved_since(ctx, targets):
+    """Places in pixels belong to the picture the model saw. When another
+    window has the focus since then, and a place looks different now, what
+    was there has probably moved: says so, or None. Costs nothing while the
+    same window stays in front."""
+    pic = ctx.get("_pic")
+    if not pic or ctx.get("_in_code") or ctx.get("_replaying") or \
+            (focused_window(ctx) or {}).get("id") == pic[2] or \
+            (focused_window(ctx, fresh=True) or {}).get("id") == pic[2]:
+        return None
+    try:
+        settle(ctx)  # the other window may still be opening or closing
+        old, (gx, gy, gw, gh) = _rgb(pic[0]), pic[1]
+        for x, y in targets:
+            x0, x1 = max(gx, x - MOVED_BOX[0]), min(gx + gw, x + MOVED_BOX[0])
+            y0, y1 = max(gy, y - MOVED_BOX[1]), min(gy + gh, y + MOVED_BOX[1])
+            box = [int(round(v)) for v in (
+                (x0 - gx) * old.width / gw, (y0 - gy) * old.height / gh,
+                (x1 - gx) * old.width / gw, (y1 - gy) * old.height / gh)]
+            was = old.crop(box)
+            now = _rgb(capture(ctx, int(x0), int(y0), int(x1 - x0),
+                               int(y1 - y0)))
+            if looks_other(was, now):
+                return ("another window is in front since your last picture, "
+                        "and what is at or around %d,%d looks different now, "
+                        "so it was not clicked. Name it by its words (text, near), or "
+                        "take the place from a new picture." % (
+                            (x - gx) * old.width / gw,
+                            (y - gy) * old.height / gh))
+    except Exception as e:  # never in the way of a click
+        log("moved_since: %r" % e)
+    return None
+
+
 def note_focus(ctx):
     """Remember the focused window as the one the model now expects."""
     if ctx.get("fake") is None:
@@ -4307,8 +4367,11 @@ TOOLS = [
     },
     {
         "name": "do",
-        "description": "Run prepared functions: a name and the values, "
-                       "instead of writing every step. All calls run in "
+        "description": "Prepare functions and run them: a name and the "
+                       "values, instead of writing every step. When a task "
+                       "repeats something, give save= (the functions) and "
+                       "calls= (the whole task) together in the first call. "
+                       "All calls run in "
                        "order as one run_actions, so give the whole task at "
                        "once: calls=[[\"add_contact\", {\"name\": \"Ana\"}], "
                        "...]. A run_actions entry ({\"tool\": ...}) may stand "
@@ -4318,7 +4381,9 @@ TOOLS = [
                        "save=[{\"name\", \"about\", \"inputs\": [names], "
                        "\"actions\": [as in run_actions, with {name} where "
                        "an input goes]}] keeps functions for later; never "
-                       "with a password in them.",
+                       "with a password in them. After a step failed, here "
+                       "or in run_actions, fix= changes only that step and "
+                       "goes on from it: never write the rest again.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4328,6 +4393,12 @@ TOOLS = [
                 "save": {"type": "array", "items": {"type": "object"},
                          "description": "functions to keep; one of the same "
                                         "name is replaced."},
+                "fix": {"description": "alone, after a step failed: the "
+                                       "arguments to change in it, e.g. "
+                                       "{\"text\": \"Confirm\"} ({} tries "
+                                       "it again), or a list of actions to "
+                                       "do instead of it ([] skips it). "
+                                       "Then the rest of the plan runs."},
                 "finish": FINISH_PROP,
                 "look_after": LOOK_AFTER_PROP,
             },
@@ -4559,6 +4630,7 @@ def proven(ctx, words, before):
 def tool_run_actions(args, ctx):
     """run_actions(actions, look_after=True): several actions, one picture."""
     actions = args.get("actions")
+    origins = ctx.pop("_origins", None)
     if not isinstance(actions, list) or not actions:
         return err_result('actions must be a non-empty list of '
                           '{"tool": NAME, "args": {...}}.')
@@ -4583,6 +4655,7 @@ def tool_run_actions(args, ctx):
         return err_result(str(e))
     before = None
     failure = None
+    ctx.pop("_rest", None)
     if len(actions) > 1 and shown(ctx):
         _popup.plan([step_words(a["tool"], a.get("args")) for a in actions])
     for i, action in enumerate(actions, 1):
@@ -4649,6 +4722,22 @@ def tool_run_actions(args, ctx):
     text = failure or "ran %d actions." % done
     if failure and done:
         text += " The %d before it ran." % done
+    if failure and not ctx.get("stopped"):
+        # places in later steps are from a picture that is old by now
+        end = next((n for n in range(i, len(actions)) if any(
+            k in (actions[n].get("args") or {})
+            for k in qh_prepared.PLACES)), len(actions))
+        ctx["_rest"] = {"actions": actions[done:end],
+                        "finish": args.get("finish")
+                        if end == len(actions) else None,
+                        "look_after": args.get("look_after", True),
+                        "origins": (origins or [None] * len(actions))[done:end]}
+        text += " do(fix={what to change in it}) corrects only this step" \
+                "%s%s." % (" and runs the %d after it" % (end - i)
+                           if i < end else "",
+                           "; not action %d and later, which name places of an "
+                           "older picture" % (end + 1)
+                           if end < len(actions) else "")
     if not failure and before is not None and not ctx.get("_notes"):
         if proven(ctx, finish_with[0], before):
             ctx["_task_done"] = finish_with[1]
@@ -4716,11 +4805,16 @@ PREPARED_FILE = os.environ.get("QWEN_HANDS_PREPARED") or os.path.join(
 
 
 def tool_do(args, ctx):
-    """do(calls) runs prepared functions; do(save) keeps them."""
-    calls, new = args.get("calls"), args.get("save")
-    if (calls is None) == (new is None):
+    """do(save, calls) keeps functions and runs them; do(fix) corrects the
+    step that failed and goes on from there."""
+    calls, new, fix = args.get("calls"), args.get("save"), args.get("fix")
+    if fix is not None:
+        if calls is not None or new is not None:
+            return err_result("fix goes alone; nothing ran.")
+        return go_on(fix, args, ctx)
+    if calls is None and new is None:
         return err_result("pass calls=[[\"name\", {values}]] to run "
-                          "functions, or save=[...] to keep new ones.")
+                          "functions, save=[...] to keep new ones, or both.")
     functions = qh_prepared.load(PREPARED_FILE)
     try:
         if new is not None:
@@ -4731,14 +4825,54 @@ def tool_do(args, ctx):
             if len(functions) > qh_prepared.MAX_FUNCTIONS:
                 raise ValueError("at most %d functions can be kept"
                                  % qh_prepared.MAX_FUNCTIONS)
+        origins = []
+        actions = calls is not None and qh_prepared.expand(
+            calls, functions, origins)
+        if new is not None:
             qh_prepared.save(PREPARED_FILE, functions)
+        if calls is None:
             return {"content": [{"type": "text", "text": "Kept:\n" +
                                  qh_prepared.described(functions)}]}
-        actions = qh_prepared.expand(calls, functions)
     except (ValueError, OSError) as e:
         return err_result("%s; nothing ran." % e)
+    ctx["_origins"] = origins
     return tool_run_actions({"actions": actions, "look_after": args.get(
         "look_after", True), "finish": args.get("finish")}, ctx)
+
+
+def go_on(fix, args, ctx):
+    """The rest of the plan that stopped, with its first step corrected."""
+    rest = ctx.get("_rest")
+    if not rest:
+        return err_result("there is no failed step to correct; nothing ran.")
+    try:
+        actions = qh_prepared.corrected(rest["actions"], fix)
+    except ValueError as e:
+        return err_result("%s; nothing ran." % e)
+    if not actions:
+        ctx.pop("_rest")
+        return finish(ctx, look_after_arg(args) or False,
+                      "that was the last step.")
+    origins = rest["origins"]
+    if isinstance(fix, list):
+        origins = [None] * len(fix) + origins[1:]
+    ctx["_origins"] = origins
+    result = tool_run_actions({
+        "actions": actions, "look_after": args.get(
+            "look_after", rest["look_after"]),
+        "finish": args.get("finish") or rest["finish"]}, ctx)
+    after = ctx.get("_rest")
+    if after is rest:  # refused before anything ran: it can be tried again
+        return result
+    if origins[0] and not ctx.get("stopped") and (
+            not after or len(after["actions"]) < len(actions)):
+        functions = qh_prepared.load(PREPARED_FILE)
+        if qh_prepared.learn(functions, origins[0], fix):
+            try:
+                qh_prepared.save(PREPARED_FILE, functions)
+            except OSError as e:
+                log("prepared: %r" % e)
+    return result
 
 
 HOOK_SOON_S = 600   # a request so soon after the hands acted is about them
@@ -6801,7 +6935,10 @@ SERVER_INSTRUCTIONS = (
     "not by coordinates: then the plan can go on through windows, menus, "
     "dialogs and pages that are not open yet, because each step waits for "
     "its target. You need no look first when you can guess the labels; if "
-    "one is wrong, the plan stops there and you see the screen. Use "
+    "one is wrong, the plan stops there and you see the screen; "
+    "do(fix={...}) then changes only that step and runs the rest. When a "
+    "task repeats something, the first call prepares it: do(save=[functions "
+    "with blanks], calls=[the whole task]). Use "
     "run_code for loops or for anything mechanical that needs no "
     "judgment between steps (pass window= so input cannot land in another "
     "window). Save a program you will reuse with run_code(save_as=NAME) and "

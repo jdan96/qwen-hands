@@ -19,6 +19,16 @@ Preparing costs one AI call per program (4 to 23 s), not counted above.
 Known, harmless steps can go without the AI (B); whatever deletes, sends or
 pays, and every surprise, goes through it (C).
 
+Preparing inside the first call (27 Dec, Opus low; seconds from the start of the
+request to the last action, medians): `do(save, calls)` writes the functions and
+does the whole task with them. Four contacts 17.3 -> 10.1 s, one call instead of
+three; a later job with the kept function 5-7 s, one call. No gain where nothing
+repeats: shop 20.3 -> 20.9, trip 43.7 -> 43.1. `do(fix)` corrects only the step
+that failed, runs the rest, and keeps a corrected label in the function. A place
+in pixels is refused when another window came in front and what is around the
+place looks different (both shop runs without this check went wrong; 7 of 7 right
+with it).
+
 Recognising views, first test on real programs (Kate, Dolphin, Ark, System
 Settings, Nautilus; 48 screens on a hidden desktop, 37 of them different):
 second visit 48 of 48 recognised; third visit with a smaller window and other

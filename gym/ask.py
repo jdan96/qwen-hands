@@ -55,7 +55,8 @@ def one(job):
                 "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind", folder, folder,
                 "--unshare-net", "--die-with-parent", "--setenv", "QH_REPO",
                 repo, "--setenv", "QWEN_HANDS_PREPARED",
-                (PREPARED or {}).get(program(task), "/nonexistent"),
+                (PREPARED or {}).get(program(task),
+                                     os.path.join(folder, "functions.json")),
                 "--setenv", "SIM_FILM",
                 os.path.join(folder, "film") if FILM else "",
                 "--setenv", "SIM_WORDS", os.path.join(folder, "words.jsonl")

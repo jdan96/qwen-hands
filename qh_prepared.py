@@ -109,16 +109,19 @@ def described(functions):
         for f in functions.values())
 
 
-def expand(calls, functions):
+def expand(calls, functions, origins=None):
     """The actions of [["name", {values}], ...]; ValueError before anything
     runs when a name or a value is wrong. {"tool": ...} entries, as in
-    run_actions, may stand between the calls."""
+    run_actions, may stand between the calls. origins, a list, gets for each
+    action the (function, step) it came from, or None."""
     if not isinstance(calls, list) or not calls:
         raise ValueError('calls must be a list of ["name", {values}]')
     out = []
     for i, call in enumerate(calls, 1):
         if isinstance(call, dict) and isinstance(call.get("tool"), str):
             out.append(call)
+            if origins is not None:
+                origins.append(None)
             continue
         if not isinstance(call, list) or not 1 <= len(call) <= 2 or \
                 not isinstance(call[0], str) or \
@@ -134,7 +137,61 @@ def expand(calls, functions):
             raise ValueError("call %d: %s takes (%s)" % (
                 i, call[0], ", ".join(function["inputs"])))
         out += fill(function["actions"], given)
+        if origins is not None:
+            origins += [(call[0], n) for n in range(len(function["actions"]))]
     if len(out) > MAX_ACTIONS:
         raise ValueError("that is %d actions; at most %d in one call" % (
             len(out), MAX_ACTIONS))
     return out
+
+
+def names_target(tool):
+    """The arguments of a tool that say where, not what to type."""
+    return ("field", "near") if tool == "type_text" else (
+        "text", "field", "near", "to")
+
+
+def corrected(actions, fix):
+    """The rest of a plan whose first action failed, with the correction in
+    it. fix is an object: arguments to change in that action (null removes
+    one); a target that later actions name in the same way changes there too.
+    Or a list of actions to do instead of it ([] leaves it out)."""
+    if isinstance(fix, list):
+        return fix + actions[1:]
+    if not isinstance(fix, dict):
+        raise ValueError("fix must be the arguments to change, or a list of "
+                         "actions to do instead of that step")
+    first = actions[0]
+    old = first.get("args") or {}
+    new = {k: v for k, v in dict(old, **fix).items() if v is not None}
+    out = [dict(first, args=new)]
+    same = [k for k in names_target(first["tool"])
+            if k in old and k in new and old[k] != new[k]]
+    for action in actions[1:]:
+        args = action.get("args")
+        if action.get("tool") == first["tool"] and isinstance(args, dict):
+            change = {k: new[k] for k in same if args.get(k) == old[k]}
+            if change:
+                action = dict(action, args=dict(args, **change))
+        out.append(action)
+    return out
+
+
+def learn(functions, origin, fix):
+    """Put a correction that worked into the function it came from: only a
+    target that the function itself names, never a value of one task. True
+    when something changed."""
+    name, step = origin
+    function = functions.get(name)
+    if not function or not isinstance(fix, dict) or \
+            step >= len(function["actions"]):
+        return False
+    action = function["actions"][step]
+    args = action.get("args") or {}
+    change = {k: v for k, v in fix.items()
+              if k in names_target(action["tool"]) and v is not None and
+              k in args and not blanks(args[k]) and args[k] != v}
+    if not change or blanks(change):
+        return False
+    action["args"] = dict(args, **change)
+    return True
