@@ -9,7 +9,6 @@ In there: Window opens a window, User moves and types, Hands is the server.
 """
 import json
 import os
-import queue
 import subprocess
 import sys
 import threading
@@ -126,12 +125,25 @@ class User:
         self.seat = qh_hidden.Seat(SIZE)
         self.at = [SIZE[0] // 2, SIZE[1] // 2]
         self.pipe = pipe
+        self.hands = lambda: []  # what the hands have sent
+        self.placed = 0.0
         self.first = None  # when the first count of the last movement went out
 
     def tell(self, line):
         os.write(self.pipe, (line + "\n").encode())
 
+    def where(self):
+        """Where the pointer is now: the hands move the same one."""
+        for t, what in reversed(self.hands()):
+            if t < self.placed:
+                break
+            if what.startswith("m "):
+                self.at = [int(v) for v in what.split()[1:3]]
+                break
+        return self.at
+
     def _place(self):
+        self.placed = time.monotonic()
         self.seat.write(3, 0, int(self.at[0]))
         self.seat.write(3, 1, int(self.at[1]))
         self.seat.syn()
@@ -143,7 +155,7 @@ class User:
 
     def move(self, x, y, seconds=0.4):
         """As a hand does: slow, quick, slow; a mouse of 1000 reports/s."""
-        x0, y0 = self.at
+        x0, y0 = self.where()
         start, told, self.first = time.monotonic(), (0, 0), None
         placed = 0.0
         while True:
@@ -230,6 +242,7 @@ class Hands:
                                                "version": "2"}})
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.user = User(self.pipe)
+        self.user.hands = self.sent
 
     def _read(self):
         for line in self.it.stdout:
@@ -299,13 +312,13 @@ def hear(q, latch, line):
     """What the evdev watcher does with an event."""
     word, *numbers = line.split()
     numbers = [int(n) for n in numbers]
+    latch.code = numbers[0] if word == "key" else None
     if word == "move":
         latch.on_move(numbers[0])
     elif word == "wheel":
         latch.on_input()
     elif word == "key":
         code, value = numbers
-        latch.code = code
         if value != 1:
             if hasattr(latch, "on_release"):
                 latch.on_release(value)
@@ -340,16 +353,23 @@ def serve(repo, pipe, sent_log):
         ctx = make(fake)
         latch = q.new_latch(ctx) if hasattr(q, "new_latch") else \
             q.StopLatch(ctx, may_allow=lambda: q.enter_is_for_ai(ctx))
-        lines = queue.SimpleQueue()
 
         def read():
             with os.fdopen(int(pipe)) as f:
                 for line in f:
                     hear(q, latch, line)
         threading.Thread(target=read, daemon=True).start()
-        del lines
         return ctx
     q.make_context = with_user
+    # nothing of what is learned or kept here goes to the user's own files
+    folder = os.path.join(os.path.dirname(os.path.abspath(sent_log)), "kept")
+    os.makedirs(folder, exist_ok=True)
+    for name in ("BOOKS", "PREPARED_FILE", "SKILLS_DIR", "REPLAYS_DIR",
+                 "SPEED_FILE"):
+        setattr(q, name, os.path.join(folder, name.lower()))
+    if os.environ.get("LAB_PATIENCE") and hasattr(q, "qh_pause"):
+        q.qh_pause.PATIENCE_S = ("", float(os.environ["LAB_PATIENCE"])),
+        q.qh_pause.LEAST_WAIT_S = 1.0
     q.main([])
 
 
