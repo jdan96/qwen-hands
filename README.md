@@ -158,6 +158,27 @@ Good to know:
 
 It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
 
+## Talk to it
+
+On Linux you can hold a key, say what you want in English, Spanish or Portuguese, and let go. This is new, and so far it has only been tried with recorded voices. It needs PipeWire, Claude Code and a speech model of 0.33 GB that runs on the processor:
+
+```bash
+python3 qh_speak.py --setup
+```
+
+Then give it a key. On niri, for example:
+
+```kdl
+Scroll_Lock repeat=false { spawn "python3" "/path/to/qwen-hands/qh_speak.py" "--key" "KEY_SCROLLLOCK"; }
+```
+
+- **It listens only while you hold the key**, or between two short presses. Your voice stays on your computer; the AI gets the text.
+- "Open Firefox" and "click Save" are done at once, without the AI, when it is certain what you mean. The rest goes to the AI, and so does everything that sends, deletes or pays.
+- "Move this over there": point with the mouse while you say it (on niri).
+- "No, the other one" interrupts it. Esc forgets what you are saying.
+- With `--hidden` at the end it works on [a desktop of its own](#a-desktop-of-its-own).
+- It ends five minutes after your last sentence. `QWEN_HANDS_VOICE_STAY=600` makes that ten.
+
 ## macOS
 
 You need Python 3 and Apple's command line tools (`xcode-select --install`). `./install.sh` writes only inside this folder.

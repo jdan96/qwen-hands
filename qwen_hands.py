@@ -6203,15 +6203,18 @@ def _evdev_watcher(ctx):
                     continue
                 pad = pads.get(dev.path)
                 latch.device = dev.name
+                voice = ctx.get("voice")  # qh_voice: they speak and point
                 for ev in events:
                     latch.code = ev.code if ev.type == ec.EV_KEY else None
                     if pad and ev.type == ec.EV_ABS:
                         amount = pad.moved(ev.code, ev.value)
-                        if amount:
+                        if amount and not (voice and voice.moved()):
                             latch.on_move(amount)
                     elif ev.type == ec.EV_KEY:
                         if pad and ev.code == ec.BTN_TOUCH:
                             pad.lifted()
+                        if voice and ev.code == voice.code:
+                            continue  # the key to speak with
                         if ev.value != 1:  # releases and repeats
                             latch.on_release(ev.value)
                             continue
@@ -6225,7 +6228,8 @@ def _evdev_watcher(ctx):
                             latch.on_key("other")
                     elif ev.type == ec.EV_REL:
                         if ev.code in (ec.REL_X, ec.REL_Y):
-                            latch.on_move(ev.value)
+                            if not (voice and voice.moved()):
+                                latch.on_move(ev.value)
                         elif ev.code in wheels:
                             latch.on_input()
         except Exception as e:  # a device error must never kill the watcher
@@ -7397,7 +7401,7 @@ def _reader(ctx, out_q, stdout_lock):
         out_q.put(None)
 
 
-def main(argv=None):
+def main(argv=None, attach=None):
     argv = sys.argv[1:] if argv is None else argv
     fake_path = os.environ.get("QWEN_HANDS_FAKE")
     if fake_path:
@@ -7432,6 +7436,8 @@ def main(argv=None):
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)
     reader.start()
+    if attach:  # the voice: see qh_speak.py
+        attach(sys.modules[__name__], ctx, out_q)
 
     while True:
         item = out_q.get()
@@ -7442,6 +7448,9 @@ def main(argv=None):
             with stdout_lock:
                 sys.stdout.write(json.dumps(payload) + "\n")
                 sys.stdout.flush()
+            continue
+        if kind == "job":  # a function of qh_voice, in turn with the calls
+            payload()
             continue
         msg = payload
         try:

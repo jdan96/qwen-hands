@@ -139,6 +139,18 @@ class Capture:
             f"wait {int(x)} {int(y)} {int(w)} {int(h)} {max(0, int(timeout_ms))}", read,
             deadline=max(0, timeout_ms) / 1000.0 + 5.0)
 
+    def where(self, w, h):
+        """qh-capture only: (x, y) of the pointer on the output, which is
+        w x h; None when it is hidden or on another one."""
+        def read(head, out):
+            if head == "none":
+                return None
+            parts = head.split()
+            if len(parts) != 3 or parts[0] != "at":
+                raise CaptureError(f"bad reply: {head!r}")
+            return float(parts[1]), float(parts[2])
+        return self._request(f"where {int(w)} {int(h)}", read)
+
     def script(self, path):
         """qh-kwin only: run a KWin script file; the text it sends back."""
         return self.data(f"script {path}")
