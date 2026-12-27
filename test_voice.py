@@ -1004,6 +1004,12 @@ class HandsTests(unittest.TestCase):
         self.do("switch", 8)  # a new request ends the stop
         self.assertFalse(self.ctx["stopped"])
 
+    def test_a_new_request_says_go_on(self):
+        self.ctx.update(stopped=True, pauser=mock.Mock())
+        self.hands.again()
+        self.assertFalse(self.ctx["stopped"])
+        self.ctx["pauser"].go.assert_called_once_with()
+
     def test_places_are_told_in_pixels_of_the_last_picture(self):
         class Map:
             rect, img_w, img_h = (100, 50, 400, 200), 800, 400

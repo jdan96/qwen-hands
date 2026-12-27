@@ -567,10 +567,13 @@ class Hands:
         self.q.cue_stopped(self.ctx)
 
     def again(self):
-        """A new spoken request ends a stop, as Enter in the chat does."""
+        """A new spoken request ends a stop, as Enter in the chat does, and a
+        pause in which the hands wait for the user (qh_pause)."""
         with self.ctx["cancel_lock"]:
             if not self.ctx.get("cancelled"):
                 self.ctx["stopped"] = False
+        if self.ctx.get("pauser"):
+            self.ctx["pauser"].go()
 
     def _do(self, step):
         if step.kind == "open":
