@@ -1,15 +1,23 @@
 """qh_voice: from the talk key to the hands and the AI, with a listener and
 hands that only pretend. No microphone, no Claude, no real key."""
+import json
 import os
 import queue
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import qh_voice
+import qh_where
 from qh_early import Names
 from qh_voice import Voice
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 class FakeEars:
@@ -38,6 +46,10 @@ class FakeEars:
 class FakeHands:
     def __init__(self, ok=True):
         self.ok, self.did, self.hold = ok, [], None
+        self.place = None    # of the user's pointer, when it can be found
+
+    def eyes(self):
+        return self.place and (lambda: self.place)
 
     def names(self):
         return {"program": Names({"Firefox": "ff", "Spotify": "sp"}),
@@ -144,7 +156,7 @@ class KeyTests(Base):
 
     def test_nothing_is_heard_without_the_key(self):
         self.voice.other_key()
-        self.voice.pointer(1, 1)
+        self.voice.moved()
         self.settle()
         self.assertEqual(FakeEars.all, [])
 
@@ -169,7 +181,7 @@ class KeyTests(Base):
         start = time.monotonic()
         for _ in range(3):
             self.voice.key(True)
-            self.voice.pointer(3, 4)
+            self.voice.moved()
             self.voice.other_key()
             self.voice.key(False)
         self.assertLess(time.monotonic() - start, 0.1)
@@ -271,8 +283,11 @@ class SentenceTests(Base):
         self.assertEqual(len(self.sent), 1)
 
     def test_this_gets_its_place(self):
+        self.hands.place = 400, 200
         self.press(True)
-        self.voice.pointer(400, 200)
+        s, end = self.voice.now, time.monotonic() + 2
+        while not s.trail and time.monotonic() < end:
+            time.sleep(0.001)
         self.time += 2
         self.press(False)
         FakeEars.all[0].final("open this one now", [
@@ -289,6 +304,235 @@ class SentenceTests(Base):
         del self.hands.look
         self.speak("turn it up now")
         self.assertEqual(len(self.sent), 1)
+
+
+class FollowTests(unittest.TestCase):
+    """qh_where: a look each time the pointer comes to rest."""
+
+    def setUp(self):
+        self.places, self.trail, self.looks = [(1, 1), (9, 9)], [], 0
+        self.was, qh_where.REST_S = qh_where.REST_S, 0.03
+
+    def tearDown(self):
+        qh_where.REST_S = self.was
+
+    def where(self):
+        self.looks += 1
+        return self.places[min(self.looks, len(self.places)) - 1]
+
+    def wait(self, n):
+        end = time.monotonic() + 2
+        while len(self.trail) < n and time.monotonic() < end:
+            time.sleep(0.002)
+
+    def test_rest_move_rest(self):
+        f = qh_where.Follow(self.where, lambda *p: self.trail.append(p))
+        self.wait(1)
+        start = time.monotonic()
+        for _ in range(10):
+            f.moved()
+            time.sleep(0.01)
+        self.wait(3)
+        f.close()
+        self.assertEqual([p[1:] for p in self.trail],
+                         [(1, 1), (None, None), (9, 9)])
+        self.assertLess(self.trail[0][0], start)
+        self.assertAlmostEqual(self.trail[1][0], start, delta=0.01)
+        self.assertAlmostEqual(self.trail[2][0], start + 0.09, delta=0.04)
+        self.assertEqual(self.looks, 2)
+
+    def test_it_moved_on_while_somebody_looked(self):
+        f = None
+
+        def where():
+            self.looks += 1
+            if self.looks == 1:
+                f.moved()
+            return 5, 5
+        gate = threading.Event()
+        f = qh_where.Follow(lambda: gate.wait(1) and where(),
+                            lambda *p: self.trail.append(p))
+        gate.set()
+        self.wait(1)
+        f.close()
+        self.assertEqual(self.looks, 2)
+        self.assertEqual(len(self.trail), 1)
+
+    def test_a_desktop_that_cannot_tell(self):
+        eyes = qh_where.Eyes(lambda: None, (10, 10))
+        self.assertIsNone(eyes())
+        cap = mock.Mock()
+        cap.where.side_effect = RuntimeError("usage")
+        eyes = qh_where.Eyes(lambda: cap, (10, 10))
+        self.assertIsNone(eyes())
+        eyes.close()
+        cap.close.assert_called_once()
+
+    def test_a_rest_ends_when_it_leaves(self):
+        import qh_this
+        stops = qh_this.rests([(0, 5, 5), (1, None, None), (3, 9, 9)], 4)
+        self.assertEqual([(r.start, r.end, r.x) for r in stops],
+                         [(0, 1, 5), (3, 4, 9)])
+
+
+class WatcherTests(unittest.TestCase):
+    """What the server's watcher of the real mouse and keyboard passes on."""
+
+    def test_the_talk_key_stops_nothing(self):
+        import qwen_hands as q
+        try:
+            from evdev import ecodes as ec
+        except ImportError:
+            self.skipTest("no evdev")
+
+        class End(BaseException):
+            pass
+
+        class Device:
+            name, path, reads = "keys and mouse", "/dev/input/x", 0
+
+            def read(self):
+                self.reads += 1
+                if self.reads > 1:
+                    raise End
+                return [SimpleNamespace(type=t, code=c, value=v)
+                        for t, c, v in [
+                            (ec.EV_KEY, ec.KEY_F13, 1),
+                            (ec.EV_KEY, ec.KEY_F13, 2),
+                            (ec.EV_REL, ec.REL_X, 40),
+                            (ec.EV_KEY, ec.KEY_F13, 0),
+                            (ec.EV_KEY, ec.KEY_A, 1)]]
+        device = Device()
+        evdev = mock.Mock(ecodes=ec, list_devices=lambda: [device.path],
+                          InputDevice=lambda path: device)
+        voice = mock.Mock(state="idle")
+        ctx = {"fake": None, "voice": voice,
+               "talk": qh_voice.talk(voice, "KEY_F13")}
+        with mock.patch.dict(sys.modules, {"evdev": evdev}), \
+                mock.patch.object(q, "StopLatch") as latch, \
+                mock.patch.object(q, "AbsMoves"), \
+                mock.patch.object(q, "device_kinds", lambda d, e: {
+                    "keyboard", "pointer"}), \
+                mock.patch.object(q.selectors, "DefaultSelector") as sel, \
+                self.assertRaises(End):
+            sel.return_value.select.return_value = [
+                (SimpleNamespace(data=device), 1)]
+            q._evdev_watcher(ctx)
+        self.assertEqual(voice.key.mock_calls,
+                         [mock.call(True), mock.call(False)])
+        latch.return_value.on_key.assert_called_once_with("other")  # the A
+        voice.other_key.assert_called_once_with(False)
+        latch.return_value.on_move.assert_called_once_with(40)
+
+    def test_a_movement_reaches_the_voice(self):
+        import qwen_hands as q
+        voice = mock.Mock()
+        latch = q.StopLatch({"voice": voice}, active=lambda: False)
+        latch.on_move(3)
+        voice.moved.assert_called_once_with()
+
+
+CLAUDE = r"""
+import json, subprocess, sys
+sys.stdout.reconfigure(line_buffering=True)
+a = sys.argv
+c = json.loads(a[a.index("--mcp-config") + 1])["mcpServers"]["qwen-hands"]
+p = subprocess.Popen([c["command"], *c["args"]], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, text=True, bufsize=1)
+def ask(n, method, **params):
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": method,
+                              "params": params}) + "\n")
+    return json.loads(p.stdout.readline())["result"]
+r = ask(1, "initialize", protocolVersion="2025-06-18")
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "s"}))
+for n, line in enumerate(sys.stdin):
+    m = json.loads(line)
+    if m["type"] != "user":
+        continue
+    text = m["message"]["content"]
+    r = ask(n + 2, "tools/call", name="press",
+            arguments={"keys": "ctrl+s", "look_after": False})
+    print(json.dumps({"type": "result", "result": "did: " + text}))
+p.stdin.close()
+p.wait()
+"""
+EARS = r"""#!%s
+import json, sys, time
+now = time.monotonic()
+print(json.dumps({"is": "recording", "at": now}), flush=True)
+sys.stdin.readline()          # "stop": the key went up
+print(json.dumps({"is": "final", "text": "make it louder", "words": [],
+                  "began": now, "at": time.monotonic()}), flush=True)
+"""
+
+
+class AloneTests(unittest.TestCase):
+    """The launcher: one process that listens, starts a chat and is its
+    server. Fake mode, a pretend Claude and a pretend listener."""
+
+    def test_from_the_key_to_the_answer(self):
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, text):
+                path = os.path.join(d, name)
+                with open(path, "w") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+                return path
+            put("claude", "#!%s\n%s" % (sys.executable, CLAUDE))
+            ears = put("ears", EARS % sys.executable)
+            log = os.path.join(d, "log")
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"],
+                       XDG_RUNTIME_DIR=d, QWEN_HANDS_FAKE=log,
+                       QWEN_HANDS_SEAT="1", QWEN_HANDS_VOICE_STAY="1",
+                       QWEN_HANDS_EARS_PYTHON=ears, HOME=d,
+                       QWEN_HANDS_EARS_MODEL=ears)
+            code = ("import sys, threading, time; import qh_voice as v\n"
+                    "def up():\n"
+                    "    while not v.Session.current: time.sleep(.01)\n"
+                    "    time.sleep(.5); v.Session.current.voice.key(False)\n"
+                    "threading.Thread(target=up, daemon=True).start()\n"
+                    "sys.exit(v.main(['--key', 'KEY_F13']))")
+            start = time.monotonic()
+            r = subprocess.run([sys.executable, "-c", code], cwd=HERE,
+                               env=env, capture_output=True, text=True,
+                               timeout=30)
+            self.assertIn("did: make it louder", r.stderr)
+            with open(log) as f:
+                self.assertIn('"ctrl", "-k", "s"', f.read())
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertEqual([f for f in os.listdir(d) if "voice." in f and
+                              not f.endswith(".lock")], [])
+
+    def test_only_one_at_a_time(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, XDG_RUNTIME_DIR=d):
+            self.assertTrue(qh_voice.alone())
+            first = qh_voice.alone.file
+            r = subprocess.run([sys.executable, "-c", "import qh_voice, sys;"
+                                "sys.exit(not qh_voice.alone())"], cwd=HERE)
+            self.assertEqual(r.returncode, 1)
+            first.close()
+
+    def test_hands_that_come_later(self):
+        later, got = qh_voice.Later(), []
+        hands = FakeHands()
+        later.start(SimpleNamespace(kind="open", name="X"),
+                    lambda *a: got.append(a))
+        later.stop()
+        self.assertEqual(hands.did, [])
+        later.arrive(hands)
+        self.assertEqual(hands.did, [("open", "X"), "stop"])
+        self.assertEqual(got, [(True, "fine")])
+        self.assertEqual(later.look(), "in front: Settings")
+        self.assertIsNone(later.eyes()())
+
+    def test_a_key_that_was_only_tapped(self):
+        voice = Voice(FakeHands(), None, ears=FakeEars)
+        voice.begin()
+        voice.tapped()
+        voice._jobs.join()
+        self.assertEqual(voice.state, "open")
 
 
 class HandsTests(unittest.TestCase):
@@ -374,8 +618,6 @@ class HandsTests(unittest.TestCase):
 
 class MenuTests(unittest.TestCase):
     def test_names_in_three_languages(self):
-        import tempfile
-
         import qh_apps
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "org.kde.kcalc.desktop"), "w") as f:

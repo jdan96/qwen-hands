@@ -71,6 +71,10 @@ class Transcribe:
         self.stream = self.session.stream(
             family=self.stream_options(self.t), **self.options(lang, words))
 
+    def cancel(self):
+        """End a running whole(): it raises Aborted."""
+        self.session.cancel()
+
     def feed(self, x):
         if self.stream.feed(x).result_changed:
             return self.stream.text().display
@@ -285,12 +289,14 @@ def right(engines, clips, folder, told, words, out):
             else:
                 text = engine.whole(x, lang, words)
             took = time.monotonic() - t
-            if c["condition"] == "names":
-                ok = named(text, c["must"])
-            else:
-                ok = understood(text, c["must"], c["lang"])
             wrong, of = errors(plain(c["text"], c["lang"]),
                                plain(text, c["lang"]))
+            if c["condition"] == "names":
+                ok = named(text, c["must"])
+            elif c["must"]:
+                ok = understood(text, c["must"], c["lang"])
+            else:  # recordings of people: nobody chose the words that count
+                ok = not wrong
             marks.append(dict(c, engine=name, heard=text, ok=ok, wrong=wrong,
                               of=of, took=round(took, 3)))
             cell = table.setdefault((c["condition"], c["lang"]), [0, 0, 0, 0])
@@ -347,7 +353,12 @@ def live_one(engine, x, end, lang, words, step=1280):
             if n - got["n"] < RATE * 0.24 or n < RATE * 0.5:
                 time.sleep(0.01)
                 continue
-            text = engine.whole(x[:n], lang, words)
+            try:
+                text = engine.whole(x[:n], lang, words)
+            except Exception:
+                if gone.is_set():
+                    return  # called off
+                raise
             got.update(n=n, text=text)
             note(text)
 
@@ -355,6 +366,8 @@ def live_one(engine, x, end, lang, words, step=1280):
     t.start()
     time.sleep(len(x) / RATE)
     gone.set()
+    if got["n"] < end * RATE and hasattr(engine, "cancel"):
+        engine.cancel()  # what it reads now is out of date
     t.join()
     if got["n"] < end * RATE:
         got["text"] = engine.whole(x, lang, words)
@@ -401,7 +414,9 @@ def main():
     p.add_argument("engine", nargs="+", choices=list(ENGINES))
     p.add_argument("--in", dest="condition", default="")
     p.add_argument("--lang", choices=["told", "auto"], default="auto")
-    p.add_argument("--words", action="store_true")
+    p.add_argument("--words", choices=["few", "menu"], nargs="?", const="few",
+                   help="hints: the 30 programs of the test, or also all "
+                   "names in the menu of this PC")
     p.add_argument("--tries", type=int, default=1)
     p.add_argument("--every", type=int, default=1)
     p.add_argument("--out")
@@ -415,6 +430,13 @@ def main():
     if a.words:
         from voice_lines import NAMES
         words = [n[0] for n in NAMES]
+        if a.words == "menu":
+            sys.path.insert(0, os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))))
+            import qh_voice
+            words = list(dict.fromkeys(words + [
+                n for n, _ in qh_voice.menu_names()]))
+            print("%d names given" % len(words), file=sys.stderr)
 
     def loader(name):
         def load():

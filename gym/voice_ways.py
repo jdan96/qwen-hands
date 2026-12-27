@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -48,7 +49,7 @@ HOOKS = json.dumps({"hooks": {
                      "hooks": [hook(event="after")]}]}})
 
 
-def desk(folder):
+def desk(folder, **env):
     """An MCP file that starts the settings program on a pretend desktop."""
     events, log = (os.path.join(folder, n) for n in ("events", "log"))
     config = os.path.join(folder, "mcp.json")
@@ -62,6 +63,7 @@ def desk(folder):
                 "--setenv", "QWEN_HANDS_PREPARED",
                 os.path.join(folder, "functions.json"),
                 "--setenv", "SIM_EVENTS", events,
+                *(x for k, v in env.items() for x in ("--setenv", k, v)),
                 "python3", os.path.join(HERE, "voice_desk.py"), "--mcp",
                 os.path.join(HERE, "office.py"), "settings", log]}}}, f)
     return config, events, log
@@ -81,6 +83,11 @@ def state(log):
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def wave_s(path):
+    with wave.open(path) as f:
+        return f.getnframes() / f.getframerate()
 
 
 def clicks(events, since):
@@ -149,7 +156,8 @@ def one(way, out, number):
     order = [(number + k) % 3 for k in range(3)]
     want, rows = dict(START), []
     chat = None
-    more = ["--settings", HOOKS]
+    more = ["--settings", HOOKS, "--disallowedTools",
+            "mcp__qwen-hands__run_code,mcp__qwen-hands__replay"]
     if way == "partial":
         more.append("--include-partial-messages")
     for place, which in enumerate(order):

@@ -46,7 +46,8 @@ def say(**what):
 class Sound:
     """What was recorded so far, as numpy samples from -1 to 1."""
 
-    def __init__(self, np):
+    def __init__(self):
+        import numpy as np
         self.np, self.lock = np, threading.Lock()
         self.data = np.zeros(RATE * 30, np.float32)
         self.n = 0
@@ -84,14 +85,17 @@ class Sound:
 
 
 class Microphone:
-    """pw-record, only for as long as the key is down."""
+    """pw-record, only for as long as the key is down. It starts at once; the
+    pipe keeps 2 s of sound until start() has somebody to read it."""
 
-    def __init__(self, sound):
+    def __init__(self):
         self.p = subprocess.Popen(
             ["pw-record", "--raw", "--rate", str(RATE), "--channels", "1",
              "--format", "s16", "--latency", "20ms",
              *os.environ.get("QWEN_HANDS_MIC", "").split(), "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def start(self, sound, on_end):
         self.sound = sound
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -117,19 +121,23 @@ class Microphone:
 class File:
     """A recording in place of the microphone, at the speed of speech."""
 
-    def __init__(self, sound, path, on_end):
+    def __init__(self, path):
+        self.began = time.monotonic()
         with wave.open(path) as f:
             if (f.getframerate(), f.getnchannels(), f.getsampwidth()) != (
                     RATE, 1, 2):
                 raise ValueError("the file must be 16 kHz, mono, 16 bit")
             self.pcm = f.readframes(f.getnframes())
-        self.sound, self.on_end, self.off = sound, on_end, False
+        self.off = False
+
+    def start(self, sound, on_end):
+        self.sound, self.on_end = sound, on_end
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        step, start = 640, time.monotonic()
+        step = 640
         for a in range(0, len(self.pcm), step):
-            wait = start + (a + step) / 2 / RATE - time.monotonic()
+            wait = self.began + (a + step) / 2 / RATE - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             if self.off:
@@ -210,12 +218,12 @@ def main():
     p.add_argument("--threads", type=int, default=3)
     p.add_argument("--file")
     a = p.parse_args()
+    source = File(a.file) if a.file else Microphone()  # first of all
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[name] = str(a.threads)
-    import numpy as np  # 0.1 s; the microphone could not start much sooner
-    sound, over, called_off = Sound(np), threading.Event(), []
+    sound, over, called_off = Sound(), threading.Event(), []
     reader, names = None, []
-    source = File(sound, a.file, over.set) if a.file else Microphone(sound)
+    source.start(sound, over.set)
 
     def orders():
         for line in sys.stdin:

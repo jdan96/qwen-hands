@@ -1,13 +1,22 @@
-"""The pretend desktop (simdesk.py) for the voice measurements. Two things
-more: SIM_EVENTS names a file that gets every click and key with its time
-(time.monotonic(), the same clock in all programs), and VOICE_PORT a socket
-file: each line sent there arrives in the running chat as a message of a
-Claude Code "channel"."""
+"""The pretend desktop (simdesk.py) for the voice measurements. More than
+there:
+
+SIM_EVENTS  a file that gets every click and key with its time
+            (time.monotonic(), the same clock in all programs)
+VOICE_PORT  a socket file. The server then runs with its real main loop and
+            the voice (QWEN_HANDS_TALK_KEY must be set). Lines to it:
+                {"hear": "speech.wav"}    as if the talk key went down now
+                {"pointer": [x, y]}       the user's pointer is there
+            Lines from it: {"show": [...]} what the bubble would show,
+            {"heard": {...}} from the listener, {"send": text} for the AI;
+            each has "t".
+VOICE_WAY   "channel": the text goes into the running chat instead"""
 import json
 import os
 import socket
 import sys
 import threading
+import time
 
 import simdesk
 
@@ -21,39 +30,57 @@ def note(self, kind, _old=simdesk.Desk._note, **more):
         f.write(json.dumps(self.events[-1]) + "\n")
 
 
-def with_channel(desk, _old=simdesk.server):
-    q, ctx = _old(desk)
-    handle = q.handle
+def with_voice(q, ctx, inp, out):
+    """In place of simdesk.serve(): the server's own main()."""
+    import qh_voice
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(PORT)
+    s.listen(1)
+    line, lock = {}, threading.Lock()
 
-    def handling(msg, ctx):
-        answer = handle(msg, ctx)
-        if isinstance(msg, dict) and msg.get("method") == "initialize":
-            result = answer["result"]
-            result["capabilities"]["experimental"] = {"claude/channel": {}}
-            result["instructions"] += (
-                " Messages in <channel source=\"qwen-hands\"> are what the "
-                "user just said aloud: do them at once.")
-        return answer
-    q.handle = handling
+    def tell(**what):
+        with lock:
+            if "out" in line:
+                line["out"].write(json.dumps(dict(
+                    what, t=time.monotonic())) + "\n")
+                line["out"].flush()
 
-    def listen():
-        s = socket.socket(socket.AF_UNIX)
-        s.bind(PORT)
-        s.listen()
-        while True:
-            with s.accept()[0] as c, c.makefile() as lines:
-                for line in lines:
-                    print(json.dumps({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/claude/channel",
-                        "params": {"content": line.strip()}}), flush=True)
-    threading.Thread(target=listen, daemon=True).start()
-    return q, ctx
+    class Ears(qh_voice.Ears):
+        def __init__(self, on, file=None):
+            def both(event):
+                if event["is"] in ("recording", "final", "error"):
+                    tell(heard=event)
+                on(event)
+            super().__init__(both, file)
+
+    def attach(server, ctx, jobs, stdout_lock, _old=qh_voice.attach):
+        ctx["show_words"] = lambda *a: tell(show=a)
+        _old(server, ctx, jobs, stdout_lock)
+        voice = ctx["voice"]
+        voice.ears_for = Ears
+        if os.environ.get("VOICE_WAY") != "channel":
+            voice.send = lambda text: tell(send=text)
+
+        def listen():
+            while True:
+                c, _ = s.accept()
+                with c, c.makefile("w") as line["out"], c.makefile() as f:
+                    for order in map(json.loads, f):
+                        if "hear" in order:
+                            voice.begin(order["hear"])
+                        elif "pointer" in order:
+                            voice.pointer(*order["pointer"])
+        threading.Thread(target=listen, daemon=True).start()
+    qh_voice.attach = attach
+    q.make_context = lambda path: ctx
+    q.start_evdev_watcher = lambda ctx: None  # never the real keyboard
+    os.environ.pop("QWEN_HANDS_FAKE", None)
+    q.main([])
 
 
 if EVENTS:
     simdesk.Desk._note = note
 if PORT:
-    simdesk.server = with_channel
+    simdesk.serve = with_voice
 if __name__ == "__main__":
     simdesk.main(sys.argv[1:])

@@ -35,6 +35,7 @@ import time
 
 import qh_early
 import qh_this
+import qh_where
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOLD_S = 0.35    # a shorter press starts listening, the next one ends it
@@ -130,7 +131,7 @@ class Sentence:
     """What is said during one press of the key, and what was done for it."""
 
     def __init__(self):
-        self.ears = None
+        self.ears = self.follow = None
         self.steps = qh_early.Listener({})
         self.trail = []     # (when, x, y) of the pointer meanwhile
         self.notes = []     # the steps done without the AI
@@ -148,6 +149,7 @@ class Voice:
     """From the talk key to the hands and the AI.
 
     hands: names() -> {"program": Names, "window": ..., "control": ...},
+           eyes() -> a function that finds the user's pointer, or None
            start(step, then) does a step; then(ok, text) reports it
            stop() ends what the hands are doing, at once
            look() -> what the window in front shows, as text for the AI
@@ -157,7 +159,7 @@ class Voice:
     show(state, text, sure): see show_nothing
 
     Whoever watches the keyboard also watches for the user's stop, so key()
-    and pointer() return at once; two threads do the rest, in order."""
+    and moved() return at once; two threads do the rest, in order."""
 
     def __init__(self, hands, send, show=show_nothing, ears=Ears,
                  clock=time.monotonic):
@@ -209,6 +211,10 @@ class Voice:
                 timer.daemon = True
                 timer.start()
 
+    def tapped(self):
+        """It had gone up again before anybody could see it."""
+        self._soon(lambda: self._key(False, self.pressed))
+
     def other_key(self, escape=False):
         """Another key while the talk key is down: that was a shortcut, not
         speech. Between two presses only Escape calls it off."""
@@ -219,11 +225,11 @@ class Voice:
         if self.state == "held" or self.state == "open" and escape:
             self._call_off()
 
-    def pointer(self, x, y):
-        """The pointer is at x, y now; None: it moves, nobody knows where."""
+    def moved(self):
+        """The user moved the mouse."""
         now = self.now
-        if now:
-            now.trail.append((self.clock(), x, y))
+        if now and now.follow:
+            now.follow.moved()
 
     # -- listening --
 
@@ -242,18 +248,28 @@ class Voice:
             return
         self.now, self.state = s, "held"
         self.show("listening")
+        eyes = self.hands.eyes()
+        if eyes:
+            s.follow = qh_where.Follow(
+                eyes, lambda *at: s.trail.append(at), self.clock)
         threading.Thread(target=self._names, args=(s,), daemon=True).start()
 
     def _names(self, s):
         """Meanwhile: what can be opened and clicked here."""
         s.steps.names = self.hands.names()
 
-    def _end(self):
+    def _close(self):
+        """The microphone goes off, and nobody looks where the pointer is."""
         s, self.now, self.state = self.now, None, "idle"
-        s.ears.stop()
+        if s.follow:
+            s.follow.close()
+        return s
+
+    def _end(self):
+        self._close().ears.stop()
 
     def _call_off(self):
-        s, self.now, self.state = self.now, None, "idle"
+        s = self._close()
         s.over = True
         s.ears.cancel()
         self.show("off")
@@ -274,7 +290,7 @@ class Voice:
         elif kind in ("final", "error", "ended"):
             s.over = True
             if s is self.now:  # a file is over, or the listener broke
-                self.now, self.state = None, "idle"
+                self._close()
             if kind == "final":
                 self._said(s, event)
             else:
@@ -460,6 +476,16 @@ class Hands:
                                      (p.y + p.h / 2) / scale)))
         return qh_early.Names(found)
 
+    def eyes(self):
+        if not isinstance(self.ctx.get("capture"), self.q.CaptureAdapter):
+            return None
+
+        def start():
+            adapter = self.q.start_capture_helper()
+            return adapter and adapter.cap
+        screen = self.ctx["screen"]
+        return qh_where.Eyes(start, (screen.width, screen.height))
+
     # -- what the AI gets with a sentence --
 
     def look(self):
@@ -554,7 +580,7 @@ def attach(server, ctx, jobs, stdout_lock):
                      "params": {"content": text}}, stdout_lock)
     voice = Voice(Hands(server, ctx, jobs), send, lambda *a: ctx.get(
         "show_words", show_nothing)(*a))
-    ctx["talk"] = talk(voice, name)
+    ctx["voice"], ctx["talk"] = voice, talk(voice, name)
     ctx["capabilities"] = {"experimental": {"claude/channel": {}}}
     ctx["instructions"] = (" A <channel source=\"qwen-hands\"> message is "
                            "what the user just said to you. " + SPOKEN)
@@ -580,8 +606,8 @@ def talk(voice, name):
 # ---- by itself: started by the key, with a chat of its own --------------------
 
 class Line:
-    """stdin and stdout for a server whose client comes later: Claude Code
-    starts `qh_voice.py --bridge PATH`, which connects to this socket."""
+    """stdin and stdout of a server whose client comes later: Claude Code
+    starts qh_bridge.py, which connects to this socket."""
 
     def __init__(self):
         self.path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
@@ -607,57 +633,96 @@ class Line:
             self.out.flush()
 
 
-def bridge(path):
-    """What Claude Code runs as its MCP server: a pipe to the real one."""
-    s = socket.socket(socket.AF_UNIX)
-    s.connect(path)
+class Later:
+    """Hands that are still on their way: the key has started all of this,
+    and the server needs a moment. What Voice must not wait for is kept."""
 
-    def pump(read, write):
-        while data := read(65536):
-            write(data)
+    def __init__(self):
+        self.hands, self.ready = None, threading.Event()
+        self.lock, self.kept = threading.Lock(), []
 
-    def back():
-        pump(s.recv, lambda data: os.write(1, data))
-        os._exit(0)
-    threading.Thread(target=back, daemon=True).start()
-    pump(lambda n: os.read(0, n), s.sendall)
-    s.shutdown(socket.SHUT_WR)
+    def arrive(self, hands):
+        with self.lock:
+            self.hands = hands
+            for job in self.kept:
+                job(hands)
+        self.ready.set()
+
+    def _soon(self, job):
+        with self.lock:
+            if self.hands is None:
+                self.kept.append(job)
+                return
+        job(self.hands)
+
+    def start(self, step, then):
+        self._soon(lambda hands: hands.start(step, then))
+
+    def stop(self):
+        self._soon(lambda hands: hands.stop())
+
+    def eyes(self):
+        """Its first look waits, in the thread of Follow."""
+        later = self
+
+        class Eyes:
+            real = None
+
+            def __call__(self):
+                if self.real is None:
+                    self.real = later.now().eyes() or (lambda: None)
+                return self.real()
+
+            def close(self):
+                getattr(self.real, "close", int)()
+        return Eyes()
+
+    def now(self):
+        if not self.ready.wait(15):
+            raise RuntimeError("the hands did not start")
+        return self.hands
+
+    def __getattr__(self, name):  # the rest is asked in threads that may wait
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return lambda *args: getattr(self.now(), name)(*args)
 
 
 class Session:
     """The key, the hands and a chat of its own, for as long as it is used."""
     current = None
 
-    def __init__(self, show=show_in_terminal, model="opus", effort="low",
-                 stay=STAY_S, cwd=None, more=()):
+    def __init__(self, key, show=show_in_terminal, model="opus", effort="low",
+                 stay=STAY_S, cwd=None, more=(), program="claude"):
         import qh_chat
-        Session.current, self.line, self.stay = self, Line(), stay
-        self.show, self.ready = show, threading.Event()
+        Session.current = self
+        self.key, self.show, self.stay = key, show, stay
+        self.line, self.hands = Line(), Later()
         config = json.dumps({"mcpServers": {"qwen-hands": {
             "command": sys.executable, "alwaysLoad": True, "args": [
-                "-S", os.path.join(HERE, "qh_voice.py"), "--bridge",
-                self.line.path]}}})
+                "-S", os.path.join(HERE, "qh_bridge.py"), self.line.path]}}})
         self.chat = qh_chat.Chat(
-            config, self.on_chat, model, effort, cwd=cwd or
-            os.path.expanduser("~"), more=[
-                "--append-system-prompt", SPOKEN, *more])
-        self.voice = Voice(self, self.send, show)
-        self.hands = None
-
-    # -- the hands: they come a moment after the key --
+            config, self._on_chat, model, effort, program=program,
+            cwd=cwd or os.path.expanduser("~"),
+            more=["--append-system-prompt", SPOKEN, *more])
+        self.voice = Voice(self.hands, self.send, show)
 
     def attach(self, server, ctx, jobs):
-        self.hands = Hands(server, ctx, jobs)
-        self.server, self.ctx = server, ctx
-        self.ready.set()
+        """The server runs."""
+        ctx["voice"], ctx["talk"] = self.voice, talk(self.voice, self.key)
+        if ctx.get("show_words"):
+            self.voice.show = ctx["show_words"]
+        self.hands.arrive(Hands(server, ctx, jobs))
+        if not os.environ.get("QWEN_HANDS_SEAT"):
+            threading.Thread(target=self._still_down, args=(ctx,),
+                             daemon=True).start()
 
-    def __getattr__(self, name):
-        if name in ("names", "look", "start", "again"):
-            self.ready.wait(10)
-            return getattr(self.hands, name)
-        raise AttributeError(name)
-
-    # -- the chat --
+    def _still_down(self, ctx):
+        """The key may have gone up before anybody watched it: a tap."""
+        while not ctx.get("watching"):
+            time.sleep(0.01)
+        if not is_down(self.key):
+            self.voice.tapped()
 
     def send(self, text):
         if not self.chat.alive():
@@ -668,26 +733,44 @@ class Session:
             self.chat.interrupt()
         self.chat.ask(text)
 
-    def on_chat(self, kind, data, when):
+    def _on_chat(self, kind, data, when):
         self.voice.used = time.monotonic()
         if kind == "result":
-            self.show("doing", (data.get("result") or data.get("stop_reason")
-                                or "").strip()[:300])
-        elif kind == "ended":
-            self.show("off")
+            self.show("doing", (data.get("result") or "").strip()[:300])
 
     def wait(self):
         """Until nobody has said anything for a while; then all of it ends."""
         while time.monotonic() - self.voice.used < self.stay or \
                 self.voice.state != "idle" or not self.chat.idle.is_set():
-            time.sleep(0.5)
+            time.sleep(0.2)
         self.close()
 
     def close(self):
+        """Without its client the server ends too, and this process with it."""
         self.chat.close()
-        if self.line.out is None:  # it never came: nothing to wait for
-            os.unlink(self.line.path)
-            os._exit(0)
+        if self.line.out is None:  # Claude never came
+            try:
+                os.unlink(self.line.path)
+            except OSError:
+                pass
+            os._exit(1)
+
+
+def is_down(key):
+    """Is this key of a real keyboard held down now?"""
+    import evdev
+    code = getattr(evdev.ecodes, key)
+    for path in evdev.list_devices():
+        try:
+            device = evdev.InputDevice(path)
+            try:
+                if code in device.active_keys():
+                    return True
+            finally:
+                device.close()
+        except OSError:
+            continue
+    return False
 
 
 def alone():
@@ -747,23 +830,18 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--key", help="the key that started this, e.g. KEY_F13")
     p.add_argument("--setup", action="store_true")
-    p.add_argument("--bridge", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     if a.setup:
         return setup()
-    if a.bridge:
-        return bridge(a.bridge)
     if not a.key:
         p.error("--key is missing (or --setup)")
     if not alone():
         return None
-    session = Session()
-    session.voice.pressed = time.monotonic()
+    session = Session(a.key)
     session.voice.begin()  # the key is down now: listen first
     session.chat.start()
     sys.stdin = sys.stdout = session.line
     import qwen_hands
-    qwen_hands.TALK_KEY = a.key
     threading.Thread(target=session.wait, daemon=True).start()
     return qwen_hands.main([])
 

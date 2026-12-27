@@ -5867,6 +5867,8 @@ class StopLatch:
             cue(self.ctx, "idle")  # it no longer says how to let it go on
 
     def on_move(self, amount):
+        if self.ctx.get("voice"):
+            self.ctx["voice"].moved()  # "this" is where it comes to rest
         now = self.clock()
         self.moves = [(t, c) for (t, c) in self.moves if now - t <= STOP_WINDOW_S]
         self.moves.append((now, abs(amount)))

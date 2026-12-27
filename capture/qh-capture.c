@@ -5,6 +5,10 @@
  *
  *   grab X Y W H              -> "ok W H\n" + W*H*3 bytes RGB, or "err MSG\n"
  *   wait X Y W H TIMEOUT_MS   -> "changed\n" | "timeout\n" | "err MSG\n"
+ *   where W H                 -> "at X Y\n" | "none\n" | "err MSG\n"
+ *
+ * where: the pointer on an output of W x H. No protocol tells it, so it is
+ * what differs between a copy with the pointer and one without it.
  *
  * wait: a plain copy of the region first primes the damage tracker that niri
  * keeps per screencopy manager, then copy_with_damage blocks until niri sees
@@ -72,11 +76,14 @@ static void dbg(const char *fmt, ...) {
 #define MAX_OUTPUTS 16
 static struct wl_output *outputs[MAX_OUTPUTS];
 static char output_names[MAX_OUTPUTS][64];
+static int32_t output_turned[MAX_OUTPUTS];
 static int n_outputs;
 
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y,
                          int32_t pw, int32_t ph, int32_t sp, const char *make,
-                         const char *model, int32_t tr) {}
+                         const char *model, int32_t tr) {
+    output_turned[(intptr_t)d] = tr;
+}
 static void out_mode(void *d, struct wl_output *o, uint32_t f, int32_t w,
                      int32_t h, int32_t r) {}
 static void out_done(void *d, struct wl_output *o) {}
@@ -260,6 +267,8 @@ static void frame_end(struct frame *fr) {
     fr->obj = NULL;
 }
 
+static int with_pointer;  /* draw it into the copies of copy_region() */
+
 /* Plain copy of a region into buf, split into n horizontal strips that are
  * requested together (niri copies big regions much slower in one piece).
  * frs must hold n frames; returns NULL or an error message, *n_out = strips. */
@@ -275,7 +284,7 @@ static const char *copy_region(struct zwlr_screencopy_manager_v1 *mgr, struct sh
         struct frame *fr = &frs[i];
         memset(fr, 0, sizeof *fr);
         int hh = h - i * sh < sh ? h - i * sh : sh;
-        fr->obj = zwlr_screencopy_manager_v1_capture_output_region(mgr, 0, output, x, y + i * sh, w, hh);
+        fr->obj = zwlr_screencopy_manager_v1_capture_output_region(mgr, with_pointer, output, x, y + i * sh, w, hh);
         zwlr_screencopy_frame_v1_add_listener(fr->obj, &frame_listener, fr);
     }
     const char *e = NULL;
@@ -459,6 +468,138 @@ static void cmd_wait(int x, int y, int w, int h, int timeout_ms) {
     }
 }
 
+/* ---------- where the pointer is ---------- */
+
+#define CELL 16        /* differing pixels are gathered in squares of this size */
+#define POINTER_MAX 12 /* and a pointer is at most so many squares wide or high */
+
+static uint32_t pixel(const struct shmbuf *b, const struct frame *fr, uint32_t x, uint32_t y) {
+    if (fr->flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) y = b->h - 1 - y;
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)b->data[0] + (size_t)y * b->stride + (size_t)x * 4, 4);
+    return v;
+}
+
+/* Clearly another colour? The soft shadow around a pointer is not. */
+static int other(uint32_t a, uint32_t b, int ten) {
+    int bits = ten ? 10 : 8, max = ten ? 1023 : 255;
+    for (int i = 0; i < 3; i++)
+        if (abs((int)(a >> i * bits & max) - (int)(b >> i * bits & max)) > max / 5) return 1;
+    return 0;
+}
+
+/* pairs copies with and without the pointer. What differs may also be a film
+ * or a button that just lit up; with two pairs only what differs in both and
+ * is exactly the same whenever the pointer is there counts. Returns 1 when
+ * found, and in *sure whether nothing else differed. */
+static int find_pointer(struct shmbuf *b, struct frame *f, int pairs, double *px, double *py, int *sure) {
+    uint32_t w = b[0].w, h = b[0].h;
+    int cw = (w + CELL - 1) / CELL, ch = (h + CELL - 1) / CELL, best = 0;
+    int ten = b[0].fmt == F_ARGB2101010 || b[0].fmt == F_XRGB2101010 ||
+              b[0].fmt == F_ABGR2101010 || b[0].fmt == F_XBGR2101010;
+    int *count = calloc((size_t)cw * ch, sizeof *count), *todo = malloc((size_t)cw * ch * sizeof *todo);
+    uint8_t *mark = calloc(w, h);
+    if (!count || !todo || !mark) { free(count); free(todo); free(mark); return 0; }
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t row = f[0].flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT ? h - 1 - y : y;
+        if (!memcmp((uint8_t *)b[0].data[0] + (size_t)row * b[0].stride,
+                    (uint8_t *)b[1].data[0] + (size_t)row * b[1].stride, (size_t)w * 4)) continue;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t without = pixel(&b[0], &f[0], x, y), with = pixel(&b[1], &f[1], x, y);
+            if (!other(without, with, ten)) continue;
+            if (pairs > 1 && (((with ^ pixel(&b[3], &f[3], x, y)) & (ten ? 0x3fffffff : 0xffffff)) ||
+                              !other(with, pixel(&b[2], &f[2], x, y), ten))) continue;
+            mark[(size_t)y * w + x] = 1;
+            count[y / CELL * cw + x / CELL]++;
+        }
+    }
+    *sure = 1;
+    for (int start = 0; start < cw * ch; start++) {
+        if (count[start] <= 0) continue;
+        int n = 0, sum = 0, x0 = cw, x1 = 0, y0 = ch, y1 = 0;
+        todo[n++] = start;
+        sum += count[start];
+        count[start] = -1;
+        for (int i = 0; i < n; i++) {
+            int cx = todo[i] % cw, cy = todo[i] / cw;
+            if (cx < x0) x0 = cx;
+            if (cx > x1) x1 = cx;
+            if (cy < y0) y0 = cy;
+            if (cy > y1) y1 = cy;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    int nx = cx + dx, ny = cy + dy;
+                    if (nx < 0 || ny < 0 || nx >= cw || ny >= ch || count[ny * cw + nx] <= 0) continue;
+                    sum += count[ny * cw + nx];
+                    count[ny * cw + nx] = -1;
+                    todo[n++] = ny * cw + nx;
+                }
+        }
+        if (best || x1 - x0 >= POINTER_MAX / 3 || y1 - y0 >= POINTER_MAX / 3) *sure = 0;
+        if (x1 - x0 >= POINTER_MAX || y1 - y0 >= POINTER_MAX || sum <= best || sum < 12) continue;
+        best = sum;
+        /* the exact box, and its highest row: the tip of an arrow or of a hand */
+        int left = w, right = -1, top = -1, bottom = 0, tl = w, tr = -1;
+        for (int y = y0 * CELL; y < (y1 + 1) * CELL && y < (int)h; y++)
+            for (int x = x0 * CELL; x < (x1 + 1) * CELL && x < (int)w; x++) {
+                if (!mark[(size_t)y * w + x]) continue;
+                if (top < 0) top = y;
+                bottom = y;
+                if (x < left) left = x;
+                if (x > right) right = x;
+                if (y <= top + 1) {
+                    if (x < tl) tl = x;
+                    if (x > tr) tr = x;
+                }
+            }
+        if ((tr - tl + 1) * 10 > (right - left + 1) * 6) {  /* a text bar or a cross: its middle */
+            *px = (left + right) / 2.0;
+            *py = (top + bottom) / 2.0;
+        } else {
+            *px = (tl + tr) / 2.0;
+            *py = top;
+        }
+        dbg("pointer box %d,%d %dx%d, %d pixels", left, top, right - left + 1, bottom - top + 1, sum);
+    }
+    free(count); free(todo); free(mark);
+    return best > 0;
+}
+
+static void cmd_where(int w, int h) {
+    static struct shmbuf bufs[4];
+    static struct frame frs[4];
+    const char *e = NULL;
+    double t0 = now_ms(), x = 0, y = 0;
+    int found = 0, sure = 0, n;
+    if (!check_rect(0, 0, w, h)) return;
+    for (int pairs = 1; pairs <= 2 && !e; pairs++) {
+        for (int i = 2 * pairs - 2; i < 2 * pairs && !e; i++) {
+            with_pointer = i % 2;
+            e = copy_region(grab_mgr, &bufs[i], &frs[i], 1, &n, 0, 0, w, h);
+        }
+        with_pointer = 0;
+        if (!e && (bufs[0].stride < bufs[0].w * 4 || bufs[0].fmt != bufs[1].fmt ||
+                   bufs[0].h != bufs[1].h || bufs[0].stride != bufs[1].stride ||
+                   frs[0].flags != frs[1].flags))
+            e = "unexpected buffer format";
+        if (e) break;
+        for (int i = 0; i < n_outputs; i++)  /* a nested niri is upside down */
+            if (outputs[i] == output && output_turned[i] == WL_OUTPUT_TRANSFORM_FLIPPED_180)
+                for (int k = 2 * pairs - 2; k < 2 * pairs; k++)
+                    frs[k].flags ^= ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
+        found = find_pointer(bufs, frs, pairs, &x, &y, &sure);
+        dbg("where: %d pair(s), %.1f ms", pairs, now_ms() - t0);
+        if (sure) break;  /* nothing else moves on most screens */
+    }
+    if (e) reply_err(e);
+    else {
+        if (found) printf("at %.1f %.1f\n", x * w / bufs[0].w, y * h / bufs[0].h);
+        else printf("none\n");
+        fflush(stdout);
+    }
+    for (int i = 0; i < 4; i++) shmbuf_free(&bufs[i]);
+}
+
 int main(void) {
     debug = getenv("QH_CAPTURE_DEBUG") && *getenv("QH_CAPTURE_DEBUG") == '1';
     noprime = getenv("QH_CAPTURE_NOPRIME") && *getenv("QH_CAPTURE_NOPRIME") == '1';
@@ -500,7 +641,8 @@ int main(void) {
         if (n <= 0) continue;
         if (!strcmp(cmd, "grab") && n == 5) cmd_grab(x, y, w, h);
         else if (!strcmp(cmd, "wait") && n == 6) cmd_wait(x, y, w, h, t);
-        else reply_err("usage: grab X Y W H | wait X Y W H TIMEOUT_MS");
+        else if (!strcmp(cmd, "where") && n == 3) cmd_where(x, y);
+        else reply_err("usage: grab X Y W H | wait X Y W H TIMEOUT_MS | where W H");
         if (wl_display_get_error(display)) {
             fprintf(stderr, "qh-capture: wayland error %d\n", wl_display_get_error(display));
             return 1;
