@@ -12,6 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import qh_talk
 import qh_voice
 import qh_where
 from qh_early import Names
@@ -486,12 +487,12 @@ class AloneTests(unittest.TestCase):
                        QWEN_HANDS_SEAT="1", QWEN_HANDS_VOICE_STAY="1",
                        QWEN_HANDS_EARS_PYTHON=ears, HOME=d,
                        QWEN_HANDS_EARS_MODEL=ears)
-            code = ("import sys, threading, time; import qh_voice as v\n"
+            code = ("import sys, threading, time; import qh_talk, qh_voice\n"
                     "def up():\n"
-                    "    while not v.Session.current: time.sleep(.01)\n"
-                    "    time.sleep(.5); v.Session.current.voice.key(False)\n"
+                    "    while not qh_voice.session: time.sleep(.01)\n"
+                    "    time.sleep(.5); qh_voice.session.voice.key(False)\n"
                     "threading.Thread(target=up, daemon=True).start()\n"
-                    "sys.exit(v.main(['--key', 'KEY_F13']))")
+                    "sys.exit(qh_talk.main(['--key', 'KEY_F13']))")
             start = time.monotonic()
             r = subprocess.run([sys.executable, "-c", code], cwd=HERE,
                                env=env, capture_output=True, text=True,
@@ -507,15 +508,15 @@ class AloneTests(unittest.TestCase):
     def test_only_one_at_a_time(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.dict(os.environ, XDG_RUNTIME_DIR=d):
-            self.assertTrue(qh_voice.alone())
-            first = qh_voice.alone.file
-            r = subprocess.run([sys.executable, "-c", "import qh_voice, sys;"
-                                "sys.exit(not qh_voice.alone())"], cwd=HERE)
+            self.assertTrue(qh_talk.alone())
+            first = qh_talk.alone.file
+            r = subprocess.run([sys.executable, "-c", "import qh_talk, sys;"
+                                "sys.exit(not qh_talk.alone())"], cwd=HERE)
             self.assertEqual(r.returncode, 1)
             first.close()
 
     def test_hands_that_come_later(self):
-        later, got = qh_voice.Later(), []
+        later, got = qh_talk.Later(), []
         hands = FakeHands()
         later.start(SimpleNamespace(kind="open", name="X"),
                     lambda *a: got.append(a))

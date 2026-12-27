@@ -44,7 +44,7 @@ class Desk:
             QWEN_HANDS_EARS_PYTHON=os.path.join(
                 repo, ".venv", "bin", "python"),
             QWEN_HANDS_EARS_MODEL=os.path.join(
-                os.path.abspath(models), "transcribe", qh_voice.MODEL[0]))
+                os.path.abspath(models), "transcribe", qh_voice.MODEL))
         self.on_send, self.lines = on_send, []
 
     def connect(self, seconds=20):

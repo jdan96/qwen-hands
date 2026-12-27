@@ -5,10 +5,9 @@ being said. Nothing leaves the PC and no sound is written to disk.
     PYTHON qh_ears.py MODEL.gguf [--threads 3] [--file SPEECH.wav]
 
 It needs numpy and transcribe-cpp (MIT), so it runs in a Python of its own,
-not in that of the server. On stdin, a line each:
-    {"names": ["Spotify", ...]}   words that are likely to be said
-    stop                          the key was let go: read the rest
-    cancel                        forget it
+not in that of the server. On stdin, one line:
+    stop      the key was let go: read the rest
+    cancel    forget it
 On stdout, a JSON object per line, times by time.monotonic():
     {"is": "recording", "at"}     sound arrives
     {"is": "text", "text", "sure", "at"}   so far; the first `sure` letters
@@ -17,9 +16,9 @@ On stdout, a JSON object per line, times by time.monotonic():
     {"is": "error", "text"}
 
 The model reads whole sentences, so the growing sound is read again and
-again. That takes about 0.07 s per second of sound with 3 threads, and the
-last words get better when their neighbours are known. What is said and then
-followed by silence has been read before the key is let go.
+again, about three times a second with 3 threads. Words get better when their
+neighbours are known, and what is followed by silence has mostly been read
+before the key is let go.
 """
 
 import argparse
@@ -38,9 +37,13 @@ TAIL_S = 0.08     # sound that is still on its way when the key goes up
 LONG_S = 14.0     # a longer sentence is cut at a pause, the front part is done
 
 
+_saying = threading.Lock()
+
+
 def say(**what):
-    sys.stdout.write(json.dumps(what, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    with _saying:
+        sys.stdout.write(json.dumps(what, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 class Sound:
@@ -76,6 +79,13 @@ class Sound:
         x = x[:len(x) // 320 * 320].reshape(-1, 320)
         return self.np.sqrt((x ** 2).mean(axis=1)) if len(x) else x[:, 0]
 
+    def speech(self):
+        """Could somebody have said something? Not when it is silent, or
+        always equally loud: these models find words in a hum."""
+        x = self.levels(0, self.n)
+        return bool(len(x) > 9 and x.max() > max(
+            1e-3, 2.5 * self.np.quantile(x, 0.1)))
+
     def quiet(self, a, b):
         """Nothing is said between two samples: far below the loud parts.
         With a game in the background this is never sure, and False."""
@@ -96,7 +106,7 @@ class Microphone:
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def start(self, sound, on_end):
-        self.sound = sound
+        self.sound, self.on_end = sound, on_end
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -109,9 +119,9 @@ class Microphone:
             cut = len(pcm) // 2 * 2
             rest = pcm[cut:]
             self.sound.add(pcm[:cut], now)
-        if self.sound.began is None:
-            say(**{"is": "error", "text": "no sound from the microphone"})
         self.sound.over.set()
+        if self.sound.began is None:
+            self.on_end("no sound from the microphone")
 
     def stop(self):
         self.p.terminate()
@@ -161,21 +171,22 @@ class Reader:
         self.aborted = transcribe_cpp.Aborted
         self.session = transcribe_cpp.Model(path, backend="cpu").session(
             n_threads=threads)
-        self.sound, self.names = sound, []
+        self.sound = sound
         self.done = []         # words of the front part of a long sentence
         self.start = 0         # where the open part begins
         self.read_to = 0       # how far the last reading went
+        self.reading_to = 0    # ...and how far the one that runs now goes
         self.words, self.text = [], ""
 
     def _read(self, a, b):
-        more = {"vocabulary": self.names} if self.names else {}
-        r = self.session.run(self.sound.part(a, b), timestamps="word", **more)
+        r = self.session.run(self.sound.part(a, b), timestamps="word")
         words = [[w.text.strip(), round(a / RATE + w.t0_ms / 1000, 3),
                   round(a / RATE + w.t1_ms / 1000, 3)] for w in r.words]
         return r.text.strip(), words
 
     def read(self, b):
         """Read up to sample b. False when it was called off."""
+        self.reading_to = b
         try:
             if b - self.start > LONG_S * RATE:
                 self._cut(b)
@@ -222,27 +233,24 @@ def main():
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[name] = str(a.threads)
     sound, over, called_off = Sound(), threading.Event(), []
-    reader, names = None, []
-    source.start(sound, over.set)
+    reader = None
+
+    def end(error=None):
+        """The key went up, or it is all for nothing."""
+        if error:
+            called_off.append(1)
+            say(**{"is": "error", "text": error})
+        over.set()
+        if reader and reader.reading_to > reader.read_to and (
+                called_off or not sound.quiet(reader.reading_to, sound.n)):
+            reader.session.cancel()  # what it reads now is not all
 
     def orders():
-        for line in sys.stdin:
-            line = line.strip()
-            if line == "stop":
-                break
-            if line == "cancel":
-                called_off.append(1)
-                break
-            try:
-                names[:] = json.loads(line)["names"]
-            except (ValueError, KeyError, TypeError):
-                continue
-        else:
-            called_off.append(1)  # whoever wanted to know is gone
-        over.set()
-        if reader:
-            reader.session.cancel()  # this reading is out of date
+        if sys.stdin.readline().strip() != "stop":
+            called_off.append(1)  # or whoever wanted to know is gone
+        end()
 
+    source.start(sound, end)
     threading.Thread(target=orders, daemon=True).start()
     try:
         reader = Reader(a.model, a.threads, sound)
@@ -250,10 +258,9 @@ def main():
         while not over.is_set():
             n = sound.n
             if n < FIRST_S * RATE or n - reader.read_to < EVERY_S * RATE or \
-                    sound.quiet(reader.read_to, n):
+                    sound.quiet(reader.read_to, n) or not sound.speech():
                 over.wait(0.01)
                 continue
-            reader.names = list(names)
             if reader.read(n) and reader.text and not called_off:
                 say(**{"is": "text", "text": reader.text, "sure": same(
                     reader.text, last), "at": time.monotonic()})
@@ -264,9 +271,8 @@ def main():
         if called_off:
             return
         n = sound.n
-        if n > reader.read_to and not (reader.read_to and sound.quiet(
-                reader.read_to, n)) and n > 0.2 * RATE:
-            reader.names = list(names)
+        if sound.speech() and n > reader.read_to and not (
+                reader.read_to and sound.quiet(reader.read_to, n)):
             while not reader.read(n):
                 pass  # the order to stop came just before this reading
         say(**{"is": "final", "text": reader.text, "words": reader.words,

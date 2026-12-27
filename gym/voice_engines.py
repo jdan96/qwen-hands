@@ -113,10 +113,6 @@ class Nemotron(Transcribe):
         return t.ParakeetStreamOptions(att_context_right=self.right)
 
 
-class NemotronFast(Nemotron):
-    right = 1
-
-
 class Cohere(Transcribe):
     file = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
 
@@ -217,7 +213,6 @@ class Vosk:
 ENGINES = {
     "unified": Unified, "unified-stream": UnifiedStream,
     "unified-stream-short": UnifiedStreamShort, "nemotron": Nemotron,
-    "nemotron-fast": NemotronFast, "cohere": Cohere, "whisper": Whisper,
     "tiny": Tiny, "vosk": Vosk, "unified-gpu": UnifiedGPU,
     "cohere-gpu": CohereGPU, "whisper-gpu": WhisperGPU,
     "nemotron-gpu": NemotronGPU}
@@ -387,7 +382,7 @@ def live(engines, clips, folder, told, words, tries, out):
                 rows.setdefault(name, []).append(
                     (done - c["end"], done - len(x) / RATE,
                      shown[0][0] - 0.3 if shown else 9,
-                     used / (len(x) / RATE), len(shown)))
+                     used / done, len(shown)))
                 if out:
                     with open(out, "a", encoding="utf-8") as f:
                         f.write(json.dumps(dict(
