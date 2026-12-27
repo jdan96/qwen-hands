@@ -3472,7 +3472,11 @@ def layout_char_map(ctx=None):
     libxkbcommon, the active layout's group). Characters that need a dead
     key are in _LAYOUT["dead"] instead (dead_sequences). Empty dict when anything is
     unavailable; a failure is retried after 30 s."""
-    key = keyboard_layout(ctx) if ctx is not None else None
+    # in a hidden desktop: our own keyboard. The compositor would tell us the
+    # layout of the last one, which may be the user's (hidden/qh-window)
+    hidden = os.environ.get("QWEN_HANDS_SEAT")
+    key = ((), 0) if hidden else keyboard_layout(ctx) if ctx is not None \
+        else None
     if _LAYOUT["map"] is not None and _LAYOUT["key"] == key:
         return _LAYOUT["map"]
     if _LAYOUT["map"] == {} and _LAYOUT["key"] == key and \
@@ -3486,10 +3490,13 @@ def layout_char_map(ctx=None):
             _LAYOUT["key"], _LAYOUT["map"] = key, result
             return result
         import ctypes
-        text = desktop().keymap()
+        text = hidden or desktop().keymap()
         if not text:
             raise RuntimeError("no keymap")
         x = ctypes.CDLL("libxkbcommon.so.0")
+        x.xkb_keymap_new_from_names.restype = ctypes.c_void_p
+        x.xkb_keymap_new_from_names.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         x.xkb_context_new.restype = ctypes.c_void_p
         x.xkb_keymap_new_from_string.restype = ctypes.c_void_p
         x.xkb_keymap_new_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
@@ -3509,7 +3516,9 @@ def layout_char_map(ctx=None):
         x.xkb_keymap_mod_get_index.restype = ctypes.c_uint32
         x.xkb_keysym_to_utf32.restype = ctypes.c_uint32
         context = x.xkb_context_new(0)
-        keymap = x.xkb_keymap_new_from_string(context, text, 1, 0)
+        # hidden: as qh-seat.c does it
+        keymap = x.xkb_keymap_new_from_names(context, None, 0) if hidden \
+            else x.xkb_keymap_new_from_string(context, text, 1, 0)
         if not keymap:
             raise RuntimeError("keymap did not compile")
         def bit(name):

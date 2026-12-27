@@ -779,6 +779,29 @@ class InsideTests(unittest.TestCase):
         self.server.stdin.close()
         self.assertTrue(until(lambda: not self.windows()))
 
+    def test_a_user_with_another_keyboard_layout(self):
+        """What they typed in there does not change what the AI's keys mean."""
+        self.serve(QWEN_HANDS_HIDDEN_VIEW="1")
+        self.call("open_app", command="%s %s %s" % (sys.executable, self.note,
+                                                    self.log))
+        self.assertTrue(until(self.windows))
+        self.user.close()
+        with mock.patch.dict(os.environ, XKB_DEFAULT_LAYOUT="es"):
+            self.user = qh_hidden.Seat((1600, 1000))
+        time.sleep(0.3)
+        self.play(39)  # the key right of the L
+        self.note_says("text \u00f1")
+        self.assertIn("given them back", self.call("look"))
+        self.call("press", keys="ctrl+a")
+        self.call("press", keys="Delete")
+        self.call("type_text", text="a;b:c/d?e'f-g_h=i(j)\"")
+        self.note_says("text a;b:c/d?e'f-g_h=i(j)\"")
+        self.call("press", keys="ctrl+a")
+        self.call("press", keys="Delete")
+        self.note_says("text ")
+        self.server.stdin.close()
+        self.assertTrue(until(lambda: not self.windows()))
+
     def test_open_list_and_close(self):
         code, told = self.cli("open", "--name", "notes", "--size", "800x600",
                               sys.executable, self.note, self.log)
