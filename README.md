@@ -101,6 +101,12 @@ A window shows live what happens there, with a line that says what the AI is doi
 
 The window opens without taking your focus. On niri, these windows get a row of their own above the others, called "hands", which comes with the first one and goes with the last. On Sway they open on a workspace with that name. I haven't tried it on other desktops yet, and the window needs Wayland.
 
+niri gives a new window the focus for a few milliseconds. This rule in your niri settings prevents even that:
+
+```
+window-rule { match app-id="^qwen-hands$"; open-focused false; }
+```
+
 A program that should stay open when the AI's session ends, like a game, gets a desktop with a name:
 
 ```bash
