@@ -150,6 +150,10 @@ def main():
                      [HERE, REPO], folder, os.path.abspath(a.clips))],
                 env=dict({k: v for k, v in os.environ.items()
                           if k not in qh_hidden.OUTSIDE},
+                         # what it learns here is not for the user's own books
+                         QWEN_HANDS_BOOKS=os.path.join(folder, "books"),
+                         QWEN_HANDS_PREPARED=os.path.join(folder,
+                                                          "prepared.json"),
                          **voice_ways.calm_ears(folder, a.models)),
                 stderr=err)
         try:
