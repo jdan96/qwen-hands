@@ -31,6 +31,7 @@ from PIL import Image, ImageDraw
 
 import qh_prepared
 import qh_target
+import qh_window
 
 MAX_SIDE = int(os.environ.get("QWEN_HANDS_MAX_SIDE", "1280"))  # longest side of a picture, in pixels
 PICTURE_FORMAT = os.environ.get("QWEN_HANDS_FORMAT", "jpeg").lower()  # jpeg or png
@@ -6989,12 +6990,13 @@ def handle(msg, ctx):
 
     if method == "initialize":
         pv = params.get("protocolVersion") if isinstance(params, dict) else None
+        ctx["client"] = qh_window.client_name(params)
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
             "protocolVersion": pv if pv in PROTOCOL_VERSIONS
             else PROTOCOL_VERSIONS[-1],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
-            "instructions": SERVER_INSTRUCTIONS,
+            "instructions": qh_window.instructions(ctx, SERVER_INSTRUCTIONS),
         }}
 
     if method == "notifications/initialized":
@@ -7024,6 +7026,10 @@ def handle(msg, ctx):
             known = ", ".join(t["name"] for t in TOOLS)
             return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
                 "unknown tool %r; known tools: %s." % (name, known))}
+        told = qh_window.answer(ctx, name, params.get("arguments"))
+        if told:  # the user has, or had, the mouse in this hidden desktop
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "result": say_why(ctx, told)}
         if ctx.get("stopped") and name not in ("windows", "hook"):
             # The user took over: every tool but `windows` refuses.
             ctx["refused_at"] = time.monotonic()
@@ -7140,6 +7146,7 @@ def cancel(ctx, msg_id):
         return
     with ctx["cancel_lock"]:
         if msg_id == ctx.get("current"):
+            ctx["gave_up"] = msg_id
             if not ctx.get("stopped"):
                 ctx["cancelled"] = ctx["stopped"] = True
         else:
@@ -7253,10 +7260,11 @@ def main(argv=None):
             # the user's mouse and keys mean nothing here: they are at work
             # elsewhere, and the hidden desktop cannot touch what they do
             ctx["watching"] = True
+            qh_window.join(sys.modules[__name__], ctx)
         elif desktop().name != "macos":  # there: with the first action
             start_evdev_watcher(ctx)
 
-    out_q = queue.Queue()
+    out_q = ctx["queue"] = queue.Queue()
     stdout_lock = threading.Lock()
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)
