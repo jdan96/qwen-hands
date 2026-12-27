@@ -114,6 +114,7 @@ class Finder:
         self.compared = []     # [(picture, picture, their changed squares)]
         self.newest, self.looked = None, -1e9  # last picture in find(), when
         self.whole = -1e9, 1.0  # when the last whole picture was, its scale
+        self.ready = {}  # fields found ahead of their turn, see prepare()
         self.views = []        # [(picture, places, pieces)] seen, last first
         self.forget()
 
@@ -131,12 +132,14 @@ class Finder:
         likelier target, and tells whether the action did anything."""
         if target is not None and self.read_from:
             self.before = self.read_from[0]  # find() has just looked
-        elif quick and self.clock() - self.looked < FRESH_S:
+        elif quick and (self.ready or
+                        self.clock() - self.looked < FRESH_S):
             self.before = self.newest  # typing is not compared that closely
         else:
             self.before = self.grab()[0]
         if not quick:
             self.looked = -1e9  # what this does is not in that picture
+            self.ready = {}
         self.at, self.quick, self.acted = at, quick, self.clock()
         self.last, self.old = None, []
         if target is not None:
@@ -443,6 +446,10 @@ class Finder:
         is enough for a field ("E-mail" for "E-mail address"), and any part
         of a line when it only has to be seen. `at`: where it was last time,
         when it is there more than once."""
+        if field and self.ready:
+            target = self._ready(words, near)
+            if target:
+                return target
         start = self.still = self.clock()
         limit = WAIT_S if wait_s is None else wait_s
         patience = STILL_S if wait_s is None else wait_s
@@ -510,6 +517,44 @@ class Finder:
             return None
         raise NotThere(why or self._missing(words))
 
+    def prepare(self, fields):
+        """Find the coming fields of this form in the picture that has just
+        been read: [(words, near)]. Typing moves nothing, so each needs only
+        a look at its own place later. Stops at the first that is not
+        certain: that one is looked for when its turn comes."""
+        self.ready = {}
+        if not self.read_from:
+            return
+        (full, places), scale = self.read_from, self.whole[1]
+        for words, near in fields:
+            m, box, note = self._choose(full, scale, words, near, True, 2)
+            if m is None or note or not box:
+                break
+            x0, y0 = min(m.box[0], box[0]), min(m.box[1], box[1])
+            x1 = max(m.box[0] + m.box[2], box[0] + box[2])
+            y1 = max(m.box[1] + m.box[3], box[1] + box[3])
+            self.ready[_key(words, near)] = (
+                Target((box[0] + box[2] / 2) / scale,
+                       (box[1] + box[3] / 2) / scale,
+                       tuple(v / scale for v in box), m.piece, None),
+                full, (x0, y0, x1 - x0, y1 - y0), places[0], scale)
+
+    def _ready(self, words, near):
+        """The prepared Target, if the label and its field still look as they
+        did, in the same window; else None, and nothing prepared counts."""
+        got = self.ready.pop(_key(words, near), None)
+        if got:
+            target, full, box, place, scale = got
+            try:
+                rect = self.area()
+            except NotHere:
+                rect = None
+            if rect and (int(rect[0] * scale), int(rect[1] * scale)) == \
+                    place[:2] and self._stands(full, box, scale):
+                return target
+        self.ready = {}
+        return None
+
     def _stands(self, full, box, scale):
         """True when the words are at the same place in a new picture."""
         x, y, w, h = box
@@ -539,6 +584,10 @@ class Finder:
                 "%r" % t[:60] for t in similar[:5])
         seen = list_of(self.pieces)
         return text + (". In view: " + seen if seen else "")
+
+
+def _key(words, near):
+    return tuple(words), tuple(near or ())
 
 
 def _share(cells, places):

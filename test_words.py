@@ -181,6 +181,47 @@ class FinderTests(unittest.TestCase):
         self.f.find(["City"])
         self.assertIn(None, grabs)
 
+    def form(self, *more, city=(300, 400)):
+        self.show(("Name", 300, 300), ("City",) + city, ("Zip", 300, 500),
+                  *more)
+
+    def prepared(self):
+        """The form was read for its first field; the others are prepared."""
+        self.f.reader = self
+        self.form()
+        with mock.patch.object(qh_text, "field_of", lambda full, box, scale: (
+                box[0] + 60, box[1], 100, box[3])):
+            self.f.find(["Name"], field=True)
+            self.f.prepare([(["City"], None), (["Zip"], None)])
+        self.assertEqual(len(self.f.ready), 2)
+        self.f.note(quick=True)
+
+    def test_the_next_fields_take_only_a_look_at_their_place(self):
+        self.prepared()
+        grabs, grab = [], self.f.grab
+        self.f.grab = lambda rect=None: grabs.append(rect) or grab(rect)
+        self.assertEqual(self.f.find(["City"], field=True).box,
+                         (360, 400, 100, 14))
+        self.f.note(quick=True)
+        self.assertEqual(self.f.find(["Zip"], field=True).box[:2], (360, 500))
+        self.assertEqual(len(grabs), 2)
+        self.assertTrue(all(r and r[2] < 200 and r[3] < 30 for r in grabs))
+
+    def test_a_field_that_moved_or_is_covered_is_looked_for_again(self):
+        for change in (lambda: self.form(city=(300, 450)),
+                       lambda: self.form(("OK", 366, 402)),
+                       lambda: setattr(self, "window", (90, 50, 800, 600))):
+            self.setUp()
+            self.prepared()
+            change()
+            self.assertIsNone(self.f._ready(["City"], None))
+            self.assertEqual(self.f.ready, {})
+
+    def test_a_click_forgets_what_was_prepared(self):
+        self.prepared()
+        self.f.note((5, 5))
+        self.assertEqual(self.f.ready, {})
+
     def test_a_screen_that_comes_back_is_not_read_again(self):
         first = (("Next", 700, 600), ("Page 1", 200, 100))
         self.click("Next")

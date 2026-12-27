@@ -3516,6 +3516,22 @@ def tool_type_text(args, ctx):
                          "text": "typed %d character(s)." % len(text)}]}
 
 
+def fields_ahead(ctx):
+    """[(words, near)] of the fields that the plan fills right after this."""
+    out = []
+    for action in ctx.get("_ahead") or ():
+        args = action.get("args") or {}
+        if action.get("tool") != "type_text" or args.get("field") is None:
+            break
+        try:
+            out.append((qh_target.as_words(args["field"]),
+                        qh_target.as_words(args["near"])
+                        if args.get("near") is not None else None))
+        except ValueError:
+            break
+    return out
+
+
 def enter_field(args, ctx):
     """Click the field that args name and select what it holds, so that the
     text replaces it. None when done; else the result to return: an error, or
@@ -3524,13 +3540,21 @@ def enter_field(args, ctx):
     if result:
         return result
     at = int(found.x), int(found.y)
-    failure = click_at(ctx, [at], hold_s=0 if ctx.get("fake") is not None
-                       else CLICK_HOLD_MS / 1000.0, check=still_in_front)
+    if not finder(ctx).ready:
+        finder(ctx).prepare(fields_ahead(ctx))
+    # no pause between press and release: a program with a labelled field gets
+    # its input as events, it does not look at the buttons once a frame
+    failure = click_at(ctx, [at], check=still_in_front)
     if failure:
         return failure
+    if ctx.get("fake") is None:
+        # Qt 6.11 holds back what comes within 0.1 ms of the last movement,
+        # and a key may overtake the release: one more movement pushes it out
+        ctx["pointer"].move(*at)
     note_focus(ctx)
     result = tool_press({"keys": "super+a" if sys.platform == "darwin"
-                         else "ctrl+a", "look_after": False}, ctx)
+                         else "ctrl+a", "look_after": False, "hold_ms": 0},
+                        ctx)
     return result if result.get("isError") else None
 
 
