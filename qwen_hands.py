@@ -6087,6 +6087,8 @@ def _evdev_watcher(ctx):
                     elif ev.type == ec.EV_KEY:
                         if pad and ev.code == ec.BTN_TOUCH:
                             pad.lifted()
+                        if ctx.get("talk") and ctx["talk"](ev.code, ev.value):
+                            continue  # the key to speak with, see qh_voice
                         if ev.value != 1:  # releases and repeats
                             continue
                         if ev.code == ec.KEY_ESC:
@@ -6992,9 +6994,9 @@ def handle(msg, ctx):
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
             "protocolVersion": pv if pv in PROTOCOL_VERSIONS
             else PROTOCOL_VERSIONS[-1],
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, **ctx.get("capabilities", {})},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
-            "instructions": SERVER_INSTRUCTIONS,
+            "instructions": SERVER_INSTRUCTIONS + ctx.get("instructions", ""),
         }}
 
     if method == "notifications/initialized":
@@ -7258,6 +7260,9 @@ def main(argv=None):
 
     out_q = queue.Queue()
     stdout_lock = threading.Lock()
+    if os.environ.get("QWEN_HANDS_TALK_KEY") or "qh_voice" in sys.modules:
+        import qh_voice
+        qh_voice.attach(sys.modules[__name__], ctx, out_q, stdout_lock)
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)
     reader.start()
@@ -7271,6 +7276,9 @@ def main(argv=None):
             with stdout_lock:
                 sys.stdout.write(json.dumps(payload) + "\n")
                 sys.stdout.flush()
+            continue
+        if kind == "job":  # a function of qh_voice, in turn with the calls
+            payload()
             continue
         msg = payload
         try:

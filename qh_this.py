@@ -103,6 +103,11 @@ def rests(trail, until=0.0):
                             mostly(here, 2, end)))
 
     for t, x, y in trail:
+        if x is None:  # it left, and nobody knows where it is
+            if here:
+                close(t)
+            here = []
+            continue
         if here:
             wider = (min(box[0], x), min(box[1], y),
                      max(box[2], x), max(box[3], y))
@@ -139,12 +144,13 @@ def pointed(words, trail):
     """The pointing words with their places. A word gets none when the
     pointer was never known around it."""
     which = pointing([w for w, _, _ in words])
-    if not which or not trail:
+    known = [p for p in trail if p[1] is not None]
+    if not which or not known:
         return []
     stops = rests(trail, words[-1][2])
     if not stops:  # always in motion: where it was when the word ended
         return [Point(i, words[i][0], *min(
-            trail, key=lambda p: abs(p[0] - words[i][2]))[1:]) for i in which]
+            known, key=lambda p: abs(p[0] - words[i][2]))[1:]) for i in which]
     # the cheapest way to give each word a rest, never going back in time
     best = {None: (0.0, [])}
     for n, i in enumerate(which):
@@ -177,12 +183,14 @@ def pointed(words, trail):
             for i, k in zip(which, chosen) if k is not None]
 
 
-def told(points, under=None):
+def told(points, under=None, place=None):
     """The line that goes to the AI with the sentence. under(x, y): the words
-    at that place, when somebody can read them."""
+    at that place, when somebody can read them; place(x, y): the same place
+    in the pixels the AI knows."""
     out = []
     for p in points:
-        text = '"%s" at %d,%d' % (bare(p.word), round(p.x), round(p.y))
+        x, y = place(p.x, p.y) if place else (p.x, p.y)
+        text = '"%s" at %d,%d' % (bare(p.word), round(x), round(y))
         what = under and under(p.x, p.y)
         out.append(text + (" (%s)" % what if what else ""))
     return "While speaking the user pointed: %s." % ", then ".join(

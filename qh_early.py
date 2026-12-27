@@ -6,7 +6,7 @@ still being said; "click Save" needs no AI when Save is there just once.
         words: the text heard so far; names: {"program": Names, "window":
         Names, "control": Names}
     step.kind   "open", "switch", "point" (go in front of it) or "stop"
-    step.whole  the sentence says nothing else: then a "point" may click
+    step.whole  the sentence says nothing else: then "point" becomes "click"
 
 What sends, deletes or pays is never a step: it waits for the end of the
 sentence and goes through the AI. So does everything that is not certain.
@@ -23,7 +23,8 @@ Step = namedtuple("Step", "kind name value whole score")
 
 OPEN = ("open|open up|launch|start|"
         "abre|abreme|abrir|abra|lanza|inicia|arranca|"
-        "abram|inicie|lanca")
+        "abram|inicie|lanca|"
+        "abriu|abreu")  # what "abre o" sounds like
 SWITCH = ("switch to|change to|go back to|"
           "cambia a|cambia al|cambiate a|pasa a|pasa al|vuelve a|vuelve al|"
           "muda para|muda pra|mude para|passa para|volta para|volta pra|"
@@ -40,6 +41,10 @@ PRESS = ("click|click on|press|tap|hit|push|"
 STOP = ("stop|stop it|wait|hold on|"
         "para|para ya|parate|alto|espera|detente|"
         "pare|para ai|espera ai|calma")
+# "no, the other one": what is being done now is not what was meant
+NO = ("no|not|wrong|wait|stop|cancel|"
+      "espera|para no|asi no|eso no|cancela|"
+      "nao|isso nao|assim nao|errado|pare")
 # said before the verb, or between it and the name
 POLITE = ("please|can you|could you|would you|will you|hey|ok|okay|now|so|"
           "and|then|well|uh|um|"
@@ -155,6 +160,11 @@ def start_of(words, phrases):
     return most
 
 
+def corrects(text):
+    """Does this sentence take back the one before?"""
+    return start_of(words_of(text), NO) > 0
+
+
 def careful(words):
     """Does it send, delete or pay, in the words of a request?"""
     return any(w in ACTS for w in words) or bool(
@@ -195,9 +205,16 @@ def first_step(text, names, loose=True):
             ("point", PRESS, ("control",)),
             ("point", GO, ("window", "control"))):
         n = start_of(words, phrases)
+        rest = words[n:]
+        if not n and kind == "open" and words and loose:
+            # heard as one word: "OpenSlack"; then the name must be exact
+            verb = next((v for v in phrases.split("|") if len(v) > 3 and
+                         words[0].startswith(v)), None)
+            if verb:
+                n, rest = 1, [words[0][len(verb):]] + words[1:]
+                loose = False
         if not n:
             continue
-        rest = words[n:]
         while rest and rest[0] in SMALL:  # "the", "the button"
             # unless it is the name itself: a button "Up"
             if any(names.get(w) and names[w].find(rest, loose=False)
@@ -226,25 +243,33 @@ class Listener:
     def __init__(self, names, loose=True):
         self.names, self.loose = names, loose
         self.last = None
-        self.done = None   # the one step taken before the end
+        self.heard = False     # any words at all
+        self.done = None       # the one step taken before the end
+        self.complete = False  # steps have done all that was said
 
     def feed(self, text, over=False):
-        """A Step to take now, or None. At most one before the end, and it is
-        not given again at the end; a step that needs the whole sentence
-        ("click Save", "stop") only comes when it is over."""
+        """A Step to take now, or None. Before the end there is at most one,
+        and it changes nothing: "click Save" goes in front of the button
+        ("point") and becomes a "click" when the sentence is over and said
+        nothing else."""
         step = first_step(text, self.names, self.loose)
-        if over:
-            if step and self.done and step[:3] == self.done[:3]:
+        self.heard = self.heard or bool(text.strip())
+        if not over:
+            now = step and (step.kind, step.name)
+            same, self.last = step and self.last == now, now
+            if self.done or not same or step.kind == "stop" or \
+                    step.whole and self._may_go_on(step):
                 return None
-            return step if step and step.whole and not self.done else None
-        same, self.last = step and self.last == (
-            step.kind, step.name), step and (step.kind, step.name)
-        if self.done or not step or step.kind == "stop" or not same:
+            self.done = step
+            return step
+        if not step or not step.whole:
             return None
-        if step.whole and self._may_go_on(step):
-            return None
-        self.done = step
-        return step
+        if self.done and (step.kind, step.name) != self.done[:2]:
+            return None  # it did something else: the AI sorts that out
+        self.complete = True
+        if step.kind == "point":
+            return step._replace(kind="click")
+        return None if self.done else step
 
     def _may_go_on(self, step):
         """Is there a longer name that starts like this one?"""

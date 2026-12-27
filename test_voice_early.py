@@ -35,6 +35,22 @@ class StepTests(unittest.TestCase):
         self.assertEqual(step("Abre Jimp"), ("open", "gimp", True))
         self.assertIsNone(step("Abre Spotife", loose=False))
 
+    def test_a_verb_that_was_misheard(self):
+        self.assertEqual(step("Abriu o Firefox."), ("open", "ff", True))
+        self.assertEqual(step("Abriu Spotify e toca"), ("open", "sp", False))
+        self.assertEqual(step("OpenSpotify."), ("open", "sp", True))
+        for text in ("Opening hours of the shop", "Starting tomorrow",
+                     "Abrigo de invierno", "Opened Firefox yesterday"):
+            self.assertIsNone(step(text), text)
+
+    def test_corrections(self):
+        for text in ("No, the other one", "Wait, not that", "No, la otra",
+                     "Não, o outro", "Espera, eso no", "Stop"):
+            self.assertTrue(qh_early.corrects(text), text)
+        for text in ("And make it louder", "Now save it", "Nota nueva",
+                     "Para el vídeo", "Notes, open them", "e fecha a janela"):
+            self.assertFalse(qh_early.corrects(text), text)
+
     def test_not_certain_is_no_step(self):
         for text in ("Open the file manager", "Open", "Open the",
                      "Open vials", "Open Sigma", "Abre"):
@@ -132,6 +148,32 @@ class ListenerTests(unittest.TestCase):
                          ([None], 20))
         self.assertEqual(self.heard("Click", final="Click save and then "
                                     "delete the first one"), ([None], None))
+
+    def test_in_front_of_it_first_then_the_click(self):
+        ears = Listener(HERE)
+        self.assertIsNone(ears.feed("Click on save"))
+        self.assertEqual(ears.feed("Click on save")[:2], ("point", "Save"))
+        self.assertIsNone(ears.feed("Click on save"))
+        self.assertEqual(ears.feed("Click on save.", over=True)[:2],
+                         ("click", "Save"))
+        self.assertTrue(ears.complete)
+        ears = Listener(HERE)
+        ears.feed("Click on save"), ears.feed("Click on save")
+        self.assertIsNone(ears.feed("Click on save and close it.", over=True))
+        self.assertFalse(ears.complete)
+
+    def test_the_end_is_not_what_was_done(self):
+        ears = Listener(HERE)
+        ears.feed("Open Steam and"), ears.feed("Open Steam and")
+        self.assertEqual(ears.done.value, "steam")
+        self.assertIsNone(ears.feed("Open Signal.", over=True))
+        self.assertFalse(ears.complete)
+
+    def test_complete_when_it_was_done_early(self):
+        ears = Listener({"program": Names({"Firefox": 1})})
+        ears.feed("Open Firefox"), ears.feed("Open Firefox")
+        self.assertIsNone(ears.feed("Open Firefox.", over=True))
+        self.assertTrue(ears.complete)
 
     def test_stop_waits_for_the_end(self):
         ears = Listener(HERE)
