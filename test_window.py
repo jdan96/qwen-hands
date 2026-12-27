@@ -335,6 +335,37 @@ class LinkTests(unittest.TestCase):
         self.assertIn("nothing was done", text_of(result))
         self.assertIsNone(self.call("click", x=1, y=1))
 
+    def test_an_interrupted_plan_does_not_go_on_when_they_give_it_back(self):
+        """Even when they were quicker than the step that was running."""
+        begun, done = threading.Event(), []
+
+        def slow(args, ctx):
+            begun.set()
+            time.sleep(1.5)  # it reads the words of a large window, maybe
+            return {"content": []}
+        answers = []
+
+        def work():
+            with mock.patch.dict(q._cue, running=1):  # the fake mode does
+                answers.append(q.handle(                    # not count it
+                    {"id": 1, "method": "tools/call", "params": {
+                        "name": "run_actions", "arguments": {"actions": [
+                            {"tool": "press", "args": {"key": "a"}},
+                            {"tool": "move", "args": {"x": 5, "y": 5}}]}}},
+                    self.ctx))
+        with mock.patch.dict(q.TOOL_FUNCS, press=slow, move=lambda *_: done
+                             .append("moved") or {"content": []}):
+            plan = threading.Thread(target=work)
+            plan.start()
+            begun.wait(5)
+            self.take()
+            self.give(1)
+            plan.join()
+        self.assertEqual(done, [])
+        self.assertTrue(text_of(answers[0]["result"]).startswith(
+            q.STOP_MESSAGE.split(".")[0]), answers)
+        self.assertIn("nothing was done", text_of(self.call("click", x=1, y=1)))
+
     def test_a_server_that_starts_after_it_learns_it_too(self):
         self.tell(mouse="ai", after=4, x=":77")
         self.assertTrue(until(lambda: self.link.had))

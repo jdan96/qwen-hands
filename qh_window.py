@@ -428,6 +428,7 @@ class Link:
 
     def taken(self):
         self.free.clear()
+        self.had = None  # of the time before
         self.rounds, self.asked = 0, time.monotonic()
         self.hands._cue["over"] = False
         latch = self.hands.StopLatch(self.ctx)
@@ -439,11 +440,13 @@ class Link:
         self.say({"free": True})
 
     def returned(self, seconds):
+        self.had = seconds
+        while self.hands._cue["running"]:  # a slow step of the plan that they
+            time.sleep(0.005)  # interrupted: the rest was for the old screen
         with self.ctx["cancel_lock"]:
             if not self.ctx.get("client_gone"):
                 self.ctx["stopped"] = False
                 self.ctx.pop("stopped_why", None)
-        self.had = seconds
         if self.hands._cue["state"] == "stopped":
             self.hands.cue(self.ctx, "idle")
         self.free.set()
@@ -453,6 +456,8 @@ class Link:
     def waited(self, name):
         """A call has come while the user has the mouse. True when it may go
         on: they gave it back, which a look waits for."""
+        if self.had is not None and self.free.wait(1):
+            return True  # returned() is just about to say so
         now, before = time.monotonic(), self.asked
         self.asked = now
         if self.hands._cue.get("over") or now - before > NEW_TURN_S:
