@@ -130,10 +130,11 @@ def tool_ask(args, ctx):
     return ctx["talk"].ask(question, [plain(c)[:160] for c in choices], wait)
 
 
-def arrived(ctx, msg):
+def arrived(ctx, msg, over=lambda event: None):
     """In the thread that reads the AI app's messages. True when this one has
     its answer already: these events come while a call still waits, and the
-    app holds everything until they are answered."""
+    app holds everything until they are answered. over(event): what the end of
+    a turn means where nothing can be said on the screen."""
     params = msg.get("params") if isinstance(msg, dict) else None
     if not isinstance(params, dict) or msg.get("method") != "tools/call":
         return False
@@ -150,6 +151,8 @@ def arrived(ctx, msg):
             out = ctx["talk"].over(event, args) or {}
         except Exception as e:  # never in the way of the chat
             ctx["talk"].q.log("hook: %r" % e)
+    else:
+        over(event)
     ctx["send"]({"jsonrpc": "2.0", "id": msg.get("id"), "result": {
         "content": [{"type": "text", "text": json.dumps(out)}]}})
     return True

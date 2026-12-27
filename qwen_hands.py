@@ -4826,6 +4826,7 @@ def tool_run_actions(args, ctx):
                 ctx, finish_with[0], before)):
             ctx["_task_done"] = finish_with[1]
             qh_talk.answer(ctx, finish_with[1])
+            _cue["over"] = True  # the banner says "Done"
             return {"content": [{"type": "text",
                                  "text": TASK_DONE + finish_with[1]}]}
         if not ctx.get("stopped"):
@@ -6978,6 +6979,13 @@ def cue_action(ctx, starting):
         _popup.set_mode("acting" if _cue["running"] else "waiting")
 
 
+def turn_over(event):
+    """The AI app's word that a turn is over. A call may still go on in the
+    background: its result wakes the AI."""
+    if event == "interrupt" or not _cue["running"]:
+        _cue["over"] = True
+
+
 # --------------------------------------------------------------------------
 # protocol
 # --------------------------------------------------------------------------
@@ -7377,7 +7385,7 @@ def _reader(ctx, out_q, stdout_lock):
                              "result": {}}) + "\n")
                         sys.stdout.flush()
                 continue
-            if qh_talk.arrived(ctx, msg):
+            if qh_talk.arrived(ctx, msg, turn_over):
                 continue
             out_q.put(("msg", msg))
     finally:

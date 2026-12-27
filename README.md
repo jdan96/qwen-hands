@@ -307,6 +307,7 @@ For the hidden desktop (`qh_hidden.py`):
 - `Stop` tells qwen-hands that the turn is over: the banner says "Done" or shows the answer. Without it, an AI app doesn't tell its MCP servers when a task is over.
 - `qh_reply.py` waits in the background while an answer is on the screen and hands your reply to Claude. In the chat you then see "Stop hook feedback" instead of your words.
 - `Interrupt` takes a question away when you press Esc in the chat.
+- For the [desktop of its own](#a-desktop-of-its-own), add the same entries once more for the server `qwen-hands-hidden`, without `qh_reply.py`: there it can't ask or answer on the screen.
 
 In other AI apps the answer appears when the model uses `finish`, and there is no line to reply. A question that takes longer than the app waits for a tool stays on the screen, and your answer goes along with the next call.
 

@@ -2,6 +2,7 @@
 own desktop is never touched: in InsideTests a hidden desktop plays it, with a
 second mouse and keyboard for its user."""
 
+import io
 import json
 import os
 import queue
@@ -366,6 +367,34 @@ class LinkTests(unittest.TestCase):
         result = self.call("click", x=1, y=1)
         self.assertEqual(self.hears(), {"may": "go on"})
         self.assertIn("nothing was done", text_of(result))
+
+    def app_says(self, **event):
+        """Claude Code's hooks are calls of a tool."""
+        said = self.ctx["send"] = mock.Mock()
+        line = json.dumps({"id": 7, "method": "tools/call", "params": {
+            "name": "hook", "arguments": event}})
+        with mock.patch.object(sys, "stdin", io.StringIO(line)):
+            q._reader(self.ctx, self.ctx["queue"], threading.Lock())
+        said.assert_called_once()  # at once: the app waits for it
+
+    def test_the_apps_word_that_the_turn_is_over(self):
+        for event in "stop", "interrupt":
+            with mock.patch.dict(q._cue, running=0, over=False):
+                self.app_says(event=event)
+                self.assertTrue(q._cue["over"], event)
+        with mock.patch.dict(q._cue, running=1, over=False):
+            self.app_says(event="stop")  # a call goes on in the background
+            self.assertFalse(q._cue["over"])
+
+    def test_a_proven_task_is_over_too(self):
+        with mock.patch.dict(q._cue, running=0, over=False), \
+                mock.patch.object(q, "proof_start"), \
+                mock.patch.object(q, "proven", lambda *_: True):
+            told = q.tool_run_actions({"actions": [
+                {"tool": "move", "args": {"x": 5, "y": 5}}], "finish": {
+                    "when": "Saved", "say": "It is saved."}}, self.ctx)
+            self.assertIn(q.TASK_DONE, text_of(told))
+            self.assertTrue(q._cue["over"])
 
     def test_a_desktop_that_has_ended_says_so(self):
         self.keeper.shutdown(socket.SHUT_RDWR)
