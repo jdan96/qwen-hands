@@ -1,5 +1,6 @@
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -123,6 +124,15 @@ class DesktopTests(unittest.TestCase):
         self.assertNotEqual(got["XDG_RUNTIME_DIR"],
                             os.environ.get("XDG_RUNTIME_DIR"))
         self.assertFalse(os.path.exists(got["XDG_RUNTIME_DIR"]))
+
+    def test_what_runs_in_a_container_ends_too(self):
+        """Its XDG_RUNTIME_DIR is another one, as with Steam's games."""
+        out = self.run_in_there(
+            "sh", "-c", "XDG_RUNTIME_DIR=/nowhere setsid sleep 60 "
+            ">/dev/null 2>&1 & echo $!")
+        pid = int(out.stdout)
+        self.addCleanup(qh_hidden.signal_all, [pid], signal.SIGKILL)
+        self.assertFalse(qh_hidden.alive(pid))
 
 
 if __name__ == "__main__":

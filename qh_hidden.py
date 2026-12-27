@@ -160,11 +160,13 @@ def alive(pid):
 
 def inhabitants(folder, guests=(), helpers=()):
     """The processes that belong to a hidden desktop: what the keeper started,
-    and all that has its folder in the environment. Not those who came to it,
-    with what they run in their own session, and not sway with its Xwayland,
-    which programs need until they have ended."""
+    and all that has its folder in the environment (a container, like Steam's,
+    changes XDG_RUNTIME_DIR). Not those who came to it, with what they run in
+    their own session, and not sway with its Xwayland, which programs need
+    until they have ended."""
     them, me, out, sessions = processes(), os.getpid(), [], set()
-    mark = ("XDG_RUNTIME_DIR=" + folder).encode()
+    marks = {b"XDG_RUNTIME_DIR=" + folder.encode(),
+             b"QWEN_HANDS_DESK=" + os.path.join(folder, "desk").encode()}
     for pid in guests:
         try:
             sessions.add(os.getsid(pid))
@@ -186,7 +188,7 @@ def inhabitants(folder, guests=(), helpers=()):
                 if f.read().strip() == "Xwayland":
                     continue
             with open("/proc/%d/environ" % pid, "rb") as f:
-                there = mark in f.read().split(b"\0")
+                there = not marks.isdisjoint(f.read().split(b"\0"))
             if (there or ours(pid)) and os.getsid(pid) not in sessions:
                 out.append(pid)
         except OSError:
