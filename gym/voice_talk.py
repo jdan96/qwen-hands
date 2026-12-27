@@ -1,4 +1,4 @@
-"""The real thing, as far as a machine can try it: qh_talk.py as the talk key
+"""The real thing, as far as a machine can try it: qh_speak.py as the talk key
 starts it, with the real listener, Claude and windows, on the hidden desktop.
 Sound files take the place of the microphone; the keyboard is not touched.
 
@@ -31,11 +31,11 @@ SAY = [("first", "quiet/en11-ryan.wav", "Portuguese"),
        ("taken back", "more/no-ryan.wav", "English")]
 
 
-def inside(folder, clips, pressed):
-    """On the hidden desktop, in place of `python3 qh_talk.py --key ...`."""
+def inside(folder, clips):
+    """On the hidden desktop, in place of `python3 qh_speak.py --key ...`."""
     if "qh-hidden" not in os.environ["XDG_RUNTIME_DIR"]:
         sys.exit("only on the hidden desktop")
-    import qh_talk
+    import qh_speak
     import qh_voice
     log, notes = os.path.join(folder, "log"), []
     program = subprocess.Popen([sys.executable, os.path.join(
@@ -43,8 +43,7 @@ def inside(folder, clips, pressed):
     while not voice_ways.state(log):
         time.sleep(0.02)
     qh_voice.watch = lambda *a: None  # never the real keyboard
-    qh_talk.is_down = lambda key: True
-    finals, sessions = [], []
+    finals, sessions, marks = [], [], {}
 
     def clip(name):
         return os.path.join(clips, name)
@@ -59,7 +58,11 @@ def inside(folder, clips, pressed):
                 finals.append(event)
             super()._heard(s, event)
 
-    class Session(qh_talk.Session):
+        def _names(self, s):
+            super()._names(s)
+            marks.setdefault("names_s", time.monotonic())
+
+    class Session(qh_speak.Session):
         def __init__(self, key):
             super().__init__(key, lambda *a: notes.append((
                 time.monotonic(), a)), cwd=folder, more=[
@@ -71,11 +74,15 @@ def inside(folder, clips, pressed):
             notes.append((when, kind, data if kind in (
                 "call", "text", "ended") else ""))
             super()._on_chat(kind, data, when)
-    qh_talk.Voice, qh_talk.Session = Voice, Session
+
+        def attach(self, *args):
+            marks["hands_s"] = time.monotonic()
+            super().attach(*args)
+    qh_speak.Voice, qh_speak.Session = Voice, Session
 
     def talk():
         rows, before = [], voice_ways.state(log)
-        want, began = before, None
+        want = before
         while not sessions:
             time.sleep(0.01)
         voice, chat = sessions[0].voice, sessions[0].chat
@@ -100,13 +107,14 @@ def inside(folder, clips, pressed):
             done = time.monotonic()
             chat.idle.wait(30)
             time.sleep(1.0)
-            began = pressed if n == 0 else None
             rows.append({
                 "what": name, "heard": f["text"], "text_s": round(
                     f["at"] - up, 2), "done_s": round(done - up, 2),
                 "right": voice_ways.right(voice_ways.state(log), want,
-                                          before),
-                "listening_s": began and round(f["began"] - began, 2)})
+                                          before)})
+            if n == 0:  # since the key went down
+                rows[0].update({k: round(v - pressed, 2) for k, v in dict(
+                    marks, listening_s=f["began"], up_s=up).items()})
         with open(os.path.join(folder, "rows.json"), "w") as out:
             json.dump(rows, out)
         with open(os.path.join(folder, "notes.jsonl"), "w") as out:
@@ -115,7 +123,8 @@ def inside(folder, clips, pressed):
         program.wait()
         sessions[0].stay = 0  # it ends as after a while without a sentence
     threading.Thread(target=talk, daemon=True).start()
-    return qh_talk.main(["--key", "KEY_F20"])
+    pressed = time.monotonic()
+    return qh_speak.main(["--key", "KEY_F20"])
 
 
 def main():
@@ -125,10 +134,6 @@ def main():
     p.add_argument("clips")
     p.add_argument("-n", type=int, default=1)
     a = p.parse_args()
-    import qh_voice
-    env = dict(os.environ, QWEN_HANDS_EARS_PYTHON=os.path.join(
-        REPO, ".venv", "bin", "python"), QWEN_HANDS_EARS_MODEL=os.path.join(
-            os.path.abspath(a.models), "transcribe", qh_voice.MODEL))
     rows = []
     for n in range(a.n):
         folder = os.path.join(os.path.abspath(a.out), "talk-%d" % n)
@@ -136,11 +141,11 @@ def main():
         with open(os.path.join(folder, "errors"), "w") as err:
             r = subprocess.run(
                 [sys.executable, os.path.join(REPO, "qh_hidden.py"),
-                 sys.executable, "-c", "import sys, time; sys.path[:0] = %r; "
-                 "import voice_talk; sys.exit(voice_talk.inside(%r, %r, "
-                 "time.monotonic()))" % ([HERE, REPO], folder,
-                                         os.path.abspath(a.clips))],
-                env=env, stderr=err)
+                 sys.executable, "-c", "import sys; sys.path[:0] = %r; "
+                 "import voice_talk; sys.exit(voice_talk.inside(%r, %r))" % (
+                     [HERE, REPO], folder, os.path.abspath(a.clips))],
+                env=dict(os.environ, **voice_ways.calm_ears(folder, a.models)),
+                stderr=err)
         try:
             with open(os.path.join(folder, "rows.json")) as f:
                 rows += json.load(f)
@@ -152,6 +157,9 @@ def main():
                   "  %r" % (row["what"], row["text_s"], row["done_s"],
                             "right" if row["right"] else "WRONG",
                             row["heard"]), flush=True)
+        print("           " + ", ".join("%s %s" % kv for kv in rows[-5].items()
+                                        if kv[0] in ("listening_s", "hands_s",
+                                                     "names_s", "up_s")))
     for what in dict.fromkeys(r["what"] for r in rows):
         mine = [r for r in rows if r["what"] == what]
         print("%-10s %2d tries, done after %.2f s (%.2f to %.2f), right %d" % (

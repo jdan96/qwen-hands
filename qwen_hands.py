@@ -5867,8 +5867,6 @@ class StopLatch:
             cue(self.ctx, "idle")  # it no longer says how to let it go on
 
     def on_move(self, amount):
-        if self.ctx.get("voice") and self.ctx["voice"].moved():
-            return  # they point at something while they speak
         now = self.clock()
         self.moves = [(t, c) for (t, c) in self.moves if now - t <= STOP_WINDOW_S]
         self.moves.append((now, abs(amount)))
@@ -6081,16 +6079,17 @@ def _evdev_watcher(ctx):
                     continue
                 pad = pads.get(dev.path)
                 latch.device = dev.name
+                voice = ctx.get("voice")  # qh_voice: they speak and point
                 for ev in events:
                     if pad and ev.type == ec.EV_ABS:
                         amount = pad.moved(ev.code, ev.value)
-                        if amount:
+                        if amount and not (voice and voice.moved()):
                             latch.on_move(amount)
                     elif ev.type == ec.EV_KEY:
                         if pad and ev.code == ec.BTN_TOUCH:
                             pad.lifted()
-                        if ctx.get("talk") and ctx["talk"](ev.code, ev.value):
-                            continue  # the key to speak with, see qh_voice
+                        if voice and ev.code == voice.code:
+                            continue  # the key to speak with
                         if ev.value != 1:  # releases and repeats
                             continue
                         if ev.code == ec.KEY_ESC:
@@ -6103,7 +6102,8 @@ def _evdev_watcher(ctx):
                             latch.on_key("other")
                     elif ev.type == ec.EV_REL:
                         if ev.code in (ec.REL_X, ec.REL_Y):
-                            latch.on_move(ev.value)
+                            if not (voice and voice.moved()):
+                                latch.on_move(ev.value)
                         elif ev.code in wheels:
                             latch.on_input()
         except Exception as e:  # a device error must never kill the watcher
@@ -7262,7 +7262,7 @@ def main(argv=None, attach=None):
 
     out_q = queue.Queue()
     stdout_lock = threading.Lock()
-    if attach:  # the voice: see qh_talk.py
+    if attach:  # the voice: see qh_speak.py
         attach(sys.modules[__name__], ctx, out_q)
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)

@@ -25,6 +25,7 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import qh_chat  # noqa: E402
+import qh_voice  # noqa: E402
 
 ASKS = ["Click on save.", "Turn off share my location.",
         "Set the update channel to beta and save."]
@@ -67,6 +68,19 @@ def desk(folder, **env):
                 "python3", os.path.join(HERE, "voice_desk.py"), "--mcp",
                 os.path.join(HERE, "office.py"), "settings", log]}}}, f)
     return config, events, log
+
+
+def calm_ears(folder, models):
+    """The settings for a listener that disturbs nobody at this PC: 3 threads
+    at the lowest priority, whatever that of the test is."""
+    path = os.path.join(folder, "calm-python")
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\nexec nice -n 19 "%s" "$@"\n' % os.path.join(
+            os.path.dirname(HERE), ".venv", "bin", "python"))
+    os.chmod(path, 0o755)
+    return {"QWEN_HANDS_EARS_PYTHON": path, "QWEN_HANDS_EARS_THREADS": "3",
+            "QWEN_HANDS_EARS_MODEL": os.path.join(
+                os.path.abspath(models), "transcribe", qh_voice.MODEL)}
 
 
 def read(path):

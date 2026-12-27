@@ -1,10 +1,12 @@
 """Started by a key of the desktop: listens at once, and has a chat with
 Claude Code and the hands ready when the sentence is over.
 
-    python3 qh_talk.py --key KEY_F13     e.g. in niri's config.kdl:
-        F13 repeat=false { spawn "python3" "/path/qh_talk.py" "--key" "KEY_F13"; }
-    python3 qh_talk.py --setup           once: the speech model (0.33 GB) and
-                                         a Python for the listener
+    python3 qh_speak.py --setup      once: the speech model (0.33 GB) and a
+                                     Python for the listener
+    python3 qh_speak.py --key KEY_F13            e.g. in niri's config.kdl:
+        F13 repeat=false { spawn "python3" "/path/qh_speak.py" "--key" "KEY_F13"; }
+    python3 qh_speak.py --key KEY_F14 --hidden   the hands work on a hidden
+                                     desktop (qh_hidden.py), not on this one
 
 Hold the key and speak, or press it shortly before and after. The first press
 starts everything, the next ones are there at once; QWEN_HANDS_VOICE_STAY
@@ -23,7 +25,7 @@ import time
 
 import qh_early
 import qh_voice
-from qh_voice import Hands, Voice, ears_place, show_in_terminal, talk
+from qh_voice import Hands, Voice, ears_place, show_in_terminal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STAY_S = float(os.environ.get("QWEN_HANDS_VOICE_STAY", "300"))
@@ -131,24 +133,13 @@ class Session:
 
     def attach(self, server, ctx, jobs):
         """The server runs."""
-        ctx["voice"], ctx["talk"] = self.voice, talk(self.voice, self.key)
-        if ctx.get("show_words"):
-            self.voice.show = ctx["show_words"]
-            if self.voice.state != "idle":  # it began without the bubble
-                self.voice.tell("listening")
+        from evdev import ecodes
+        ctx["voice"], self.voice.code = self.voice, getattr(ecodes, self.key)
+        show = self.voice.show
+        self.voice.show = lambda *a: ctx.get("show_words", show)(*a)
+        if self.voice.state != "idle":  # it began without the bubble
+            self.voice.tell("listening")
         self.hands.arrive(Hands(server, ctx, jobs))
-        if qh_voice.HIDDEN:
-            threading.Thread(target=qh_voice.watch, args=(
-                ctx["talk"], self.key), daemon=True).start()
-        threading.Thread(target=self._still_down, args=(ctx,),
-                         daemon=True).start()
-
-    def _still_down(self, ctx):
-        """The key may have gone up before anybody watched it: a tap."""
-        while not ctx.get("watching"):
-            time.sleep(0.01)
-        if self.voice.down and not is_down(self.key):
-            self.voice.tapped()
 
     def send(self, text):
         if not self.chat.alive():
@@ -163,6 +154,8 @@ class Session:
         self.voice.used = time.monotonic()
         if kind == "result":
             self.voice.tell("done", (data.get("result") or "").strip())
+        elif kind == "ended" and self.chat.process:  # nobody closed it
+            self.voice.tell("off", "Claude Code has ended (%s)" % data)
 
     def wait(self):
         """Until nobody has said anything for a while; then all of it ends."""
@@ -173,6 +166,9 @@ class Session:
 
     def close(self):
         """Without its client the server ends too, and this process with it."""
+        self.voice.key = lambda down: None
+        if alone.file:
+            alone.file.close()  # from now on the key starts a new one
         self.chat.close()
         if self.line.out is None:  # Claude never came
             try:
@@ -182,28 +178,28 @@ class Session:
             os._exit(1)
 
 
-def is_down(key):
-    """Is this key of a real keyboard held down now?"""
-    import evdev
-    code = getattr(evdev.ecodes, key)
-    for path in evdev.list_devices():
-        try:
-            device = evdev.InputDevice(path)
-            try:
-                if code in device.active_keys():
-                    return True
-            finally:
-                device.close()
-        except OSError:
-            continue
-    return False
+def move_in():
+    """Starts a hidden desktop, and what this process does from now on happens
+    in there. It ends when the pipe does, so with this process."""
+    p = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, "qh_hidden.py"), sys.executable,
+         "-c", "import json, os, sys; print(json.dumps(dict(os.environ)), "
+         "flush=True); sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    there = json.loads(p.stdout.readline() or "null")
+    if not there:
+        return None
+    for name in set(os.environ) - set(there):
+        del os.environ[name]
+    os.environ.update(there)
+    return p
 
 
-def alone():
-    """False when another one is running: it has seen the key itself."""
+def alone(key):
+    """False when one for this key is running: it has seen the key itself."""
     import fcntl
     path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
-                        "qwen-hands-voice.lock")
+                        "qwen-hands-voice-%s.lock" % key)
     alone.file = open(path, "w")
     try:
         fcntl.flock(alone.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -212,6 +208,7 @@ def alone():
         return False
 
 
+alone.file = None
 MODEL = (334728224,
          "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
          "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-"
@@ -271,25 +268,31 @@ def setup():
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--key", help="the key that started this, e.g. KEY_F13")
-    p.add_argument("--ready", action="store_true", help="start everything "
-                   "now, but listen only when the key is pressed")
+    p.add_argument("--hidden", action="store_true",
+                   help="work on a hidden desktop, not on this one")
     p.add_argument("--setup", action="store_true")
     a = p.parse_args(argv)
     if a.setup:
         return setup()
     if not a.key:
         p.error("--key is missing (or --setup)")
-    if not alone():
+    if not alone(a.key):
         return None
     session = Session(a.key)
-    if not a.ready:
-        session.voice.begin()  # the key is down now: listen first
+    session.voice.begin()  # the key is down now: listen first
+    threading.Thread(target=qh_voice.watch, args=(session.voice, a.key),
+                     daemon=True).start()
     try:
         session.chat.start()
     except OSError:
         pass  # send() says so, when it is needed
+    if a.hidden:
+        session.desktop = move_in()
+        if not session.desktop:
+            session.voice.show("off", "the hidden desktop did not start")
+            session.close()
     sys.stdin = sys.stdout = session.line
-    import qwen_hands
+    import qwen_hands  # it reads where it is
     threading.Thread(target=session.wait, daemon=True).start()
     return qwen_hands.main([], session.attach)
 

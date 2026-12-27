@@ -187,16 +187,23 @@ ACTS = frozenset(
     "transfere aceita aceite assina".split())
 
 
+def begin(text):
+    """Its words from the verb on."""
+    words = words_of(text)
+    while n := start_of(words, POLITE):
+        words = words[n:]
+    return words
+
+
+def asks_for_a_name(text):
+    """Could it be a step, if the names were known?"""
+    words = begin(text)
+    return any(start_of(words, verbs) for verbs in (OPEN, SWITCH, PRESS, GO))
+
+
 def first_step(text, names, loose=True):
     """The step at the start of what was said, when it is certain."""
-    words = words_of(text)
-    at = 0
-    while True:
-        n = start_of(words[at:], POLITE)
-        if not n:
-            break
-        at += n
-    words = words[at:]
+    words = begin(text)
     if " ".join(words) in STOP.split("|"):
         return Step("stop", "", None, True, 0)
     for kind, phrases, where in (

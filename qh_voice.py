@@ -7,9 +7,10 @@ harmless may start before the sentence is over (qh_early.py), "this" and
 "there" get the places where the pointer was (qh_this.py), and the rest goes
 to the AI as text.
 
-qh_talk.py starts it, with a chat of its own.
+qh_speak.py starts it, with a chat of its own.
 """
 
+import contextlib
 import json
 import os
 import queue
@@ -26,9 +27,10 @@ import qh_this
 import qh_where
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HIDDEN = bool(os.environ.get("QWEN_HANDS_SEAT"))  # the hands, not the user
+ENV = dict(os.environ)  # the user's desktop; the hands may work elsewhere
 HOLD_S = 0.35    # a shorter press starts listening, the next one ends it
-SILENT_S = 10.0  # ...or so long without a word: it was an accident
+SILENT_S = 10.0  # ...or so long without a new word
+NAMES_S = 1.5    # a short sentence waits so long for the names of things
 THREADS = int(os.environ.get("QWEN_HANDS_EARS_THREADS", "3"))
 SPOKEN = ("The user says things aloud; you get what speech recognition "
           "heard. A word that makes no sense is a hearing mistake: take the "
@@ -59,16 +61,12 @@ class Ears:
         for path in (python, model):
             if not os.path.exists(path):
                 raise OSError("%s is missing: run python3 %s --setup" % (
-                    path, os.path.join(HERE, "qh_talk.py")))
-        env = dict(os.environ)
-        if HIDDEN:  # its folder is in that of the user's own desktop
-            env.setdefault("PIPEWIRE_RUNTIME_DIR", os.path.dirname(
-                env.get("XDG_RUNTIME_DIR", "")))
+                    path, os.path.join(HERE, "qh_speak.py")))
         self.p = subprocess.Popen(
             [python, os.path.join(HERE, "qh_ears.py"), model, "--threads",
              str(THREADS), *(["--file", file] if file else []), *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env)
+            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=ENV)
         threading.Thread(target=self._run, args=(on,), daemon=True).start()
 
     def _run(self, on):
@@ -126,6 +124,8 @@ class Sentence:
     def __init__(self):
         self.ears = self.follow = None
         self.steps = qh_early.Listener({})
+        self.named = threading.Event()  # all that has a name here is known
+        self.text, self.changed = "", 0.0  # the last new word was heard then
         self.trail = []     # (when, x, y) of the pointer meanwhile
         self.notes = []     # the steps done without the AI
         self.over = False   # its text is final, or it was called off
@@ -141,7 +141,7 @@ class Note:
 class Voice:
     """From the talk key to the hands and the AI.
 
-    hands: names() -> {"program": Names, "window": ..., "control": ...},
+    hands: names() yields ("program", Names), then "window", "control"
            eyes() -> a function that finds the user's pointer, or None
            start(step, then) does a step; then(ok, text) reports it
            stop() ends what the hands are doing, at once
@@ -161,6 +161,7 @@ class Voice:
         self.ears_for, self.clock = ears, clock
         self.state = "idle"        # "held", "open": the microphone is on
         self.now = None            # the Sentence that is being said
+        self.code = None           # of the key, for the server's own watcher
         self.used = clock()        # when it was needed last
         self.down, self.pressed = False, 0.0
         self._jobs, self._asks = queue.Queue(), queue.Queue()
@@ -184,7 +185,8 @@ class Voice:
     def tell(self, state, *more):
         """To the bubble. While the microphone is open it says only that."""
         if state == "listening" or self.state == "idle":
-            self.show(state, *more)
+            with contextlib.suppress(Exception):  # it works without one, too
+                self.show(state, *more)
 
     # -- the key --
 
@@ -203,15 +205,28 @@ class Voice:
         elif self.state == "held":
             if at - self.pressed >= HOLD_S:
                 self._end()
-            else:  # until the next press; by accident, it ends by itself
+            else:
                 self.state = "open"
-                timer = threading.Timer(SILENT_S, self._soon, (
-                    self._silent, self.now))
-                timer.daemon = True
-                timer.start()
+                self._silent(self.now)
+
+    def _silent(self, s):
+        """Without the key held down the microphone goes off with the next
+        press, or when there was no new word for a while."""
+        if s is not self.now or self.state != "open":
+            return
+        left = s.changed + SILENT_S - self.clock()
+        if left > 0:
+            timer = threading.Timer(left, self._soon, (self._silent, s))
+            timer.daemon = True
+            timer.start()
+        elif s.text:
+            self._end()
+        else:  # it was an accident
+            self._call_off()
 
     def tapped(self):
         """It had gone up again before anybody could see it."""
+        self.down = False
         self._soon(lambda: self._key(False, self.pressed))
 
     def call_off(self, held=False):
@@ -242,6 +257,7 @@ class Voice:
         except OSError as e:
             self.tell("off", str(e))
             return
+        s.changed = self.clock()
         self.now, self.state = s, "held"
         self.tell("listening")
         eyes = self.hands.eyes()
@@ -252,7 +268,12 @@ class Voice:
 
     def _names(self, s):
         """Meanwhile: what can be opened and clicked here."""
-        s.steps.names = self.hands.names()
+        try:
+            for kind, names in self.hands.names():
+                # a new one: somebody may be reading the old one
+                s.steps.names = {**s.steps.names, kind: names}
+        finally:
+            s.named.set()
 
     def _close(self):
         """The microphone goes off, and nobody looks where the pointer is."""
@@ -272,16 +293,14 @@ class Voice:
         s.ears.cancel()
         self.tell("off")
 
-    def _silent(self, s):
-        if s is self.now and self.state == "open" and not s.steps.heard:
-            self._call_off()
-
     def _heard(self, s, event):
         kind = event.get("is")
         if s.over:
             return
         if kind == "text" and s is self.now:
             self.tell("listening", event["text"], event["sure"])
+            if event["text"] != s.text:
+                s.text, s.changed = event["text"], self.clock()
             step = s.steps.feed(event["text"])
             if step:
                 self._start(s, step)
@@ -289,10 +308,18 @@ class Voice:
             s.over = True
             if s is self.now:  # a file is over, or the listener broke
                 self._close()
-            if kind == "final":
+            if kind == "final" and not s.named.is_set() and \
+                    qh_early.asks_for_a_name(event["text"]):
+                self._asks.put((self._named, (s, event)))
+            elif kind == "final":
                 self._said(s, event)
             else:
                 self.tell("off", event.get("text", "the listener ended"))
+
+    def _named(self, s, event):
+        """It was said faster than the names of things were found."""
+        s.named.wait(NAMES_S)
+        self._soon(self._said, s, event)
 
     # -- doing it --
 
@@ -435,8 +462,10 @@ class Hands:
     # -- what can be named --
 
     def names(self):
-        return {"program": self.all_programs(), "window": self.windows(),
-                "control": self._wait(self.controls, 3)}
+        yield "program", self.all_programs()
+        yield "window", self.windows()
+        if not self.at_work():  # else the window is changing right now
+            yield "control", self._wait(self.controls, 3)
 
     def all_programs(self):
         """The installed programs, read again when one came or went."""
@@ -477,9 +506,9 @@ class Hands:
             if p.conf >= 55 and 2 <= len(p.text.strip()) <= 48])
 
     def eyes(self):
-        if HIDDEN or not isinstance(self.ctx.get("capture"),
-                                    self.q.CaptureAdapter):
-            return None
+        if os.environ.get("QWEN_HANDS_SEAT") or not isinstance(
+                self.ctx.get("capture"), self.q.CaptureAdapter):
+            return None  # the user's pointer is not on this desktop
 
         def start():
             adapter = self.q.start_capture_helper()
@@ -567,43 +596,48 @@ class Hands:
 SHORTCUTS = ("CTRL", "ALT", "SHIFT", "META")
 
 
-def talk(voice, name):
-    """What the watcher of the real keyboard calls for each key event:
-    f(code, value) -> True when it was the talk key, which stops nothing."""
-    from evdev import ecodes
-    code = getattr(ecodes, name)
+def watch(voice, name, again_s=2.0):
+    """Reads the talk key, from the moment on when it was pressed, and what
+    calls a sentence off. The server's own watcher, which looks for the user's
+    stop, starts later, and not at all for the hidden desktop."""
+    import evdev
+    ec, seen, first = evdev.ecodes, set(), True
+    code, keys = getattr(ec, name), selectors.DefaultSelector()
 
     def on_key(pressed, value):
         if pressed == code:
             if value != 2:  # 2: it is still down
                 voice.key(value == 1)
-            return True
-        if value == 1 and pressed == ecodes.KEY_ESC:
+        elif value == 1 and pressed == ec.KEY_ESC:
             voice.call_off()
         elif value == 1 and pressed < 0x100 and name.endswith(SHORTCUTS):
             voice.call_off(held=True)  # Ctrl+C is not speech
-        return False
-    return on_key
-
-
-def watch(on_key, name, again_s=2.0):
-    """Reads the keyboards that have the talk key, for nothing else."""
-    import evdev
-    code, known = getattr(evdev.ecodes, name), {}
-    keys = selectors.DefaultSelector()
     while True:
-        for path in set(evdev.list_devices()) - set(known):
+        there, down = set(evdev.list_devices()), False
+        seen &= there  # the next one may get the place of one that is gone
+        for path in there - seen:
             try:
-                known[path] = d = evdev.InputDevice(path)
-                if code in d.capabilities().get(evdev.ecodes.EV_KEY, ()):
+                d = evdev.InputDevice(path)
+                has = d.capabilities().get(ec.EV_KEY, ())
+                # not the AI's own; not a mouse or whatever has neither key
+                if d.name == "qwen-hands" or not {code, ec.KEY_ESC} & {*has}:
+                    d.close()
+                else:
+                    down = down or code in d.active_keys()
                     keys.register(d, selectors.EVENT_READ)
+                seen.add(path)
             except OSError:  # not ready yet
-                known.pop(path, None)
+                pass
+        if first and voice.down and not down:
+            voice.tapped()
+        first = False
         for key, _ in keys.select(again_s):  # then: is there a new one?
             try:
                 for e in key.fileobj.read():
-                    if e.type == evdev.ecodes.EV_KEY:
+                    if e.type == ec.EV_KEY:
                         on_key(e.code, e.value)
-            except OSError:  # unplugged
+            except OSError:  # unplugged: the key cannot come up any more
                 keys.unregister(key.fileobj)
-                known.pop(key.fileobj.path, None)
+                key.fileobj.close()
+                if voice.down:
+                    voice.key(False)

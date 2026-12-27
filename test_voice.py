@@ -6,6 +6,7 @@ import io
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import qh_talk
+import qh_chat
+import qh_hidden
+import qh_speak
 import qh_voice
 import qh_where
 from qh_early import Names
@@ -56,6 +59,8 @@ class FakeHands:
     def __init__(self, ok=True):
         self.ok, self.did, self.hold, self.busy = ok, [], None, False
         self.place = None    # of the user's pointer, when it can be found
+        self.looked = threading.Event()  # the window in front has been read
+        self.looked.set()
 
     def eyes(self):
         return self.place and (lambda: self.place)
@@ -64,8 +69,9 @@ class FakeHands:
         return self.busy
 
     def names(self):
-        return {"program": Names({"Firefox": "ff", "Spotify": "sp"}),
-                "control": Names({"Save": ("Save", 5, 5)})}
+        yield "program", Names({"Firefox": "ff", "Spotify": "sp"})
+        self.looked.wait(5)
+        yield "control", Names({"Save": ("Save", 5, 5)})
 
     def start(self, step, then):
         self.did.append((step.kind, step.name))
@@ -113,9 +119,7 @@ class Base(unittest.TestCase):
         """Hold the key, say it, let go."""
         self.press(True)
         ears = FakeEars.all[-1]
-        end = time.monotonic() + 2
-        while not self.voice.now.steps.names and time.monotonic() < end:
-            time.sleep(0.001)
+        self.voice.now.named.wait(2)
         for t in texts:
             ears.text(t)
         self.settle()
@@ -172,24 +176,29 @@ class KeyTests(Base):
         self.settle()
         self.assertEqual(FakeEars.all, [])
 
-    def test_a_tap_by_accident_ends_by_itself(self):
-        was, qh_voice.SILENT_S = qh_voice.SILENT_S, 0.05
-        try:
-            for words, ends in ((None, True), ("open", False)):
+    def test_a_microphone_that_nobody_holds_open_goes_off_by_itself(self):
+        """At once after an accident; words that were said still count."""
+        with mock.patch.object(qh_voice, "SILENT_S", 0.05):
+            for words, told in ((), "cancel"), (("open", "open it"), "stop"):
                 self.press(True)
-                self.press(False, 0.1)
-                if words:
-                    FakeEars.all[-1].text(words)
-                time.sleep(0.15)
+                self.press(False, 0.01)
+                for text in words:
+                    self.time += 0.04  # later than 0.05 s in all
+                    FakeEars.all[-1].text(text)
+                    self.settle()
+                    self.assertEqual(self.voice.state, "open")
+                self.time += 0.06
+                end = time.monotonic() + 2
+                while self.voice.state != "idle" and time.monotonic() < end:
+                    time.sleep(0.01)
                 self.settle()
-                self.assertEqual(self.voice.state == "idle", ends)
-        finally:
-            qh_voice.SILENT_S = was
+                self.assertEqual(self.voice.state, "idle")
+                self.assertEqual(FakeEars.all[-1].told, [told])
 
     def test_the_watcher_never_waits(self):
         gate = threading.Event()
         self.hands.start = lambda step, then: gate.wait(5)
-        self.hands.names = lambda: gate.wait(5) and {}
+        self.hands.names = lambda: gate.wait(5) and ()
         start = time.monotonic()
         for _ in range(3):
             self.voice.key(True)
@@ -205,6 +214,13 @@ class KeyTests(Base):
         self.assertTrue(self.voice.moved())
         self.hands.busy = True  # now two would use the mouse
         self.assertFalse(self.voice.moved())
+
+    def test_it_works_without_the_bubble(self):
+        self.voice.show = lambda *a: 1 / 0
+        self.speak("turn it up now")
+        self.speak("turn it down now")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.voice.state, "idle")
 
     def test_no_model_says_so(self):
         def broken(on, file=None):
@@ -228,6 +244,30 @@ class SentenceTests(Base):
         self.speak("Click on", "Click on save.")
         self.assertEqual(self.hands.did, [("click", "Save")])
         self.assertEqual(self.sent, [])
+
+    def test_a_short_sentence_waits_for_the_names(self):
+        """The window is still being read when the key goes up."""
+        self.hands.looked.clear()
+        self.press(True)
+        self.press(False, 0.5)
+        FakeEars.all[-1].final("Click on save.")
+        self.voice._jobs.join()
+        self.assertEqual((self.hands.did, self.sent), ([], []))
+        self.hands.looked.set()
+        self.settle()
+        self.assertEqual(self.hands.did, [("click", "Save")])
+        self.assertEqual(self.sent, [])
+
+    def test_only_a_sentence_that_names_something_waits_and_not_for_long(self):
+        self.hands.looked.clear()
+        with mock.patch.object(qh_voice, "NAMES_S", 0.05):
+            for text in "Make it louder.", "Click on save.":
+                self.press(True)
+                self.press(False, 0.5)
+                FakeEars.all[-1].final(text)
+                self.settle()
+                self.assertEqual(self.sent.pop().split("\n")[0], text)
+        self.hands.looked.set()
 
     def test_what_was_done_without_the_ai_is_shown(self):
         for texts in (["Click on save."], ["Open Firefox"] * 3):
@@ -431,15 +471,16 @@ class WatcherTests(unittest.TestCase):
                         for t, c, v in [
                             (ec.EV_KEY, ec.KEY_F13, 1),
                             (ec.EV_KEY, ec.KEY_F13, 2),
-                            (ec.EV_REL, ec.REL_X, 40),
+                            (ec.EV_REL, ec.REL_X, 30),
                             (ec.EV_KEY, ec.KEY_F13, 0),
+                            (ec.EV_REL, ec.REL_X, 40),
                             (ec.EV_KEY, ec.KEY_A, 1)]]
         device = Device()
         evdev = mock.Mock(ecodes=ec, list_devices=lambda: [device.path],
                           InputDevice=lambda path: device)
-        voice = mock.Mock(state="idle")
-        ctx = {"fake": None, "voice": voice,
-               "talk": qh_voice.talk(voice, "KEY_F13")}
+        voice = mock.Mock(code=ec.KEY_F13)
+        voice.moved.side_effect = [True, False]  # while speaking, and later
+        ctx = {"fake": None, "voice": voice}
         with mock.patch.dict(sys.modules, {"evdev": evdev}), \
                 mock.patch.object(q, "StopLatch") as latch, \
                 mock.patch.object(q, "AbsMoves"), \
@@ -450,41 +491,19 @@ class WatcherTests(unittest.TestCase):
             sel.return_value.select.return_value = [
                 (SimpleNamespace(data=device), 1)]
             q._evdev_watcher(ctx)
-        self.assertEqual(voice.key.mock_calls,
-                         [mock.call(True), mock.call(False)])
         latch.return_value.on_key.assert_called_once_with("other")  # the A
-        voice.call_off.assert_not_called()  # they may be playing meanwhile
         latch.return_value.on_move.assert_called_once_with(40)
 
-    def test_pointing_while_they_speak_is_no_takeover(self):
-        import qwen_hands as q
-        for only_points in (True, False):
-            voice = mock.Mock()
-            voice.moved.return_value = only_points
-            ctx = {"voice": voice}
-            q.StopLatch(ctx, active=lambda: True,
-                        on_stop=lambda: None).on_move(5000)
-            self.assertEqual(ctx.get("stopped", False), not only_points)
-
-
-    def test_what_calls_a_sentence_off(self):
-        for name, key, calls in (
-                ("KEY_F13", ec.KEY_W, []),
-                ("KEY_F13", ec.KEY_ESC, [mock.call()]),
-                ("KEY_RIGHTCTRL", ec.KEY_C, [mock.call(held=True)]),
-                ("KEY_RIGHTCTRL", ec.BTN_LEFT, []),
-                ("KEY_RIGHTCTRL", ec.KEY_ESC, [mock.call()])):
-            voice = mock.Mock()
-            self.assertFalse(qh_voice.talk(voice, name)(key, 1))
-            self.assertEqual(voice.call_off.mock_calls, calls, name)
-
-    def test_the_hidden_desktop_reads_only_keyboards_with_the_key(self):
+    def watch(self, voice, name, *devices, rounds=3):
+        """watch() on pretend devices: (name, keys it has, keys that are down
+        already, what it says). Returns those it has read."""
         class End(BaseException):
             pass
 
         class Device:
-            def __init__(self, path, keys):
-                self.path, self.keys, self.reads = path, keys, 0
+            def __init__(self, name, keys, down, says):
+                self.name, self.keys, self.down = name, keys, down
+                self.path, self.says, self.reads = name, says, 0
                 self.fd, self.other = os.pipe()
                 os.write(self.other, b"x")
 
@@ -494,41 +513,85 @@ class WatcherTests(unittest.TestCase):
             def capabilities(self):
                 return {ec.EV_KEY: self.keys}
 
+            def active_keys(self):
+                return self.down
+
+            def close(self):
+                pass
+
             def read(self):
                 self.reads += 1
                 if self.reads > 1:
                     raise OSError("unplugged")
-                return [SimpleNamespace(type=ec.EV_KEY, code=ec.KEY_F13,
-                                        value=1),
-                        SimpleNamespace(type=ec.EV_SYN, code=0, value=0)]
-        there = {"a": Device("a", [ec.KEY_F13]), "b": Device("b", [ec.KEY_A])}
-        rounds, got = [], []
+                return [SimpleNamespace(type=ec.EV_SYN, code=0, value=0)] + [
+                    SimpleNamespace(type=ec.EV_KEY, code=c, value=v)
+                    for c, v in self.says]
+        there, left = {d[0]: Device(*d) for d in devices}, [rounds]
 
-        def devices():
-            rounds.append(1)
-            if len(rounds) > 3:
+        def paths():
+            left[0] -= 1
+            if left[0] < 0:
                 raise End
             return list(there)
-        evdev = mock.Mock(ecodes=ec, list_devices=devices,
-                          InputDevice=there.get)
+        evdev = mock.Mock(ecodes=ec, list_devices=paths, InputDevice=there.get)
         with mock.patch.dict(sys.modules, {"evdev": evdev}), \
                 self.assertRaises(End):
-            qh_voice.watch(lambda *a: got.append(a), "KEY_F13", 0.01)
-        self.assertEqual(got, [(ec.KEY_F13, 1)])
-        self.assertEqual(there["b"].reads, 0)
+            qh_voice.watch(voice, name, 0.01)
         for d in there.values():
             os.close(d.fd), os.close(d.other)
+        return [n for n, d in there.items() if d.reads]
+
+    def test_the_talk_key_is_read_where_it_is(self):
+        voice = mock.Mock(down=False)
+        read = self.watch(
+            voice, "KEY_F13",
+            ("mouse with keys", [ec.KEY_F13], [], [
+                (ec.KEY_F13, 1), (ec.KEY_F13, 2), (ec.KEY_F13, 0)]),
+            ("keyboard", [ec.KEY_ESC, ec.KEY_A], [], []),
+            ("power button", [ec.KEY_POWER], [], []),
+            ("qwen-hands", [ec.KEY_F13, ec.KEY_ESC], [], []))
+        self.assertEqual(voice.key.mock_calls,
+                         [mock.call(True), mock.call(False)])
+        self.assertEqual(read, ["mouse with keys", "keyboard"])
+        voice.tapped.assert_not_called()  # nobody had begun
+
+    def test_what_calls_a_sentence_off(self):
+        for name, key, calls in (
+                ("KEY_F13", ec.KEY_W, []),
+                ("KEY_F13", ec.KEY_ESC, [mock.call()]),
+                ("KEY_RIGHTCTRL", ec.KEY_C, [mock.call(held=True)]),
+                ("KEY_RIGHTCTRL", ec.BTN_LEFT, []),
+                ("KEY_RIGHTCTRL", ec.KEY_ESC, [mock.call()])):
+            voice = mock.Mock(down=False)
+            self.watch(voice, name, ("keyboard", [ec.KEY_ESC, key, getattr(
+                ec, name)], [], [(key, 1), (key, 0)]))
+            self.assertEqual(voice.call_off.mock_calls, calls, name)
+
+    def test_the_key_that_started_it_all(self):
+        """Is it still down when somebody looks for the first time?"""
+        for down in [ec.KEY_F13], []:
+            voice = mock.Mock(down=True)
+            self.watch(voice, "KEY_F13", ("keyboard", [ec.KEY_F13], down, []),
+                       rounds=1)
+            self.assertEqual(voice.tapped.called, not down)
+
+    def test_a_keyboard_that_is_gone_holds_no_key(self):
+        voice = mock.Mock(down=True)
+        self.watch(voice, "KEY_F13", (
+            "keyboard", [ec.KEY_F13], [ec.KEY_F13], []))
+        self.assertEqual(voice.key.mock_calls, [mock.call(False)])
 
     def test_the_microphone_of_the_users_own_desktop(self):
-        with mock.patch.object(qh_voice, "HIDDEN", True), \
-                mock.patch.object(qh_voice, "ears_place", lambda: (
+        """Also when the hands have moved to another one."""
+        with mock.patch.object(qh_voice, "ears_place", lambda: (
                     sys.executable, __file__)), \
-                mock.patch.dict(os.environ, XDG_RUNTIME_DIR="/run/x/hidden"), \
+                mock.patch.dict(os.environ, XDG_RUNTIME_DIR="/run/hidden"), \
                 mock.patch.object(qh_voice.subprocess, "Popen") as popen:
             popen.return_value.stdout = []
             qh_voice.Ears(lambda event: None)
-        self.assertEqual(popen.call_args.kwargs["env"][
-            "PIPEWIRE_RUNTIME_DIR"], "/run/x")
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env, qh_voice.ENV)
+        self.assertNotEqual(env.get("XDG_RUNTIME_DIR"), "/run/hidden")
 
 
 CLAUDE = r"""
@@ -555,7 +618,7 @@ for n, line in enumerate(sys.stdin):
 p.stdin.close()
 p.wait()
 """
-EARS = r"""#!%s
+EARS = r"""
 import json, sys, time
 now = time.monotonic()
 print(json.dumps({"is": "recording", "at": now}), flush=True)
@@ -565,60 +628,168 @@ print(json.dumps({"is": "final", "text": "make it louder", "words": [],
 """
 
 
+def put(folder, name, text):
+    """A program for a test."""
+    path = os.path.join(folder, name)
+    with open(path, "w") as f:
+        f.write("#!%s\n%s" % (sys.executable, text))
+    os.chmod(path, 0o755)
+    return path
+
+
+class ChatTests(unittest.TestCase):
+    """qh_chat, with programs that answer like Claude Code."""
+    START = "import json, sys\nsys.stdout.reconfigure(line_buffering=True)\n" \
+        "def say(**m): print(json.dumps(m))\n"
+
+    def chat(self, program):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.got, self.news = [], threading.Condition()
+
+        def on(kind, data, when):
+            with self.news:
+                self.got.append((kind, chat.idle.is_set()))
+                self.news.notify_all()
+        chat = qh_chat.Chat("{}", on, program=put(
+            folder.name, "claude", self.START + program))
+        self.addCleanup(chat.close)
+        chat.start()
+        return chat
+
+    def wait(self, kind, times=1):
+        with self.news:
+            self.assertTrue(self.news.wait_for(lambda: [
+                k for k, _ in self.got].count(kind) >= times, 5), self.got)
+
+    def test_two_sentences_with_one_answer(self):
+        """What comes while a tool runs is answered with what was before."""
+        chat = self.chat("""for line in sys.stdin:
+    say(type="system", subtype="init", session_id="s")
+    sys.stdin.readline()
+    say(type="result", result="both")""")
+        chat.ask("open the settings")
+        self.assertFalse(chat.idle.is_set())
+        chat.ask("and make it louder")
+        self.wait("result")
+        self.assertTrue(chat.idle.is_set())
+
+    def test_the_next_answer_begins_at_once(self):
+        chat = self.chat("""sys.stdin.readline()
+say(type="system", subtype="init", session_id="s")
+say(type="result", result="one")
+say(type="system", subtype="init", session_id="s")
+sys.stdin.readline()
+say(type="result", result="two")
+sys.stdin.read()""")
+        chat.ask("one")
+        self.wait("ready", 2)
+        self.assertEqual(self.got, [("ready", False), ("result", True),
+                                    ("ready", False)])
+        chat.ask("two")
+        self.wait("result", 2)
+        self.assertTrue(chat.idle.is_set())
+
+    def test_one_that_has_ended_takes_nothing_from_the_next(self):
+        chat = self.chat("""sys.stdin.readline()
+say(type="result", result="one")""")
+        for n in 1, 2, 3:
+            chat.start()  # does nothing while it runs
+            chat.ask("hello")
+            self.wait("result", n)
+            self.wait("ended", n)
+
+
 class AloneTests(unittest.TestCase):
     """The launcher: one process that listens, starts a chat and is its
-    server. Fake mode, a pretend Claude and a pretend listener."""
+    server. A pretend Claude and a pretend listener."""
+
+    def launch(self, folder, *args, **env):
+        put(folder, "claude", CLAUDE)
+        ears = put(folder, "ears", EARS)
+        env = dict({k: v for k, v in os.environ.items() if k not in
+                    qh_hidden.OUTSIDE}, PATH=folder + ":" + os.environ["PATH"],
+                   XDG_RUNTIME_DIR=folder, QWEN_HANDS_VOICE_STAY="1",
+                   QWEN_HANDS_EARS_PYTHON=ears, HOME=folder,
+                   QWEN_HANDS_EARS_MODEL=ears, **env)
+        # never the real keyboard
+        code = ("import os, sys, threading, qh_speak, qh_voice\n"
+                "qh_voice.watch = lambda *a: None\n"
+                "class Voice(qh_voice.Voice):\n"
+                "    def begin(self):\n"
+                "        super().begin()\n"
+                "        threading.Timer(.8, self.key, [False]).start()\n"
+                "class Session(qh_speak.Session):\n"
+                "    def attach(self, server, ctx, jobs):\n"
+                "        ctx['screen'].ensure()\n"
+                "        print('in', os.environ['XDG_RUNTIME_DIR'],\n"
+                "              ctx['screen'].width, file=sys.stderr)\n"
+                "        super().attach(server, ctx, jobs)\n"
+                "qh_speak.Voice, qh_speak.Session = Voice, Session\n"
+                "sys.exit(qh_speak.main(%r))" % (["--key", "KEY_F13", *args],))
+        start = time.monotonic()
+        r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("did: make it louder", r.stderr)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual([f for f in os.listdir(folder) if "voice" in f and
+                          not f.endswith(".lock")], [])
+        return r.stderr
 
     def test_from_the_key_to_the_answer(self):
         with tempfile.TemporaryDirectory() as d:
-            def put(name, text):
-                path = os.path.join(d, name)
-                with open(path, "w") as f:
-                    f.write(text)
-                os.chmod(path, 0o755)
-                return path
-            put("claude", "#!%s\n%s" % (sys.executable, CLAUDE))
-            ears = put("ears", EARS % sys.executable)
             log = os.path.join(d, "log")
-            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"],
-                       XDG_RUNTIME_DIR=d, QWEN_HANDS_FAKE=log,
-                       QWEN_HANDS_SEAT="1", QWEN_HANDS_VOICE_STAY="1",
-                       QWEN_HANDS_EARS_PYTHON=ears, HOME=d,
-                       QWEN_HANDS_EARS_MODEL=ears)
-            # never the real keyboard
-            code = ("import sys, threading, time; import qh_talk, qh_voice\n"
-                    "qh_voice.watch = lambda *a: None\n"
-                    "qh_talk.is_down = lambda key: True\n"
-                    "class Voice(qh_voice.Voice):\n"
-                    "    def begin(self):\n"
-                    "        super().begin()\n"
-                    "        threading.Timer(.8, self.key, [False]).start()\n"
-                    "qh_talk.Voice = Voice\n"
-                    "sys.exit(qh_talk.main(['--key', 'KEY_F13']))")
-            start = time.monotonic()
-            r = subprocess.run([sys.executable, "-c", code], cwd=HERE,
-                               env=env, capture_output=True, text=True,
-                               timeout=30)
-            self.assertIn("did: make it louder", r.stderr)
+            self.launch(d, QWEN_HANDS_FAKE=log, QWEN_HANDS_SEAT="1")
             with open(log) as f:
                 self.assertIn('"ctrl", "-k", "s"', f.read())
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertLess(time.monotonic() - start, 10)
-            self.assertEqual([f for f in os.listdir(d) if "voice." in f and
-                              not f.endswith(".lock")], [])
+
+    @unittest.skipUnless(shutil.which("sway") and
+                         shutil.which("dbus-run-session") and
+                         os.access(qh_hidden.SEAT, os.X_OK),
+                         "needs sway and hidden/build.sh")
+    def test_the_hands_on_a_hidden_desktop(self):
+        with tempfile.TemporaryDirectory() as d:
+            said = self.launch(d, "--hidden", QWEN_HANDS_HIDDEN_SIZE="900x700")
+            self.assertIn("in %s/qh-hidden-" % d, said)
+            self.assertIn(" 900\n", said)
+            end = time.monotonic() + 5  # it ends with the launcher
+            while time.monotonic() < end and any(
+                    f.startswith("qh-hidden") for f in os.listdir(d)):
+                time.sleep(0.02)
+            self.assertFalse(any(f.startswith("qh-hidden")
+                                 for f in os.listdir(d)))
+
+    def test_no_hidden_desktop(self):
+        """It says so and ends, instead of working on the user's own."""
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, XDG_RUNTIME_DIR=d), \
+                mock.patch.object(qh_speak, "HERE", d), \
+                mock.patch.object(qh_speak, "Session") as session, \
+                mock.patch.object(qh_voice, "watch"), \
+                mock.patch.object(qh_speak.subprocess, "Popen") as popen:
+            popen.return_value.stdout.readline.return_value = ""
+            session.return_value.close.side_effect = SystemExit
+            self.addCleanup(lambda: qh_speak.alone.file.close())
+            with self.assertRaises(SystemExit):
+                qh_speak.main(["--key", "KEY_F13", "--hidden"])
+            self.assertEqual(session.return_value.voice.show.mock_calls, [
+                mock.call("off", "the hidden desktop did not start")])
 
     def test_only_one_at_a_time(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.dict(os.environ, XDG_RUNTIME_DIR=d):
-            self.assertTrue(qh_talk.alone())
-            first = qh_talk.alone.file
-            r = subprocess.run([sys.executable, "-c", "import qh_talk, sys;"
-                                "sys.exit(not qh_talk.alone())"], cwd=HERE)
-            self.assertEqual(r.returncode, 1)
+            self.assertTrue(qh_speak.alone("KEY_F13"))
+            first = qh_speak.alone.file
+            for key, there in ("KEY_F13", 1), ("KEY_F14", 0):
+                r = subprocess.run([
+                    sys.executable, "-c", "import qh_speak, sys; sys.exit("
+                    "not qh_speak.alone(%r))" % key], cwd=HERE)
+                self.assertEqual(r.returncode, there)
             first.close()
 
     def test_hands_that_come_later(self):
-        later, got = qh_talk.Later(), []
+        later, got = qh_speak.Later(), []
         hands = FakeHands()
         later.start(SimpleNamespace(kind="open", name="X"),
                     lambda *a: got.append(a))
@@ -630,27 +801,56 @@ class AloneTests(unittest.TestCase):
         self.assertEqual(later.look(), "in front: Settings")
         self.assertIsNone(later.eyes()())
 
+    def session(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with mock.patch.dict(os.environ, XDG_RUNTIME_DIR=folder.name):
+            session = qh_speak.Session("KEY_F13", lambda *a: None)
+        self.addCleanup(session.line.socket.close)
+        session.voice.ears_for = FakeEars
+        return session
+
+    @unittest.skipUnless(ec, "no evdev")
     def test_the_bubble_comes_later_than_the_first_word(self):
-        shown = []
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.dict(os.environ, XDG_RUNTIME_DIR=d), \
-                mock.patch.object(qh_talk, "is_down", lambda key: True), \
-                mock.patch.object(qh_talk, "talk"), \
-                mock.patch.object(qh_talk, "Hands", lambda *a: FakeHands()):
-            session = qh_talk.Session("KEY_F13", lambda *a: None)
-            self.addCleanup(session.line.socket.close)
-            session.voice.ears_for = FakeEars
+        session, shown, ctx = self.session(), [], {}
+        with mock.patch.object(qh_speak, "Hands", lambda *a: FakeHands()):
             session.voice.begin()
             session.voice._jobs.join()
-            session.attach(None, {"show_words": lambda *a: shown.append(a),
-                                  "watching": True}, None)
-            self.assertEqual(shown, [("listening",)])
-            session._on_chat("result", {"result": " Done. "}, 0)
-            self.assertEqual(shown, [("listening",)])  # still listening
-            session.voice.call_off()
+            ctx["show_words"] = lambda *a: shown.append(a)
+            session.attach(None, ctx, None)
+        self.assertEqual(ctx["voice"].code, ec.KEY_F13)
+        self.assertEqual(shown, [("listening",)])
+        session._on_chat("result", {"result": " Done. "}, 0)
+        self.assertEqual(shown, [("listening",)])  # still listening
+        session.voice.call_off()
+        session.voice._jobs.join()
+        session._on_chat("result", {"result": " Done. "}, 0)
+        self.assertEqual(shown[-1], ("done", "Done."))
+        ctx["show_words"] = lambda *a: shown.append("another")
+        session.voice.tell("off")
+        self.assertEqual(shown[-1], "another")
+
+    def test_claude_ends_by_itself(self):
+        session, shown = self.session(), []
+        session.voice.show = lambda *a: shown.append(a)
+        session.chat.process = mock.Mock()
+        session._on_chat("ended", 1, 0)
+        self.assertEqual(shown, [("off", "Claude Code has ended (1)")])
+        session.chat.process = None  # closed, as after a while
+        session._on_chat("ended", 0, 0)
+        self.assertEqual(len(shown), 1)
+
+    def test_while_it_ends_the_key_is_for_the_next(self):
+        session = self.session()
+        with mock.patch.dict(os.environ, XDG_RUNTIME_DIR=os.path.dirname(
+                session.line.path)), mock.patch.object(qh_speak.os, "_exit"):
+            self.assertTrue(qh_speak.alone("KEY_F13"))
+            session.close()
+            session.voice.key(True)
             session.voice._jobs.join()
-            session._on_chat("result", {"result": " Done. "}, 0)
-            self.assertEqual(shown[-1], ("done", "Done."))
+            self.assertEqual(session.voice.state, "idle")
+            self.assertTrue(qh_speak.alone("KEY_F13"))
+            qh_speak.alone.file.close()
 
     def test_a_key_that_was_only_tapped(self):
         voice = Voice(FakeHands(), None, ears=FakeEars)
@@ -673,16 +873,16 @@ class SetupTests(unittest.TestCase):
             digest = hashlib.sha256(b"model").hexdigest()
             for want, right in (("0" * 64, False), (digest, True),
                                 ("not read again", True)):
-                with mock.patch.object(qh_talk, "ears_place", lambda: (
+                with mock.patch.object(qh_speak, "ears_place", lambda: (
                         python, model)), mock.patch.object(
-                            qh_talk, "MODEL", (5, want, "file://%s/" % d)), \
+                            qh_speak, "MODEL", (5, want, "file://%s/" % d)), \
                         contextlib.redirect_stdout(io.StringIO()) as out:
                     if right:
-                        qh_talk.setup()
+                        qh_speak.setup()
                         self.assertIn("Ready", out.getvalue())
                     else:
                         with self.assertRaises(SystemExit):
-                            qh_talk.setup()
+                            qh_speak.setup()
                 self.assertEqual(os.listdir(os.path.dirname(model)),
                                  [qh_voice.MODEL] if right else [])
 

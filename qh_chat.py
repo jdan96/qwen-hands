@@ -44,8 +44,6 @@ class Chat:
         self.idle = threading.Event()   # no answer is under way
         self.idle.set()
         self._out = queue.Queue()       # lines for its stdin, in order
-        self._asked = 0                 # answers still to come
-        self._lock = threading.Lock()
 
     def start(self):
         if self.alive():
@@ -54,17 +52,18 @@ class Chat:
             self.args, cwd=self.cwd, env=clean_env(), text=True, bufsize=1,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL)
+        self._out = queue.Queue()  # one that has ended still reads the old
         for job in (self._read, self._write):
-            threading.Thread(target=job, args=(self.process,),
+            threading.Thread(target=job, args=(self.process, self._out),
                              daemon=True).start()
 
     def alive(self):
         return self.process is not None and self.process.poll() is None
 
     def ask(self, text):
-        with self._lock:
-            self._asked += 1
-            self.idle.clear()
+        """While a tool runs, it is taken in when that has ended, and gets one
+        answer together with what was asked before."""
+        self.idle.clear()
         self._out.put({"type": "user", "parent_tool_use_id": None,
                        "message": {"role": "user", "content": text}})
 
@@ -90,10 +89,10 @@ class Chat:
                 p.kill()
                 p.wait()
 
-    def _write(self, p):
+    def _write(self, p, out):
         """In a thread of its own: a full pipe must not hold up the voice."""
         while True:
-            message = self._out.get()
+            message = out.get()
             try:
                 if message is None:
                     p.stdin.close()
@@ -103,7 +102,7 @@ class Chat:
             except (OSError, ValueError):
                 return
 
-    def _read(self, p):
+    def _read(self, p, out):
         for line in p.stdout:
             now = time.monotonic()
             try:
@@ -112,6 +111,7 @@ class Chat:
                 continue
             kind = m.get("type")
             if kind == "system" and m.get("subtype") == "init":
+                self.idle.clear()  # each answer begins with this
                 self.session = m.get("session_id")
                 self.on_event("ready", m, now)
             elif kind == "assistant":
@@ -123,10 +123,7 @@ class Chat:
             elif kind == "stream_event":
                 self.on_event("part", m.get("event") or {}, now)
             elif kind == "result":
-                with self._lock:
-                    self._asked = max(0, self._asked - 1)
-                    if not self._asked:
-                        self.idle.set()
+                self.idle.set()
                 self.on_event("result", m, now)
         self.idle.set()
         self.on_event("ended", p.wait(), time.monotonic())

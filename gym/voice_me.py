@@ -460,7 +460,7 @@ def summary(rows, looks, both):
 def main():
     for path in qh_voice.ears_place():
         if not os.path.exists(path):
-            sys.exit("%s is missing: run python3 qh_talk.py --setup" % path)
+            sys.exit("%s is missing: run python3 qh_speak.py --setup" % path)
     app = W.QApplication(sys.argv[:1])
     window = Window()
     window.showFullScreen()
