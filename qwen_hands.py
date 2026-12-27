@@ -712,9 +712,12 @@ def int_num(value, name):
 # Roles worth offering for a click; anything else is noise.
 ELEMENT_ROLES = ("push button", "check box", "radio button", "toggle button",
                  "menu item", "entry", "password text", "combo box", "menu",
-                 "list item", "tab", "slider", "spin button")
+                 "list item", "tab", "slider", "spin button", "link",
+                 "switch", "check menu item", "radio menu item", "tree item")
+# newer AT-SPI libraries renamed the first; the second never had our name
+ROLE_NAMES = {"button": "push button", "page tab": "tab"}
 
-MAX_ELEMENTS = 100  # the listing and the AT-SPI walk both stop here
+MAX_ELEMENTS = 100  # the listing stops here
 
 
 def load_fake_elements():
@@ -813,7 +816,7 @@ def real_elements(ctx):
         # (a long table) and ELEMENTS_S seconds (an app that hangs)
         queue = [(app, 0)]
         visited, end = 0, time.monotonic() + ELEMENTS_S
-        while queue and visited < 1000 and len(elements) < MAX_ELEMENTS and \
+        while queue and visited < 1000 and \
                 time.monotonic() < end and not ctx.get("stopped"):
             node, depth = queue.pop(0)
             if node is None or depth > 32:
@@ -830,6 +833,7 @@ def real_elements(ctx):
                            and states.contains(Atspi.StateType.SENSITIVE))
                 if showing:
                     role = node.get_role_name()
+                    role = ROLE_NAMES.get(role, role)
                     if role in ELEMENT_ROLES:
                         comp = node.get_component_iface()
                         if comp is not None:
@@ -850,6 +854,7 @@ def real_elements(ctx):
                     queue.append((node.get_child_at_index(i), depth + 1))
             except Exception:
                 continue  # one bad accessible must not stop the walk
+        ctx["_elements_cut"] = bool(queue) or time.monotonic() >= end
         return elements, None
     except Exception as e:
         return None, "AT-SPI not available: %s." % e
@@ -2703,9 +2708,12 @@ def finder(ctx):
         def grab(rect=None):
             # the picture that just told where the window is will do
             last = ctx.pop("_latest", None)
-            if rect is None and last and last[3] == ctx.get("_acts", 0) and \
+            if last and last[3] == ctx.get("_acts", 0) and \
                     time.monotonic() - last[2] < 0.02:
-                return last[:2]
+                if rect is None:
+                    return last[:2]
+                x, y, w, h = (int(v * last[1]) for v in rect)
+                return last[0][y:y + h, x:x + w], last[1]
             return screen_picture(ctx, rect)
         ctx["_finder"] = qh_target.Finder(
             grab,
@@ -3707,6 +3715,9 @@ def tool_elements(args, ctx):
                         el["width"], el["height"]))
     if len(elements) > len(shown):
         lines.append("... and %d more." % (len(elements) - len(shown)))
+    if ctx.pop("_elements_cut", False):
+        lines.append("The window has more than could be read: what is missing "
+                     "here may still be there.")
     return {"content": [{"type": "text", "text": "\n".join(lines)}]}
 
 

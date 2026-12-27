@@ -2108,6 +2108,37 @@ class RealElementsTests(unittest.TestCase):
              "x": 100, "y": 200, "width": 50, "height": 30},
         ])
 
+    def test_the_names_of_newer_libraries(self):
+        def one(name, role):
+            return _FakeAccessible(name, role, [_SHOWING, _SENSITIVE],
+                                   component=_FakeComponent(
+                                       _FakeExtents(1, 2, 3, 4)))
+        self.addCleanup(_install_fake_atspi(_FakeAccessible(
+            "org.example.App", "frame", [_SHOWING, _SENSITIVE],
+            children=[one("OK", "button"), one("Page", "page tab"),
+                      one("Wifi", "switch"), one("Plain", "label")])))
+        elements, _ = qwen_hands.real_elements({"fake": None})
+        self.assertEqual([(e["role"], e["name"]) for e in elements],
+                         [("push button", "OK"), ("tab", "Page"),
+                          ("switch", "Wifi")])
+
+    def test_says_when_the_window_was_not_read_to_the_end(self):
+        def tree(n):
+            return _FakeAccessible(
+                "org.example.App", "frame", [_SHOWING, _SENSITIVE],
+                children=[_FakeAccessible("", "panel", [_SHOWING], children=[
+                    _FakeAccessible("b", "button", [_SHOWING, _SENSITIVE],
+                                    component=_FakeComponent(
+                                        _FakeExtents(1, 2, 3, 4)))
+                    for _ in range(150)]) for _ in range(n)])
+        for n, cut, seen in ((1, False, 150), (9, True, None)):
+            self.addCleanup(_install_fake_atspi(tree(n)))
+            ctx = {"fake": None}
+            elements, _ = qwen_hands.real_elements(ctx)
+            self.assertEqual(ctx["_elements_cut"], cut)
+            if seen:
+                self.assertEqual(len(elements), seen)
+
     def test_finds_a_button_under_a_container_that_lacks_showing(self):
         # KWrite regression: the KDE toolbar container reports no
         # SHOWING while its "New File" button does; the old walk

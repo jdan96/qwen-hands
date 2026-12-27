@@ -24,6 +24,7 @@ STAND_S = 0.08      # a window that changed must stand still this long
 BIG = 0.04          # share of the window that changes when a page does
 CELL = 16           # changes are compared in squares of this many pixels
 FRESH_S = 0.3          # so old may the picture from before typing be
+WHOLE_S = 2.0          # what is around the window is looked at this often
 VIEWS_KEPT = 8         # screens whose words are remembered (11 MB each)
 CARET = 4           # so few changed squares are a blinking cursor
 
@@ -112,6 +113,7 @@ class Finder:
         self.read_from = None  # ...from (picture, places)
         self.compared = []     # [(picture, picture, their changed squares)]
         self.newest, self.looked = None, -1e9  # last picture in find(), when
+        self.whole = -1e9, 1.0  # when the last whole picture was, its scale
         self.views = []        # [(picture, places, pieces)] seen, last first
         self.forget()
 
@@ -142,6 +144,29 @@ class Finder:
             self.old = [p for p in self.pieces
                         if len(qh_text.plain(p.text)) > 2 and p.conf > 60 and
                         qh_text.plain(p.text) != self.last[0]]
+
+    def _look(self, rect):
+        """(picture of the screen, scale). After typing only the window can
+        be new, and its part alone comes much sooner (4 ms for a dialog, 49
+        for a whole screen): the rest stays as in the last whole picture. A
+        click can open a menu beyond the window, so all is looked at then."""
+        if self.quick and rect and self.newest is not None and \
+                self.clock() - self.whole[0] < WHOLE_S:
+            height, width = self.newest.shape[:2]
+            scale = self.whole[1]
+            x, y = (max(0, int(v)) for v in rect[:2])
+            w = min(int(width / scale), int(rect[0] + rect[2])) - x
+            h = min(int(height / scale), int(rect[1] + rect[3])) - y
+            if w > 0 and h > 0 and scale == int(scale):
+                part, _ = self.grab([x, y, w, h])
+                x, y, w, h = (int(v * scale) for v in (x, y, w, h))
+                if part.shape == (h, w, 3):
+                    full = self.newest.copy()
+                    full[y:y + h, x:x + w] = part
+                    return full, scale
+        full, scale = self.grab()
+        self.whole = self.clock(), scale
+        return full, scale
 
     def _changed(self, a, b):
         """changed_cells of two pictures, remembered for a moment."""
@@ -430,7 +455,7 @@ class Finder:
                 # first where the window is: it may take pictures until a new
                 # one has come up, and one from before that is worth nothing
                 rect = self.area()
-                full, scale = self.grab()
+                full, scale = self._look(rect)
                 now = self.clock()
                 self.newest, self.looked = full, now
                 places = self._places(full, scale, rect)

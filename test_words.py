@@ -160,8 +160,26 @@ class FinderTests(unittest.TestCase):
         seen = self.picture
         self.show(("Name", 300, 300), noise=[(300, 340, 90, 10)])
         self.f.note(quick=True)  # typed into it since: that is close enough
-        self.assertIs(self.f.before, seen)
-        self.assertIsNot(self.f.before, old)
+        self.assertTrue((self.f.before == seen).all())
+        self.assertFalse((self.f.before == old).all())
+
+    def test_after_typing_only_the_window_is_looked_at(self):
+        grabs, grab = [], self.f.grab
+        self.f.grab = lambda rect=None: grabs.append(rect) or grab(rect)
+        self.click("Next")
+        self.show(("Name", 300, 300), ("City", 300, 400))
+        self.click("Name")
+        self.f.note(quick=True)
+        self.show(("Name", 300, 300), ("City", 300, 400), ("Zip", 300, 500))
+        del grabs[:]
+        t = self.f.find(["Zip"])
+        self.assertEqual(t.box[:2], (300, 500))
+        self.assertNotIn(None, grabs)
+        self.assertTrue((self.f.newest == self.picture).all())
+        self.f.note((int(t.x), int(t.y)), t)  # a click may open a menu
+        del grabs[:]
+        self.f.find(["City"])
+        self.assertIn(None, grabs)
 
     def test_a_screen_that_comes_back_is_not_read_again(self):
         first = (("Next", 700, 600), ("Page 1", 200, 100))
