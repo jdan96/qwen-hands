@@ -78,11 +78,31 @@ Treat it like handing someone your keyboard: the model can reach whatever you ca
 | `open_app` / `windows` / `focus` | Starts apps, lists windows and switches between them |
 | `elements` | Finds buttons and fields by name and numbers them on the picture |
 | `run_actions` | Does several actions in one call and returns one picture at the end |
+| `do` | Prepares functions with blanks ("add contact": name, phone, city) and runs them, in one call. After a step that failed, `do(fix=...)` changes only that step and runs the rest. The functions are kept for the next task |
+| `go` | Goes to a button or menu entry that isn't in view, along ways it learned from earlier clicks, and checks every screen on the way |
 | `run_code` | Runs a short Python program the model wrote, in a sandbox without network or access to your home folder. Good ones can be saved and reused |
 | `replay` | Saves the steps of a task that worked and does them again without the model. It finds each button by its label, and stops if that label isn't there |
 | `set_speed` | From `instant` to `slow`, which glides so you can follow it |
 
-Every action can return a fresh picture in the same call, so the model doesn't have to ask for one.
+Every action can return a fresh picture in the same call, so the model doesn't have to ask for one. The last call of a task can say which words will prove that it worked (`finish`), so no extra look is needed.
+
+What `do` and `go` learn stays on your computer, in `~/.local/share/qwen-hands`.
+
+## A desktop of its own
+
+On Linux, the AI can also work on a hidden desktop, while you go on with your own mouse and keyboard. This is new. It needs `sway`, and one build:
+
+```bash
+sudo pacman -S --needed sway && sh hidden/build.sh
+claude mcp add --scope user qwen-hands-hidden -- python3 "$PWD/qh_hidden.py"
+```
+
+With `QWEN_HANDS_HIDDEN_VIEW=1` a small window shows what happens there. Good to know:
+
+- It uses your real files and settings; only the screen, mouse and keyboard are separate.
+- The stop keys don't work there, because you may be typing elsewhere. Stop it from your AI app.
+- A program that is already open on your desktop may open its new window there instead.
+- It runs Wayland programs only, and isn't made for games.
 
 ## Desktops
 
@@ -193,6 +213,23 @@ Environment variables for the server:
 | `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |
 | `QWEN_HANDS_TIMING` | Path of a file that gets one line per call: how long it took and on what |
 | `QWEN_HANDS_FAKE` | Path of a log file. Nothing real happens; every action is written there |
+
+**Two settings for Claude Code.** They save the first look and the last answer of a task. In my test (three rounds of 20 small jobs) the jobs took about 10% less time. The first one sends the words of the window in front along with your request, only when you mention qwen-hands or it acted in the last 10 minutes. The second one ends the turn as soon as the end of the task is proven. Add them to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{
+      "type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+      "input": {"event": "request", "prompt": "${prompt}"}, "timeout": 10
+    }]}],
+    "PostToolUse": [{"matcher": "mcp__qwen-hands__(run_actions|do)", "hooks": [{
+      "type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+      "input": {"event": "after"}, "timeout": 10
+    }]}]
+  }
+}
+```
 
 An AI app doesn't tell its MCP servers when a task is over, so the banner says "Done" when the app closes. To see it after every task in Claude Code on Linux, add this hook to `~/.claude/settings.json`:
 

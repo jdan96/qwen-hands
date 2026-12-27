@@ -23,6 +23,9 @@ REACT_S = 0.7       # a click may show its effect this late
 STAND_S = 0.08      # a window that changed must stand still this long
 BIG = 0.04          # share of the window that changes when a page does
 CELL = 16           # changes are compared in squares of this many pixels
+FRESH_S = 0.3          # so old may the picture from before typing be
+WHOLE_S = 2.0          # what is around the window is looked at this often
+VIEWS_KEPT = 8         # screens whose words are remembered (11 MB each)
 CARET = 4           # so few changed squares are a blinking cursor
 
 Target = collections.namedtuple("Target", "x y box words note")
@@ -109,6 +112,10 @@ class Finder:
         self.pieces = []       # what was read last...
         self.read_from = None  # ...from (picture, places)
         self.compared = []     # [(picture, picture, their changed squares)]
+        self.newest, self.looked = None, -1e9  # last picture in find(), when
+        self.whole = -1e9, 1.0  # when the last whole picture was, its scale
+        self.ready = {}  # fields found ahead of their turn, see prepare()
+        self.views = []        # [(picture, places, pieces)] seen, last first
         self.forget()
 
     def forget(self):
@@ -125,8 +132,14 @@ class Finder:
         likelier target, and tells whether the action did anything."""
         if target is not None and self.read_from:
             self.before = self.read_from[0]  # find() has just looked
+        elif quick and (self.ready or
+                        self.clock() - self.looked < FRESH_S):
+            self.before = self.newest  # typing is not compared that closely
         else:
             self.before = self.grab()[0]
+        if not quick:
+            self.looked = -1e9  # what this does is not in that picture
+            self.ready = {}
         self.at, self.quick, self.acted = at, quick, self.clock()
         self.last, self.old = None, []
         if target is not None:
@@ -134,6 +147,29 @@ class Finder:
             self.old = [p for p in self.pieces
                         if len(qh_text.plain(p.text)) > 2 and p.conf > 60 and
                         qh_text.plain(p.text) != self.last[0]]
+
+    def _look(self, rect):
+        """(picture of the screen, scale). After typing only the window can
+        be new, and its part alone comes much sooner (4 ms for a dialog, 49
+        for a whole screen): the rest stays as in the last whole picture. A
+        click can open a menu beyond the window, so all is looked at then."""
+        if self.quick and rect and self.newest is not None and \
+                self.clock() - self.whole[0] < WHOLE_S:
+            height, width = self.newest.shape[:2]
+            scale = self.whole[1]
+            x, y = (max(0, int(v)) for v in rect[:2])
+            w = min(int(width / scale), int(rect[0] + rect[2])) - x
+            h = min(int(height / scale), int(rect[1] + rect[3])) - y
+            if w > 0 and h > 0 and scale == int(scale):
+                part, _ = self.grab([x, y, w, h])
+                x, y, w, h = (int(v * scale) for v in (x, y, w, h))
+                if part.shape == (h, w, 3):
+                    full = self.newest.copy()
+                    full[y:y + h, x:x + w] = part
+                    return full, scale
+        full, scale = self.grab()
+        self.whole = self.clock(), scale
+        return full, scale
 
     def _changed(self, a, b):
         """changed_cells of two pictures, remembered for a moment."""
@@ -146,11 +182,12 @@ class Finder:
 
     # -- where to look -----------------------------------------------------
 
-    def _places(self, full, scale):
+    def _places(self, full, scale, rect=False):
         """Rectangles (x0, y0, x1, y1) of the picture to read: the window in
         front, and a menu or list that the last click opened beyond it."""
         height, width = full.shape[:2]
-        rect = self.area()
+        if rect is False:
+            rect = self.area()
         if rect is None:
             return [(0, 0, width, height)]
         x0, y0 = int(rect[0] * scale), int(rect[1] * scale)
@@ -177,6 +214,37 @@ class Finder:
                     box[2] > x1 + CELL or box[3] > y1 + CELL:
                 places.append(box)
         return places
+
+    def _known_view(self, full, places):
+        """When a screen seen before comes back, go on from what was read on
+        it then: _read() reads only what is different now, so that a new
+        dialog or a second button is seen as ever. True when it looks just as
+        it did then: it has arrived, and need not be watched to stand still."""
+        if self.read_from and self.read_from[1] == places:
+            cells = self._changed(self.read_from[0], full)
+            if cells is not None and _share(cells, places)[1] < BIG:
+                return False  # still the one that was read last
+        few = full[8::64, 8::64].astype(int)
+        for view in self.views:
+            if view[1] != places or view[0].shape != full.shape or \
+                    (abs(view[0][8::64, 8::64] - few) > 24).any(
+                        axis=2).mean() > 3 * BIG:
+                continue
+            count, share = _share(changed_cells(view[0], full), places)
+            if share < BIG:
+                self.read_from, self.pieces = view[:2], view[2]
+                return count <= CARET
+        return False
+
+    def _keep_view(self):
+        picture, places = self.read_from
+        few = picture[8::64, 8::64].astype(int)
+        # the newest of those that look alike is enough
+        self.views = [(picture, places, self.pieces)] + [
+            v for v in self.views if v[1] != places or
+            v[0].shape != picture.shape or
+            (abs(v[0][8::64, 8::64] - few) > 24).any(axis=2).mean() > BIG
+        ][:VIEWS_KEPT - 1]
 
     def _read(self, full, scale, places):
         """Read the places, or only what changed in them since last time."""
@@ -233,8 +301,13 @@ class Finder:
             if not anchors:
                 return None, None, "%r is there, but not %r" % (
                     words[0], near[0])
-            m = qh_text.near(found, anchors)
-            found = [m] if m else found
+            some = qh_text.nearest(found, anchors)
+            if len(some) > 1:
+                return None, None, "%r is there next to %d of them: %s. "\
+                    "Give near= words that only one has, or use points" % (
+                        near[0], len(some), ", ".join("%d,%d" % _middle(
+                            m.box, scale) for m in some[:6]))
+            found = some or found
         boxes = {}
         if field:
             for m in found:
@@ -373,6 +446,10 @@ class Finder:
         is enough for a field ("E-mail" for "E-mail address"), and any part
         of a line when it only has to be seen. `at`: where it was last time,
         when it is there more than once."""
+        if field and self.ready:
+            target = self._ready(words, near)
+            if target:
+                return target
         start = self.still = self.clock()
         limit = WAIT_S if wait_s is None else wait_s
         patience = STILL_S if wait_s is None else wait_s
@@ -380,11 +457,15 @@ class Finder:
             patience = min(patience, SKIP_AFTER_S)
         seen, why = None, None
         while not self.stopped():
-            full, scale = self.grab()
-            now = self.clock()
             m, why, soon = None, None, False
             try:
-                places = self._places(full, scale)
+                # first where the window is: it may take pictures until a new
+                # one has come up, and one from before that is worth nothing
+                rect = self.area()
+                full, scale = self._look(rect)
+                now = self.clock()
+                self.newest, self.looked = full, now
+                places = self._places(full, scale, rect)
             except NotHere as e:
                 seen, why, self.pieces, self.read_from = None, str(e), [], None
             else:
@@ -398,6 +479,8 @@ class Finder:
                         self._changed(seen[0], full), places)[0] > CARET:
                     self.still = now  # more changed than a blinking cursor
                 seen = (full, places)
+                if self._known_view(full, places):
+                    self.still = min(self.still, now - STAND_S)
                 self._read(full, scale, places)
                 if self.stopped():
                     break
@@ -411,10 +494,15 @@ class Finder:
                     again = self._again(full, m, scale, places)
                 if again is not True:
                     why = again
-                elif now - self.still < STAND_S or \
+                elif now - self.still < STAND_S and not (
+                        # typing moves nothing: it is where it was before
+                        self.quick and self.before is not None and
+                        self.before.shape == full.shape and
+                        not self._new_ones(full, [m])) or \
                         self._too_early(full, m, scale, places):
                     soon = True
                 elif self._stands(full, box or m.box, scale):
+                    self._keep_view()
                     x, y, w, h = (v / scale for v in (box or m.box))
                     return Target(x + w / 2, y + h / 2, (x, y, w, h),
                                   m.piece, why)
@@ -428,6 +516,65 @@ class Finder:
         if self.stopped() or (optional and not why):
             return None
         raise NotThere(why or self._missing(words))
+
+    def count(self, words):
+        """How often one of these labels is on the screen now."""
+        self.see()
+        return self.counted(words)
+
+    def says(self, rect, words):
+        """Are just these words on this piece of the screen?"""
+        full, scale = self.grab(rect)
+        pieces = self.reader.read(full, scale, self.stopped)
+        return any(m.rank >= 2 for m in qh_text.find_words(pieces, words))
+
+    def counted(self, words):
+        """The same in what was read last."""
+        return max(len(qh_text.find_words(self.pieces, w)) for w in words)
+
+    def see(self):
+        """Read the window in front as it is now; its pieces."""
+        full, scale = self.grab(None)
+        self._read(full, scale, self._places(full, scale))
+        return self.pieces
+
+    def prepare(self, fields):
+        """Find the coming fields of this form in the picture that has just
+        been read: [(words, near)]. Typing moves nothing, so each needs only
+        a look at its own place later. Stops at the first that is not
+        certain: that one is looked for when its turn comes."""
+        self.ready = {}
+        if not self.read_from:
+            return
+        (full, places), scale = self.read_from, self.whole[1]
+        for words, near in fields:
+            m, box, note = self._choose(full, scale, words, near, True, 2)
+            if m is None or note or not box:
+                break
+            x0, y0 = min(m.box[0], box[0]), min(m.box[1], box[1])
+            x1 = max(m.box[0] + m.box[2], box[0] + box[2])
+            y1 = max(m.box[1] + m.box[3], box[1] + box[3])
+            self.ready[_key(words, near)] = (
+                Target((box[0] + box[2] / 2) / scale,
+                       (box[1] + box[3] / 2) / scale,
+                       tuple(v / scale for v in box), m.piece, None),
+                full, (x0, y0, x1 - x0, y1 - y0), places[0], scale)
+
+    def _ready(self, words, near):
+        """The prepared Target, if the label and its field still look as they
+        did, in the same window; else None, and nothing prepared counts."""
+        got = self.ready.pop(_key(words, near), None)
+        if got:
+            target, full, box, place, scale = got
+            try:
+                rect = self.area()
+            except NotHere:
+                rect = None
+            if rect and (int(rect[0] * scale), int(rect[1] * scale)) == \
+                    place[:2] and self._stands(full, box, scale):
+                return target
+        self.ready = {}
+        return None
 
     def _stands(self, full, box, scale):
         """True when the words are at the same place in a new picture."""
@@ -458,6 +605,10 @@ class Finder:
                 "%r" % t[:60] for t in similar[:5])
         seen = list_of(self.pieces)
         return text + (". In view: " + seen if seen else "")
+
+
+def _key(words, near):
+    return tuple(words), tuple(near or ())
 
 
 def _share(cells, places):
@@ -618,10 +769,35 @@ def window_places(picture, w, h, loose=0):
     return found
 
 
-def window_place(picture, w, h, loose=0, order=(0, 1)):
+def sides_at(picture, places, w, h):
+    """True when a w x h window's four sides are still at each of the places
+    where window_places() found them: a look at a few lines instead of the
+    whole picture."""
+    H, W = picture.shape[:2]
+    w, h = int(round(w)), int(round(h))
+    cut = min(24, w // 5, h // 5)
+    sure = SIDE_SURE if min(w, h) >= 400 else SIDE_SMALL
+
+    def seen(lines, at, lo, hi):
+        if at <= 0 or at >= lines.shape[1]:
+            return at in (0, lines.shape[1])  # it ends with the picture
+        a = lines[max(0, lo):hi:4, at].astype(int)
+        b = lines[max(0, lo):hi:4, at - 1]
+        return len(a) and (abs(a - b).max(axis=-1) >=
+                           SIDE_STEP).mean() >= sure
+    turned = picture.swapaxes(0, 1)
+    return bool(places) and all(
+        x >= 0 and y >= 0 and x + w <= W and y + h <= H and
+        all(seen(picture, v, y + cut, y + h - cut) for v in (x, x + w)) and
+        all(seen(turned, v, x + cut, x + w - cut) for v in (y, y + h))
+        for x, y in places)
+
+
+def window_place(picture, w, h, loose=0, order=(0, 1), known=None):
     """(x, y) of the window in front, or None when that is not clear. order =
     (n, of): it is the n-th, from the left, of so many windows of this size;
-    the others may be out of view, the one in front is not."""
+    the others may be out of view, the one in front is not. `known`: a list
+    that gets the places this was told from, for sides_at()."""
     found = window_places(picture, w, h, loose)
     if not found or found[0][0] < (SIDE_SURE if min(w, h) >= 400
                                    else SIDE_SMALL):
@@ -629,6 +805,8 @@ def window_place(picture, w, h, loose=0, order=(0, 1)):
     best, (n, of) = found[0][0], order
     good = [f[1:] for f in found
             if f[0] >= (0.88 if best >= 0.9 else 0.7) * best]
+    if known is not None:
+        known[:] = good
     if len(good) == of:
         return sorted(good)[n]
     if len(good) > 1:

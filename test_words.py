@@ -99,6 +99,25 @@ class WordsTests(unittest.TestCase):
             [piece("Product C", 100, 220)], "Product C"))
         self.assertEqual(m.box[1], 250)
 
+    def test_near_takes_the_whole_label_not_a_longer_one(self):
+        rows = [piece("Re: Lunch on Thursday?", 100, 60), piece("Lunch on "
+                "Thursday?", 100, 100), piece("Delete", 600, 60),
+                piece("Delete", 600, 100)]
+        found = qh_text.find_words(rows, "Delete")
+
+        def ys(words):
+            return [m.box[1] for m in qh_text.nearest(
+                found, qh_text.find_words(rows, words))]
+        self.assertEqual(ys("Lunch on Thursday?"), [100])
+        self.assertEqual(ys("Re: Lunch on Thursday?"), [60])
+
+    def test_near_words_that_two_rows_have_are_not_guessed(self):
+        rows = [piece("Anna Keller", 100, 60), piece("Anna Keller", 100, 100),
+                piece("Delete", 600, 60), piece("Delete", 600, 100)]
+        self.assertEqual(len(qh_text.nearest(
+            qh_text.find_words(rows, "Delete"),
+            qh_text.find_words(rows, "Anna Keller"))), 2)
+
     def test_near_with_much_room_between_a_name_and_its_button(self):
         """A shop on a tall window: the button of the entry before is closer
         to the name than its own."""
@@ -130,6 +149,95 @@ class FinderTests(unittest.TestCase):
         self.f = qh_target.Finder(
             self.grab, lambda: self.window, lambda: self.stopped, self.nap,
             reader=self, clock=lambda: self.now)
+
+    def test_typing_right_after_a_click_is_compared_with_a_new_picture(self):
+        old = self.picture
+        self.f.note(target=self.click("Next"))
+        self.show(("Name", 300, 300))
+        self.f.note(quick=True)
+        self.assertIs(self.f.before, self.picture)
+        self.f.find(["Name"])  # a field is clicked without a note
+        seen = self.picture
+        self.show(("Name", 300, 300), noise=[(300, 340, 90, 10)])
+        self.f.note(quick=True)  # typed into it since: that is close enough
+        self.assertTrue((self.f.before == seen).all())
+        self.assertFalse((self.f.before == old).all())
+
+    def test_after_typing_only_the_window_is_looked_at(self):
+        grabs, grab = [], self.f.grab
+        self.f.grab = lambda rect=None: grabs.append(rect) or grab(rect)
+        self.click("Next")
+        self.show(("Name", 300, 300), ("City", 300, 400))
+        self.click("Name")
+        self.f.note(quick=True)
+        self.show(("Name", 300, 300), ("City", 300, 400), ("Zip", 300, 500))
+        del grabs[:]
+        t = self.f.find(["Zip"])
+        self.assertEqual(t.box[:2], (300, 500))
+        self.assertNotIn(None, grabs)
+        self.assertTrue((self.f.newest == self.picture).all())
+        self.f.note((int(t.x), int(t.y)), t)  # a click may open a menu
+        del grabs[:]
+        self.f.find(["City"])
+        self.assertIn(None, grabs)
+
+    def form(self, *more, city=(300, 400)):
+        self.show(("Name", 300, 300), ("City",) + city, ("Zip", 300, 500),
+                  *more)
+
+    def prepared(self):
+        """The form was read for its first field; the others are prepared."""
+        self.f.reader = self
+        self.form()
+        with mock.patch.object(qh_text, "field_of", lambda full, box, scale: (
+                box[0] + 60, box[1], 100, box[3])):
+            self.f.find(["Name"], field=True)
+            self.f.prepare([(["City"], None), (["Zip"], None)])
+        self.assertEqual(len(self.f.ready), 2)
+        self.f.note(quick=True)
+
+    def test_the_next_fields_take_only_a_look_at_their_place(self):
+        self.prepared()
+        grabs, grab = [], self.f.grab
+        self.f.grab = lambda rect=None: grabs.append(rect) or grab(rect)
+        self.assertEqual(self.f.find(["City"], field=True).box,
+                         (360, 400, 100, 14))
+        self.f.note(quick=True)
+        self.assertEqual(self.f.find(["Zip"], field=True).box[:2], (360, 500))
+        self.assertEqual(len(grabs), 2)
+        self.assertTrue(all(r and r[2] < 200 and r[3] < 30 for r in grabs))
+
+    def test_a_field_that_moved_or_is_covered_is_looked_for_again(self):
+        for change in (lambda: self.form(city=(300, 450)),
+                       lambda: self.form(("OK", 366, 402)),
+                       lambda: setattr(self, "window", (90, 50, 800, 600))):
+            self.setUp()
+            self.prepared()
+            change()
+            self.assertIsNone(self.f._ready(["City"], None))
+            self.assertEqual(self.f.ready, {})
+
+    def test_a_click_forgets_what_was_prepared(self):
+        self.prepared()
+        self.f.note((5, 5))
+        self.assertEqual(self.f.ready, {})
+
+    def test_a_screen_that_comes_back_is_not_read_again(self):
+        first = (("Next", 700, 600), ("Page 1", 200, 100))
+        self.click("Next")
+        other = [(150, 150, 600, 400)]
+        self.show(("Page 2", 200, 100), noise=other)
+        self.click("Page 2")
+        self.show(*first)
+        reads, read = [], self.read
+        self.f.reader = self
+        self.read = lambda rgb, *a: reads.append(rgb.size) or read(rgb, *a)
+        self.click("Next")
+        self.assertEqual(reads, [])
+        # ...but what is new on it is
+        self.show(*first, ("Delete", 400, 300))
+        self.click("Delete")
+        self.assertTrue(reads)
 
     # the screen
     def show(self, *labels, ink=200, noise=()):
@@ -305,6 +413,35 @@ class RereadTests(unittest.TestCase):
         self.assertLess(box[2], 700)
 
 
+class PointerTests(unittest.TestCase):
+    def test_the_same_place_again_is_a_move(self):
+        """The user moves the mouse in between; the kernel passes on only
+        values that differ from the last ones of this device."""
+        import types
+        at, last = [0, 0], {}
+
+        class Device:
+            def write(self, kind, code, value):
+                if last.get(code) != value:
+                    last[code] = at[code] = value
+
+            def syn(self):
+                if last:
+                    seen.append(tuple(at))
+        seen = []
+        pointer = q.Pointer({"fake": None, "screen": (
+            types.SimpleNamespace(x=0, y=0, layout=(99, 99)))})
+        pointer.ui, pointer.axes = Device(), (99, 99)
+        pointer.evdev = types.SimpleNamespace(ecodes=types.SimpleNamespace(
+            EV_ABS=3, ABS_X=0, ABS_Y=1))
+        for place in ((40, 30), (0, 0)):
+            pointer.move(*place)
+            del seen[:]
+            pointer.move(*place)
+            self.assertEqual(seen[-1], place)
+            self.assertGreater(len(set(seen)), 1)
+
+
 @unittest.skipIf(np is None, "needs numpy")
 class WindowPlaceTests(unittest.TestCase):
     def screen(self, *windows):
@@ -318,6 +455,21 @@ class WindowPlaceTests(unittest.TestCase):
         a = self.screen((317, 43, 700, 600))
         self.assertEqual(qh_target.window_place(a, 700, 600), (317, 43))
         self.assertIsNone(qh_target.window_place(a, 640, 500))
+
+    def test_the_place_it_had_before(self):
+        a, known = self.screen((317, 43, 700, 600)), []
+        qh_target.window_place(a, 700, 600, known=known)
+        self.assertEqual(known, [(317, 43)])
+        self.assertTrue(qh_target.sides_at(a, known, 700, 600))
+        for moved in ((318, 43, 700, 600), (317, 90, 700, 600),
+                      (317, 43, 700, 580), (0, 0, 1280, 720)):
+            self.assertFalse(qh_target.sides_at(
+                self.screen(moved), known, 700, 600), moved)
+        self.assertFalse(qh_target.sides_at(self.screen(), known, 700, 600))
+        self.assertFalse(qh_target.sides_at(a, [], 700, 600))
+        self.assertFalse(qh_target.sides_at(a, [(900, 43)], 700, 600))
+        whole = self.screen((0, 0, 700, 720))
+        self.assertTrue(qh_target.sides_at(whole, [(0, 0)], 700, 720))
 
     def test_a_field_is_not_the_bottom_of_a_dialog(self):
         """A note covers the top of the dialog, and one of its fields ends as
