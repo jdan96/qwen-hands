@@ -15,6 +15,8 @@ Item {
     property var view: ({})
     property real most: 700          // as tall as it may get
     property bool typing: false      // it has the keyboard
+    property var hear: null          // what they are saying: see Hear.qml
+    readonly property bool hearing: !!hear
     signal heard(var what)
     signal keyboard(bool wanted)     // it wants it, or gives it back
     property double since: 0         // when it came up, or came back
@@ -31,7 +33,7 @@ Item {
     property int at: 0               // the choice that Enter takes
     property real secs: 0            // seconds until it goes on by itself
     property bool sent: false
-    readonly property bool writes: tell || answer && view.reply === true || ask && (open || !choices.length)
+    readonly property bool writes: hearing || tell || answer && view.reply === true || ask && (open || !choices.length)
     readonly property real shown: body.height   // while it opens
     width: 466
     height: Math.max(40, column.height)
@@ -62,7 +64,7 @@ Item {
 
     Timer {   // somebody who types, or moves the mouse here, is about to answer
         interval: 100; repeat: true
-        running: card.ask && card.secs > 0 && !card.sent && !card.typing
+        running: card.ask && card.secs > 0 && !card.sent && !card.typing && !card.hearing
         onTriggered: {
             if (over.hovered && Date.now() - over.moved < 4000) return;
             card.secs = Math.max(0, card.secs - 0.1);
@@ -163,7 +165,7 @@ Item {
                     readonly property bool other: index === card.choices.length
                     readonly property bool lit: touch.containsMouse || card.typing && !card.open && card.at === index
                     x: 9; width: card.width - 18; radius: 11
-                    height: other && card.open ? 0 : Math.max(36, label.implicitHeight + 16)
+                    height: other && (card.open || card.hearing) ? 0 : Math.max(36, label.implicitHeight + 16)
                     visible: height > 0
                     color: touch.pressed ? "#22ffffff" : lit ? "#14ffffff" : "transparent"
                     Behavior on color { ColorAnimation { duration: 90 } }
@@ -204,8 +206,15 @@ Item {
                 color: "#12ffffff"
                 border { width: 1; color: card.typing && field.activeFocus ? "#803ddc84" : "#17ffffff" }
                 Behavior on border.color { ColorAnimation { duration: 120 } }
+                Hear {
+                    x: 8; width: parent.width - 20
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: card.hearing
+                    hear: card.hear; family: face.name
+                }
                 Flickable {
                     id: lines
+                    visible: !card.hearing
                     anchors { fill: parent; leftMargin: 32; rightMargin: 40; topMargin: 9; bottomMargin: 9 }
                     contentHeight: field.implicitHeight; clip: true
                     contentY: Math.max(0, contentHeight - height)
@@ -231,21 +240,21 @@ Item {
                 }
                 Text {
                     x: 32; anchors.verticalCenter: parent.verticalCenter
-                    visible: field.text === "" && field.preeditText === ""
+                    visible: field.text === "" && field.preeditText === "" && !card.hearing
                     text: card.tell ? "Tell the AI something…" : card.answer ? "Reply…" : "Your answer…"
                     color: "#767b7f"
                     font { family: face.name; pixelSize: 15; weight: Font.Light; letterSpacing: 0.1 }
                 }
                 MouseArea {   // the first click brings the keyboard here
                     anchors.fill: parent
-                    enabled: !(card.typing && field.activeFocus)
+                    enabled: !(card.typing && field.activeFocus) && !card.hearing
                     cursorShape: Qt.IBeamCursor
                     onClicked: { card.keyboard(true); field.forceActiveFocus(); }
                 }
                 Rectangle {   // send
                     anchors { right: parent.right; rightMargin: 7; bottom: parent.bottom; bottomMargin: 6 }
                     width: 26; height: 26; radius: 9
-                    opacity: field.text.trim() === "" ? 0 : 1
+                    opacity: field.text.trim() === "" || card.hearing ? 0 : 1
                     color: send.containsMouse ? "#403ddc84" : "#263ddc84"
                     Behavior on opacity { NumberAnimation { duration: 120 } }
                     Shape {
@@ -263,7 +272,8 @@ Item {
                 width: parent.width; height: 30
                 Text {
                     x: 44; anchors.verticalCenter: parent.verticalCenter
-                    text: card.tell ? "Enter sends it, Esc goes on as planned"
+                    text: card.hearing ? "Esc calls it off"
+                        : card.tell ? "Enter sends it, Esc goes on as planned"
                         : card.open || !card.choices.length ? card.typing ? "Enter sends it" : "Ctrl twice to type here"
                         : card.typing ? "a number or ↑ ↓ and Enter" : "Ctrl twice to answer by keyboard"
                     color: card.quiet

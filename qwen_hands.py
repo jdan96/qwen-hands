@@ -6311,17 +6311,24 @@ def noctalia_popup():
             _popup.command() is None)
 
 
-def banner_top():
+def desktop_name(env=None):
+    """Of the desktop this server works on, or of the one of that `env`."""
+    import qh_desktop
+    return desktop().name if env is None else qh_desktop.detect(env)
+
+
+def banner_top(env=None):
     """Where bubble.qml's banner starts: under Noctalia's bar, else at the
     top of the screen."""
-    return SETTLE_BAR_H if desktop().name == "niri" and \
+    return SETTLE_BAR_H if desktop_name(env) == "niri" and \
         shutil.which("noctalia") else 0
 
 
-def private_tmp():
+def private_tmp(env=None):
     """A folder for temporary files that other users cannot write to."""
-    if os.environ.get("XDG_RUNTIME_DIR"):
-        return os.environ["XDG_RUNTIME_DIR"]
+    env = os.environ if env is None else env
+    if env.get("XDG_RUNTIME_DIR"):
+        return env["XDG_RUNTIME_DIR"]
     if sys.platform == "darwin":
         return os.confstr("CS_DARWIN_USER_TEMP_DIR") or tempfile.gettempdir()
     run_dir = "/run/user/%d" % os.getuid()
@@ -6331,10 +6338,12 @@ def private_tmp():
 class Popup:
     """bubble.qml: one `qml` process while the AI drives. Needs Qt 6 and
     layer-shell-qt (both part of KDE Plasma). `view` is what Banner.qml
-    shows: the steps and which one it is on."""
+    shows: the steps and which one it is on. `env`: of another desktop than
+    the one this server works on."""
     over_programs = True   # it hides a part of the screen the AI works on
 
-    def __init__(self):
+    def __init__(self, env=None):
+        self.env = env
         self.lock = threading.Lock()
         self.proc = None
         self.count = self.serial = 0
@@ -6350,18 +6359,19 @@ class Popup:
         self.missing = False   # it should be up but cannot be shown
         self.heard = None      # qh_talk: called with what the user does in it
         self.tall = 0          # its card's height on the screen
-        self.path = os.path.join(private_tmp(),
+        self.path = os.path.join(private_tmp(env),
                                  "qwen-hands-popup-%d" % os.getpid())
 
     @staticmethod
-    def command():
+    def command(env=None):
         """The qml runner (on a Mac: qh-mac), or None when the popup cannot
         be shown."""
-        if desktop().name == "macos":
+        name = desktop_name(env)
+        if name == "macos":
             path = desktop().path()
             return path if os.access(path, os.X_OK) else None
-        if not os.environ.get("WAYLAND_DISPLAY") or \
-                desktop().name == "gnome" or not any(  # no layer-shell there
+        if not (os.environ if env is None else env).get("WAYLAND_DISPLAY") or \
+                name == "gnome" or not any(  # no layer-shell there
                 os.path.isdir(os.path.join(d, "org/kde/layershell")) for d in
                 ("/usr/lib/qt6/qml", "/usr/lib64/qt6/qml",
                  "/usr/lib/x86_64-linux-gnu/qt6/qml")):
@@ -6396,7 +6406,7 @@ class Popup:
                         self._end()
                 running = self.proc is not None and self.proc.poll() is None
                 if on and not running:
-                    qml = self.command()
+                    qml = self.command(self.env)
                     # ended by itself before: it cannot be shown here
                     self.missing = qml is None or self.proc is not None
                     if qml is None:
@@ -6405,13 +6415,15 @@ class Popup:
                         return
                     self.view = {"sight": {"n": 0}} if SHOW else {}
                     self._write()
-                    qh_talk.clear_old(private_tmp())
+                    qh_talk.clear_old(private_tmp(self.env))
                     self.proc = subprocess.Popen(
                         [qml, "popup", self.path] if desktop().name == "macos"
                         else [qml, os.path.join(os.path.dirname(os.path.abspath(
                             __file__)), "bubble.qml"), "--",
-                            str(self.size), str(banner_top()), self.path],
-                        env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
+                            str(self.size), str(banner_top(self.env)),
+                            self.path],
+                        env=dict(self.env or os.environ,
+                                 QML_XHR_ALLOW_FILE_READ="1",
                                  QT_QPA_PLATFORM="wayland", **qh_talk.QT_SAYS),
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE if self.heard
@@ -6423,8 +6435,8 @@ class Popup:
                                          args=(self.proc, self.heard,
                                                log)).start()
                 elif not on and running and desktop().name != "macos":
-                    if self.leaving:
-                        return
+                    if self.leaving or self.view.get("hear"):
+                        return  # or: the user is speaking, see qh_words
                     if stay is None:  # until the user closes the card
                         self.view["alone"] = True
                         self._write()
@@ -6449,7 +6461,7 @@ class Popup:
         ends by itself."""
         with self.lock:
             if qh_talk.outlives(self):
-                qh_talk.leave_card(self, private_tmp())
+                qh_talk.leave_card(self, private_tmp(self.env))
             elif not self.leaving or not self.view.get("stay"):
                 self._end()
                 return
@@ -6686,6 +6698,11 @@ def hide_when_gone():
         stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def popup_size(ctx):
+    height = getattr(ctx.get("screen"), "height", None) or 1080
+    return round(min(1.35, max(1.0, height / 1080.0)), 2)
+
+
 def cue(ctx, state):
     """Show "busy", "stopped" or "idle" on screen. Real mode only; it
     never blocks and never fails (no Noctalia = no bubble)."""
@@ -6723,9 +6740,8 @@ def cue(ctx, state):
             stay = DONE_POPUP_S  # the app closed right after the user's stop
         elif state == "stopped":
             _popup.set_mode("stopped", ctx.get("stopped_why", ""))
-        height = getattr(ctx.get("screen"), "height", None) or 1080
         if state != "idle" and _popup.proc is None:
-            _popup.size = round(min(1.35, max(1.0, height / 1080.0)), 2)
+            _popup.size = popup_size(ctx)
         _popup.show(state != "idle", stay)
     commands = popup_commands(state)
     if commands:

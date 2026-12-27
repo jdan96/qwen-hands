@@ -65,7 +65,7 @@ class Case(unittest.TestCase):
                 note_focus=lambda ctx: None,
                 front_rect=lambda ctx: (100, 100, 800, 600),
                 cue_stopped=lambda ctx: None,
-                private_tmp=lambda: folder).items():
+                private_tmp=lambda env=None: folder).items():
             p = mock.patch.object(q, name, value)
             p.start()
             self.addCleanup(p.stop)

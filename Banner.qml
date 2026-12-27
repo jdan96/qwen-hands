@@ -5,6 +5,7 @@
 //   phase: seek | lock | done | fail   note: why it failed   took: seconds
 //   total: [steps, seconds] of the whole task
 //   say: {n, text, keep}: words of the AI, for as long as they take to read
+//   hear: {text, sure}: the microphone is open, and what was heard so far
 import QtQuick
 import QtQuick.Shapes
 
@@ -25,6 +26,7 @@ Item {
     readonly property bool resting: mode === "paused" || mode === "offer"   // the user has the mouse
     readonly property bool failed: phase === "fail" && !stopped && !resting && mode !== "going" && mode !== "waiting"
     readonly property bool complete: mode === "done" && !failed
+    readonly property bool hearing: !!view.hear
     readonly property color accent: stopped || resting ? "#c9cdd0" : failed ? "#f0b35a" : "#3ddc84"
     property string said: ""
     readonly property string say: stopped || resting || mode === "going" ? "" : said
@@ -50,6 +52,7 @@ Item {
         return s ? [s[0].charAt(0).toUpperCase() + s[0].slice(1), s[1]] : ["", "AI is using your mouse"];
     }
     readonly property string how: {   // what the user can do
+        if (hearing) return view.hear.text ? "" : "Esc calls it off";
         if (stopped) return why;
         if (say !== "") return view.reply === true ? "Ctrl twice to reply" : "";
         if (mode === "paused") return "goes on when you rest";
@@ -98,7 +101,7 @@ Item {
         id: shell
         property bool open: false
         readonly property bool up: open && !banner.away
-        readonly property bool two: (one.front ? one : two_).tall
+        readonly property bool two: !banner.hearing && (one.front ? one : two_).tall
         anchors.horizontalCenter: parent.horizontalCenter
         width: 466; height: two ? 54 : 40; radius: 20
         y: up ? two ? 3 : 6 : 1
@@ -116,6 +119,7 @@ Item {
             x: 20; width: 14; height: 14
             anchors.verticalCenter: parent.verticalCenter
             preferredRendererType: Shape.CurveRenderer
+            visible: !banner.hearing
             opacity: banner.resting ? 0 : banner.mode === "waiting" ? calm : banner.phase === "seek" && !banner.stopped && !banner.complete && banner.steps.length ? 0.55 : 1
             Behavior on opacity { enabled: banner.mode !== "waiting"; NumberAnimation { duration: 120 } }
             SequentialAnimation {
@@ -131,6 +135,7 @@ Item {
         Row {   // two bars: it rests
             x: 21.5; spacing: 4
             anchors.verticalCenter: parent.verticalCenter
+            visible: !banner.hearing
             opacity: banner.resting ? 1 : 0
             Behavior on opacity { NumberAnimation { duration: 120 } }
             Repeater { model: 2; Rectangle { width: 3; height: 11; radius: 1.5; color: banner.accent } }
@@ -165,8 +170,17 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
-        Words { id: one }
-        Words { id: two_; front: true }
+        Item {
+            visible: !banner.hearing
+            Words { id: one }
+            Words { id: two_; front: true }
+        }
+        Hear {   // while the user speaks: only that
+            x: 20; width: hint.x - 20 - (hint.text === "" ? 0 : 14)
+            anchors.verticalCenter: parent.verticalCenter
+            visible: banner.hearing
+            hear: banner.view.hear || null; family: face.name
+        }
         ParallelAnimation {
             id: swap
             NumberAnimation { id: come; property: "opacity"; from: 0; to: 1; duration: 200; easing.type: Easing.OutCubic }
@@ -188,6 +202,7 @@ Item {
             id: line
             x: 20; anchors.bottom: parent.bottom
             height: 1.5; radius: 0.75; color: banner.accent
+            visible: !banner.hearing
             opacity: banner.mode === "going" || !banner.resting && !banner.stopped && (banner.ahead || banner.complete) ? 1 : 0
             width: (shell.width - 40) * (banner.mode === "going" ? soon : banner.phase === "done" || banner.complete ? 1 : (banner.at + (banner.phase === "lock" ? 1 : 0)) / Math.max(1, banner.steps.length))
             property real soon: 0

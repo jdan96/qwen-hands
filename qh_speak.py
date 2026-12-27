@@ -89,6 +89,15 @@ class Later:
     def stop(self):
         self._soon(lambda hands: hands.stop())
 
+    def over(self):
+        self._soon(lambda hands: hands.over())
+
+    def asked(self):  # nobody can have asked anything before they are there
+        return self.hands is not None and self.hands.asked()
+
+    def answer(self, text):
+        return self.hands is not None and self.hands.answer(text)
+
     def eyes(self):
         """Its first look waits, in the thread of Follow."""
         later = self
@@ -123,6 +132,7 @@ class Session:
                  stay=STAY_S, cwd=None, more=(), program="claude"):
         import qh_chat
         self.key, self.stay = key, stay
+        self.desktop = None  # what keeps a hidden one: the hands work there
         self.line, self.hands = Line(), Later()
         config = json.dumps({"mcpServers": {"qwen-hands": {
             "command": sys.executable, "alwaysLoad": True, "args": [
@@ -137,6 +147,9 @@ class Session:
         """The server runs."""
         from evdev import ecodes
         ctx["voice"], self.voice.code = self.voice, getattr(ecodes, self.key)
+        if "show_words" not in ctx:
+            import qh_words
+            qh_words.begin(server, ctx, qh_voice.ENV if self.desktop else None)
         show = self.voice.show
         self.voice.show = lambda *a: ctx.get("show_words", show)(*a)
         if self.voice.state != "idle":  # it began without the bubble
@@ -164,6 +177,7 @@ class Session:
     def _on_chat(self, kind, data, when):
         self.voice.used = time.monotonic()
         if kind == "result":
+            self.hands.over()
             self.voice.tell("done", (data.get("result") or "").strip())
         elif kind == "ended" and self.chat.process:  # nobody closed it
             self.voice.tell("off", "Claude Code has ended (%s)" % data)

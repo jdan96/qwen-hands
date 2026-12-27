@@ -59,6 +59,8 @@ class FakeHands:
     def __init__(self, ok=True):
         self.ok, self.did, self.hold, self.busy = ok, [], None, False
         self.place = None    # of the user's pointer, when it can be found
+        self.question = None  # of the AI: a list for the answers
+        self.turns = 0        # of the AI that are over
         self.looked = threading.Event()  # the window in front has been read
         self.looked.set()
 
@@ -67,6 +69,18 @@ class FakeHands:
 
     def at_work(self):
         return self.busy
+
+    def over(self):
+        self.turns += 1
+
+    def asked(self):
+        return self.question is not None
+
+    def answer(self, text):
+        if self.question is None:
+            return False
+        self.question.append(text)
+        return True
 
     def names(self):
         yield "program", Names({"Firefox": "ff", "Spotify": "sp"})

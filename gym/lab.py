@@ -231,6 +231,21 @@ class User:
                 self.key("shift", False)
             time.sleep(gap)
 
+    def talk(self, *texts, final=None, gap=0.3):
+        """Holds the talk key and says it: LAB_VOICE. The listener finds the
+        words little by little."""
+        self.tell("talk 1")
+        for text in texts:
+            time.sleep(gap)
+            self.tell("ears " + json.dumps({
+                "is": "text", "text": text, "sure": len(text) * 2 // 3}))
+        time.sleep(max(gap, 0.4))
+        self.tell("talk 0")
+        if final is not False:
+            self.tell("ears " + json.dumps({
+                "is": "final", "words": [], "began": 0.0,
+                "text": final or texts[-1]}))
+
     def twice(self, name):
         self.key(name)
         time.sleep(0.05)
@@ -350,6 +365,41 @@ def hear(q, latch, line):
             latch.on_key("other")
 
 
+def voice_in(ctx, line):
+    """`talk 1`: the talk key goes down; `ears {...}`: what is heard then;
+    `chat {...}`: the chat has ended a turn with this result."""
+    word, _, rest = line.partition(" ")
+    voice, session = ctx["voice"], ctx["session"]
+    if word == "talk":
+        voice.key(rest.strip() == "1")
+    elif word == "ears":
+        session.ears[-1](json.loads(rest))
+    elif word == "chat":
+        session._on_chat("result", json.loads(rest), time.monotonic())
+
+
+def with_voice(server, ctx, jobs):
+    """The voice as qh_speak.py starts it, without microphone and Claude: what
+    it would send is in the log."""
+    import qh_speak
+    import qh_voice
+
+    class Ears:
+        def __init__(self, on, file=None):
+            session.ears.append(on)
+
+        def stop(self):
+            pass
+
+        cancel = stop
+    session = ctx["session"] = qh_speak.Session("KEY_F20",
+                                                qh_voice.show_nothing)
+    os.unlink(session.line.path)
+    session.ears, session.voice.ears_for = [], Ears
+    session.voice.send = lambda text: server.log("to the chat: " + text)
+    session.attach(server, ctx, jobs)
+
+
 def serve(repo, pipe, sent_log):
     sys.path.insert(0, repo)
     for name in [n for n in sys.modules if n.startswith("qh_")]:
@@ -376,7 +426,10 @@ def serve(repo, pipe, sent_log):
             # a number: a pipe we have; else the path of one (mkfifo)
             with open(int(pipe) if pipe.isdigit() else pipe) as f:
                 for line in f:
-                    hear(q, latch, line)
+                    if line.startswith(("talk ", "ears ", "chat ")):
+                        voice_in(ctx, line)
+                    else:
+                        hear(q, latch, line)
         threading.Thread(target=read, daemon=True).start()
         return ctx
     q.make_context = with_user
@@ -401,7 +454,10 @@ def serve(repo, pipe, sent_log):
     if os.environ.get("LAB_PATIENCE") and hasattr(q, "qh_pause"):
         q.qh_pause.PATIENCE_S = ("", float(os.environ["LAB_PATIENCE"])),
         q.qh_pause.LEAST_WAIT_S = 1.0
-    q.main([])
+    if os.environ.get("LAB_VOICE"):
+        q.main([], with_voice)
+    else:
+        q.main([])
 
 
 if __name__ == "__main__":

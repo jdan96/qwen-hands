@@ -92,16 +92,17 @@ class Ears:
         self._tell("cancel")
 
 
-# ---- showing words: the bubble is somebody else's work ---------------------
+# ---- showing words ----------------------------------------------------------
 
 def show_nothing(state, text="", sure=0):
-    """What Voice calls whenever there is something to show. Replace it with
-    ctx["show_words"] = function. It must return at once.
+    """What Voice calls whenever there is something to show. qh_words puts it
+    into the bubble: ctx["show_words"] = function. It must return at once.
     state "listening": the microphone is open; text is what was heard so far,
                        of which the first `sure` letters will stay
           "heard":     the key is up, the microphone closed; the final text
           "doing":     what is being done for it without the AI
-          "done":      that is finished; or the AI's last word on it
+          "done":      that is finished (sure is 1 then); or the AI's last
+                       word on it
           "off":       nothing to show; text says why, or is empty"""
 
 
@@ -145,7 +146,10 @@ class Voice:
            eyes() -> a function that finds the user's pointer, or None
            start(step, then) does a step; then(ok, text) reports it
            stop() ends what the hands are doing, at once
+           over(): the AI has ended its turn
            at_work() -> True while a call of the AI runs
+           asked() -> True while a question of the AI waits on the screen
+           answer(text) -> True when the sentence was the answer to one
            look() -> what the window in front shows, as text for the AI
            under(x, y), in_picture(x, y): see qh_this.told
            again() -> a stop is over: there is a new request
@@ -163,6 +167,7 @@ class Voice:
         self.now = None            # the Sentence that is being said
         self.code = None           # of the key, for the server's own watcher
         self.used = clock()        # when it was needed last
+        self.late = None           # what came to an end while they speak
         self.down, self.pressed = False, 0.0
         self._jobs, self._asks = queue.Queue(), queue.Queue()
         for jobs in (self._jobs, self._asks):
@@ -187,6 +192,13 @@ class Voice:
         if state == "listening" or self.state == "idle":
             with contextlib.suppress(Exception):  # it works without one, too
                 self.show(state, *more)
+        elif state == "done":
+            self.late = more
+
+    def _nothing(self):
+        """They have said nothing after all: then the AI's last word counts."""
+        late, self.late = self.late, None
+        self.tell(*(("off",) if late is None else ("done", *late)))
 
     # -- the key --
 
@@ -291,7 +303,7 @@ class Voice:
         s = self._close()
         s.over = True
         s.ears.cancel()
-        self.tell("off")
+        self._nothing()
 
     def _heard(self, s, event):
         kind = event.get("is")
@@ -301,7 +313,7 @@ class Voice:
             self.tell("listening", event["text"], event["sure"])
             if event["text"] != s.text:
                 s.text, s.changed = event["text"], self.clock()
-            step = s.steps.feed(event["text"])
+            step = None if self.hands.asked() else s.steps.feed(event["text"])
             if step:
                 self._start(s, step)
         elif kind in ("final", "error", "ended"):
@@ -339,15 +351,18 @@ class Voice:
             self._finished(note)
 
     def _finished(self, note):
-        self.tell("done", "%s %s" % (note.step.kind, note.step.name))
+        self.tell("done", "%s %s" % (note.step.kind, note.step.name), 1)
 
     def _said(self, s, event):
         text = event["text"].strip()
         self.used = self.clock()
         if not text:
-            self.tell("off")
+            self._nothing()
             return
+        self.late = None
         self.tell("heard", text, len(text))
+        if self.hands.answer(text):
+            return
 
         def ask():
             self._asks.put((self._ask, (s, text, event)))
@@ -557,6 +572,15 @@ class Hands:
 
     def at_work(self):
         return self.ctx.get("current") is not None
+
+    def over(self):
+        self.q.turn_over("stop")
+
+    def asked(self):
+        return bool(self.ctx.get("talk")) and self.ctx["talk"].asked()
+
+    def answer(self, text):
+        return bool(self.ctx.get("talk")) and self.ctx["talk"].said(text)
 
     def stop(self):
         """As the user's own stop: a running call ends and says why."""

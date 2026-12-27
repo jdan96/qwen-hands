@@ -173,6 +173,7 @@ Scroll_Lock repeat=false { spawn "python3" "/path/to/qwen-hands/qh_speak.py" "--
 ```
 
 - **It listens only while you hold the key**, or between two short presses. Your voice stays on your computer; the AI gets the text.
+- You see the words at the top of your screen while you speak, and the answer there too. When the AI has asked something, your next sentence is the answer to it.
 - "Open Firefox" and "click Save" are done at once, without the AI, when it is certain what you mean. The rest goes to the AI, and so does everything that sends, deletes or pays.
 - "Move this over there": point with the mouse while you say it (on niri).
 - "No, the other one" interrupts it. Esc forgets what you are saying.

@@ -609,10 +609,16 @@ Item { width: 900; height: 900
       ["acting", "", {card: {id: 2, kind: "ask", text: "A?", choices: [], wait: 0}}],
       ["done", "", {card: {id: 3, kind: "answer", text: "Word\\n".repeat(90), note: "3 steps", reply: false}}],
       ["done", "", {card: {id: 3, kind: "answer", text: "Word\\n".repeat(90), note: "3 steps", reply: true}}],
-      ["paused", "", {card: {id: 4, kind: "tell", text: "Paused"}}]];
+      ["paused", "", {card: {id: 4, kind: "tell", text: "Paused"}}],
+      ["paused", "", {hear: {text: "", sure: 0}, card: {id: 4, kind: "tell", text: "Paused"}}],
+      ["waiting", "", {hear: {text: "", sure: 0}}],
+      ["waiting", "", {hear: {text: "<b>open</b> & ".repeat(20), sure: 9}}],
+      ["waiting", "", {hear: {text: "this", sure: 2}, card: {id: 5, kind: "ask", text: "Which?", choices: ["A", "B"], wait: 9}}],
+      ["waiting", "", {}]];
     if (n === all.length) { console.log(heard_.join(" ")); Qt.quit(); return; }
     b.mode = all[n][0]; b.why = all[n][1]; b.view = all[n][2];
     if (all[n][2].card) { c.view = all[n][2].card; c.typing = n %% 2 === 1; }
+    c.hear = all[n][2].hear || null;
     if (c.height > c.most + 60) console.warn("too tall: " + c.height);
     n++; } }
 }''' % HERE)

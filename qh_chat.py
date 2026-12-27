@@ -9,7 +9,8 @@ it starts with the key press and is there when the sentence ends.
     chat.close()
 
 on_event(kind, data, when) is called from the reading thread: "ready",
-"call" (a tool call: {id, name, input}), "text", "result", "ended".
+"call" (a tool call: {id, name, input}), "text", "result", "cut" (in place of
+"result" after interrupt()), "ended".
 """
 
 import json
@@ -41,6 +42,7 @@ class Chat:
             self.args += ["--resume", resume]
         self.on_event = on_event or (lambda *a: None)
         self.cwd, self.process, self.session = cwd, None, resume
+        self.cut = False                # interrupt() is on its way
         self.idle = threading.Event()   # no answer is under way
         self.idle.set()
         self._out = queue.Queue()       # lines for its stdin, in order
@@ -70,6 +72,7 @@ class Chat:
     def interrupt(self):
         """End the answer that is under way."""
         if not self.idle.is_set():
+            self.cut = True
             self._out.put({"type": "control_request",
                            "request_id": "stop-%d" % time.monotonic_ns(),
                            "request": {"subtype": "interrupt"}})
@@ -123,7 +126,9 @@ class Chat:
             elif kind == "stream_event":
                 self.on_event("part", m.get("event") or {}, now)
             elif kind == "result":
+                cut, self.cut = self.cut, False
                 self.idle.set()
-                self.on_event("result", m, now)
+                self.on_event("cut" if cut and m.get("subtype") != "success"
+                              else "result", m, now)
         self.idle.set()
         self.on_event("ended", p.wait(), time.monotonic())

@@ -5,9 +5,10 @@
 //   line 4: acting | waiting | paused | going | offer | stopped | done | idle
 //           | gone
 //   line 5: why it stopped or waits ("you moved the mouse")
-//   line 6: JSON for Banner.qml, in `card` for Card.qml and in `sight` for
-//   Sight.qml; `stay`: leave after this many ms, `alone`: only when the user
-//   closes it, whether or not the server is still there; `hide`: not now
+//   line 6: JSON for Banner.qml, in `card` for Card.qml, in `sight` for
+//   Sight.qml and in `hear` what the user is saying (Hear.qml); `stay`: leave
+//   after this many ms, `alone`: only when the user closes it, whether or not
+//   the server is still there; `hide`: not now
 // What the user does in it goes to the server as lines of JSON on stderr.
 // The banner lets every click through; only the button beside "Paused" and an
 // open card take them. The card gets the keyboard when the user clicks into
@@ -22,7 +23,7 @@ import org.kde.layershell as LayerShell
 QtObject {
     id: app
     property string stateFile: Qt.application.arguments[Qt.application.arguments.length - 1]
-    readonly property real size: parseFloat(Qt.application.arguments[Qt.application.arguments.length - 3]) || 1
+    readonly property real size: parseFloat(Qt.application.arguments[Qt.application.arguments.length - 3]) || Math.min(1.35, Math.max(1, top.screen.height / 1080))
     readonly property int under: parseInt(Qt.application.arguments[Qt.application.arguments.length - 2]) || 0  // a bar's height
     property bool show: false      // the target mark too
     property string beat: ""
@@ -68,6 +69,7 @@ QtObject {
                 }
                 if (!v.card || v.card.id !== card.view.id || app.hide) app.typing = false;
                 if (v.card && JSON.stringify(v.card) !== JSON.stringify(card.view)) card.view = v.card;
+                card.hear = v.hear || null;
                 app.open = !!v.card;
                 if ((v.keys || 0) !== app.keys) { app.keys = v.keys || 0; app.typing = app.open && app.keys > 0; }
             }
@@ -94,10 +96,10 @@ QtObject {
         LayerShell.Window.margins.top: app.under
         LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
         LayerShell.Window.exclusionZone: -1
-        Banner { id: banner; visible: !app.hide; scale: app.size; transformOrigin: Item.TopLeft; knob: mode === "offer" ? 70 : 0; card: sheet.visible ? card.shown : 0 }
+        Banner { id: banner; visible: !app.hide; scale: app.size; transformOrigin: Item.TopLeft; knob: mode === "offer" && !hearing ? 70 : 0; card: sheet.visible ? card.shown : 0 }
     }
     property Window knob: Window {   // "Go on", over the right end of the banner
-        visible: banner.mode === "offer" && !banner.away && !app.open && !app.hide
+        visible: banner.mode === "offer" && !banner.away && !banner.hearing && !app.open && !app.hide
         onVisibleChanged: if (visible) press.since = Date.now()
         color: "transparent"
         width: 64 * app.size; height: 28 * app.size

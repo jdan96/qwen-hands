@@ -216,6 +216,7 @@ class Talk:
                                   # in the banner
         self.way = None           # into a chat whose turn is over
         self.hidden = False       # while another AI has the mouse
+        self.speaking = False     # the user, to the voice (qh_words)
         self.top, self.writer = (os.path.join(q.private_tmp(), name) for name
                                  in ("qwen-hands-top", "qwen-hands-writer"))
         pauser.talk, pauser.twice = self, self.twice
@@ -361,6 +362,36 @@ class Talk:
     def read(self):
         words, self.unread = " ".join(self.unread), []
         return words
+
+    # -- the voice (qh_voice) ---------------------------------------------------
+
+    @locked
+    def speaks(self, on):
+        """The microphone is open, or no longer: the bubble shows the words."""
+        if on and not self.speaking:
+            self.hidden = False
+            self.popup._change(hide=False)
+        self.speaking = on
+
+    @locked
+    def asked(self):
+        """What the user says now is for the card that stands there."""
+        return bool(self.card) and (
+            self.card["kind"] == "tell" or
+            self.card["kind"] == "ask" and self.asking is not None)
+
+    @locked
+    def said(self, text):
+        """A spoken sentence. True when it was for the card; else it is a new
+        request in the chat, and what stood on the screen is old."""
+        if self.asked():
+            self.heard({"card": self.card["id"], "text": text})
+            return True
+        self.acted, self.last_words = False, None
+        self._shut_way()
+        self._close()
+        self.popup._change(alone=False, hide=False, reply=False)
+        return False
 
     # -- keys and clicks, from the watcher ------------------------------------
 
@@ -566,7 +597,7 @@ class Talk:
                 newest = holder(self.top)
                 if newest is None:
                     hold(self.top, True)  # it is this one again
-                other = not self.typing and (
+                other = not self.typing and not self.speaking and (
                     newest not in (None, os.getpid()) or
                     another_acts(self.q._turn))
                 if other != self.hidden:
