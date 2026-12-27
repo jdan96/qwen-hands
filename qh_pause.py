@@ -19,6 +19,7 @@ then does nothing, and a movement stops the AI as before.
 
 import collections
 import functools
+import subprocess
 import threading
 import time
 
@@ -52,6 +53,8 @@ IN_THE_CHAT = "The user has just written to you in the chat, so nothing more " \
 CTRL, ALT, SUPER = {29, 97}, {56}, {125, 126}
 MODIFIERS = CTRL | ALT | SUPER | {42, 54, 100}
 SWITCH = {15, 41}    # Alt+Tab and Alt+`
+BOUND = {99, *range(183, 195)}  # Print and F13 to F24, also from a button of
+#                      the mouse: nobody writes with them
 TOUCH = 0x14a        # a finger came down on a touchpad
 # volume, brightness, play and pause: they change nothing on the screen
 NOT_FOR_WINDOWS = {113, 114, 115, 119, 163, 164, 165, 166, 168, 190, 200, 201,
@@ -320,7 +323,7 @@ class Pauser:
         if code not in NOT_FOR_WINDOWS:
             self.held[code] = now
         self.ctrl = code in CTRL and len(self.held) == 1
-        shortcut = SUPER & self.held.keys() or \
+        shortcut = SUPER & self.held.keys() or code in BOUND or \
             code in SWITCH and ALT & self.held.keys()
         typing = self.talk and (self.talk.typing or self.talk.others())
         if typing and shortcut:
@@ -840,14 +843,18 @@ class Pauser:
             return None
         if home is None or home not in self._windows():
             return "the window this was meant for is closed"
-        self.q.real_niri("msg", "action", "focus-window", "--id", str(home))
-        end = self.clock() + 0.6
-        while self._front() != home:
-            if self.clock() > end:
-                return "the window this was meant for did not come back in "\
-                    "front"
-            time.sleep(0.02)
-        return None
+        for _ in range(2):  # a busy desktop may not have heard
+            try:
+                self.q.real_niri("msg", "action", "focus-window", "--id",
+                                 str(home))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                self.q.log("pause: %s" % e)
+            end = self.clock() + 0.4
+            while self.clock() < end:
+                if self._front() == home:
+                    return None
+                time.sleep(0.02)
+        return "the window this was meant for did not come back in front"
 
     def _still(self, most_s):
         """(picture of the screen, scale) once it stands still: a window that

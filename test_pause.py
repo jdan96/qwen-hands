@@ -174,6 +174,13 @@ class TakingTheMouseTests(Case):
         self.tap(113, 114, 115)
         self.assertFalse(self.pauser.paused)
 
+    def test_a_key_that_is_only_a_shortcut(self):
+        """F13 comes from a button of the mouse: they have typed nothing."""
+        self.pauser.waits(1)
+        self.tap(183)
+        self.assertTrue(self.goes_on())
+        self.assertNotIn("offer", [mode for mode, _ in self.modes])
+
     def test_a_held_key_keeps_it_paused(self):
         self.key(0x110)
         time.sleep(0.35)
@@ -414,6 +421,23 @@ class StepTests(Case):
         self.assertNotIn("isError", self.step(do))
         self.assertEqual(self.focused, ["1"])
         self.assertEqual(len(tries), 2)
+
+    def test_a_desktop_that_does_not_bring_it_back(self):
+        asked = []
+
+        def niri(*words):
+            asked.append(words[-1])
+            raise RuntimeError("busy")
+        self.pauser.on_move(90)
+        self.saw()
+        self.front = MAIL
+        self.tap(0x110)
+        until(lambda: self.pauser.did)
+        self.pauser.go()
+        with mock.patch.object(q, "real_niri", niri):
+            said = self.step()["content"][0]["text"]
+        self.assertIn("did not come back in front, so this was not done", said)
+        self.assertEqual(asked, ["1", "1"])  # it was asked twice
 
     def test_a_window_that_was_closed_is_told(self):
         def close(ctx):

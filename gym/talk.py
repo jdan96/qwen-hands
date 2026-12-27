@@ -188,6 +188,37 @@ def a_menu_stays_open(s):
 
 
 @case
+def clicks_go_through_and_do_not(s):
+    """The banner lets the user's clicks through to what is under it; its
+    button and the card take theirs, and what lies beside the card does not."""
+    under = lab.Window("Under", (400, 0, 800, 118), s.folder, "form")
+    try:
+        lab.sway('[title="^Orders$"] focus')
+        s.plan(("type_text", {"field": "Name", "text": LONG}),
+               ("click", {"text": "Save"}))
+        s.typing()
+        s.user.click(700, 26)
+        assert lab.until(lambda: under.events("press"), 2), "not through it"
+        p = under.events("press")[0]
+        same((p["x"], p["y"]), (300, 26), "the click")
+        time.sleep(0.6)  # now it offers to go on
+        lab.shot(s.folder + "/button.png")
+        s.user.click(MIDDLE + 195, 26)
+        s.told(8)
+        same(s.a.holds()["saved"], 1, "saved")
+        same(len(under.events("press")), 1, "clicks under the button")
+        ask(s)
+        s.user.click(700, 24)  # on the question's words
+        s.user.click(800 + 233 + 8, 60)
+        lab.until(lambda: len(under.events("press")) > 1, 2)
+        same([(p["x"], p["y"]) for p in under.events("press")[1:]],
+             [(641, 60)], "clicks at the card")
+        same(s.heard("pick"), [], "picked")
+    finally:
+        under.close()
+
+
+@case
 def a_plan_goes_on_after_the_first_choice(s):
     s.plan(("type_text", {"field": "Name", "text": "Ana"}),
            ("ask", {"question": "Shall I save it?",

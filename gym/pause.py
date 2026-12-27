@@ -260,7 +260,7 @@ def clicked_into_another_field_before_blind_typing(s):
     """Text without a field would go where the user has put the cursor."""
     s.plan(("click", {"field": "Name"}), ("wait", {"ms": 900}),
            ("type_text", {"text": "Ana"}))
-    time.sleep(0.6)
+    assert lab.until(lambda: s.a.events("press"), 8), "no click"
     s.user.move(700, 500, 0.2)
     time.sleep(0.1)
     s.user.click(420, 262, 0.3)  # City
@@ -276,7 +276,7 @@ def clicked_into_another_field(s):
     s.plan(("click", {"field": "Name"}), ("wait", {"ms": 900}),
            ("type_text", {"field": "Name", "text": "Ana"}),
            ("click", {"text": "Save"}))
-    time.sleep(0.6)
+    assert lab.until(lambda: s.a.events("press"), 8), "no click"
     s.user.move(700, 500, 0.2)
     time.sleep(0.1)
     s.user.click(420, 262, 0.3)  # City
@@ -364,6 +364,7 @@ def allowed(s, how):
     said, wrong, _ = s.hands.call("click", text="Next")
     assert not wrong, said
     s.user.move(1100, 420, 0.3)
+    lab.sway('[title="^Mail$"] focus')  # not every desktop does that by itself
     how()
     start = time.monotonic()
     s.plan(("click", {"text": "Next"}))
