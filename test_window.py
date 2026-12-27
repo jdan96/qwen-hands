@@ -532,6 +532,9 @@ import sys
 from PySide6 import QtCore, QtWidgets
 log = open(sys.argv[1], "a", buffering=1)
 class Note(QtWidgets.QPlainTextEdit):
+    def mousePressEvent(self, event):
+        print("click", file=log)
+        super().mousePressEvent(event)
     def closeEvent(self, event):
         print("asked", file=log)
         if self.toPlainText():
@@ -746,6 +749,34 @@ class InsideTests(unittest.TestCase):
         time.sleep(0.3)
         self.press(28)
         self.assertTrue(until(lambda: self.said()[-2:] == ["saved", "ended"]))
+        self.assertTrue(until(lambda: not self.windows()))
+
+    def test_a_mouse_and_a_keyboard_that_are_plugged_in_again(self):
+        self.serve(QWEN_HANDS_HIDDEN_VIEW="1")
+        self.call("open_app", command="%s %s %s" % (sys.executable, self.note,
+                                                    self.log))
+        self.assertTrue(until(self.windows))
+        self.to_the_window()
+        for time_ in range(2):
+            self.user.close()  # this desktop has no other ones
+            time.sleep(0.3)
+            self.user = qh_hidden.Seat((1600, 1000))
+            time.sleep(0.3)
+            self.press(ESC, ESC)
+            time.sleep(0.3)
+            self.assertIn("The user took over",
+                          self.call("press", keys="F5"))
+            self.press(KEY_A)
+            self.note_says("text " + "a" * (time_ + 1))
+            self.point(700, 500, click=True)
+            self.note_says("click")
+            self.press(RIGHT_CTRL)
+            time.sleep(0.2)
+            self.assertIn("given them back", self.call("look"))
+        self.call("press", keys="ctrl+a")
+        self.call("press", keys="Delete")
+        self.note_says("text ")  # it need not ask as it closes
+        self.server.stdin.close()
         self.assertTrue(until(lambda: not self.windows()))
 
     def test_open_list_and_close(self):

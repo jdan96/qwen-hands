@@ -1537,16 +1537,31 @@ static void k_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t de
 static const struct wl_keyboard_listener keyboard_listener = {
     k_keymap, k_enter, k_leave, k_key, k_modifiers, k_repeat};
 
+/* The last mouse or keyboard may be unplugged: nothing comes from it any more, also once there is another one. */
 static void s_capabilities(void *data, struct wl_seat *seat, uint32_t can) {
-    if (can & WL_SEAT_CAPABILITY_POINTER && !user.mouse) {
+    bool mouse = can & WL_SEAT_CAPABILITY_POINTER, keys = can & WL_SEAT_CAPABILITY_KEYBOARD;
+    if (mouse && !user.mouse) {
         user.mouse = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(user.mouse, &pointer_listener, NULL);
         if (out.shapes)
             user.shapes = wp_cursor_shape_manager_v1_get_pointer(out.shapes, user.mouse);
+    } else if (!mouse && user.mouse) {
+        lock_pointer(false);
+        p_leave(data, user.mouse, 0, win.surface);
+        if (user.shapes)
+            wp_cursor_shape_device_v1_destroy(user.shapes);
+        wl_pointer_release(user.mouse);
+        user.shapes = NULL;
+        user.mouse = NULL;
     }
-    if (can & WL_SEAT_CAPABILITY_KEYBOARD && !user.keys) {
+    if (keys && !user.keys) {
         user.keys = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(user.keys, &keyboard_listener, NULL);
+    } else if (!keys && user.keys) {
+        if (user.focus)
+            k_leave(data, user.keys, 0, win.surface);
+        wl_keyboard_release(user.keys);
+        user.keys = NULL;
     }
 }
 static void s_name(void *data, struct wl_seat *seat, const char *name) {}
