@@ -35,21 +35,16 @@ Settings (environment):
   QWEN_HANDS_HIDDEN_FILM=FOLDER keeps every picture
 """
 
-import contextlib
-import ctypes
 import glob
 import json
 import os
 import selectors
-import shutil
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import traceback
 
 import qh_window
 
@@ -60,16 +55,19 @@ OUTSIDE = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK",
            "DBUS_SESSION_BUS_ADDRESS", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",
            "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "XAUTHORITY",
            "AT_SPI_BUS_ADDRESS", "XDG_SESSION_ID", "QWEN_HANDS_DESKTOP")
-CONFIG = """output HEADLESS-1 mode %s
+# only sway knows which number its X display got: it writes it down. Xwayland
+# itself starts with the first program that needs it
+CONFIG = """output HEADLESS-1 mode {size}
 xwayland enable
 swaybg_command -
 default_border none
 default_floating_border none
 focus_on_window_activation focus
+exec echo $DISPLAY > '{folder}/x-new' && mv '{folder}/x-new' '{folder}/x-display'
 """
 # sway may have a file capability, and such a program is not told that its
 # parent has ended (ends_with_us): this shell is, and takes sway with it
-AROUND = """trap 'kill $it' TERM; "$@" & it=$!; wait $it; wait $it"""
+AROUND = """trap 'kill $it' TERM; "$@" & it=$!; wait $it; wait $it 2>/dev/null"""
 PREFIX = "qh-hidden-"
 CLOSE_S = 10       # what a program gets to close its windows, then to end
 ASKS_S = 2         # a window still there after this asks something
@@ -121,22 +119,32 @@ class Seat:
 # processes and folders
 # --------------------------------------------------------------------------
 
-LIBC = ctypes.CDLL(None)  # here: a new process has no time to look for it
+PR_SET_PDEATHSIG, PR_SET_NAME, PR_SET_CHILD_SUBREAPER = 1, 15, 36
+LIBC = None  # for the keeper
 
 
 def ends_with_us():
     """For a child: it ends when the keeper does, however that happens."""
-    LIBC.prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+    LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+
+
+def which(name):
+    """shutil.which, which takes longer to load than all of the rest."""
+    for folder in [""] if "/" in name else os.get_exec_path():
+        path = os.path.join(folder, name)
+        if os.access(path, os.X_OK) and not os.path.isdir(path):
+            return path
+    return None
 
 
 def processes():
-    """{pid: parent} of all there are."""
+    """{pid: (parent, when it started)} of all there are."""
     out = {}
-    for path in glob.glob("/proc/[0-9]*/stat"):
+    for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
-            with open(path) as f:  # the name may hold spaces
-                out[int(path.split("/")[2])] = int(
-                    f.read().rpartition(")")[2].split()[1])
+            with open("/proc/%s/stat" % pid) as f:  # the name may hold spaces
+                it = f.read().rpartition(")")[2].split()
+            out[int(pid)] = int(it[1]), int(it[19])
         except (OSError, ValueError, IndexError):
             pass
     return out
@@ -155,21 +163,23 @@ def inhabitants(folder, guests=(), helpers=()):
     and all that has its folder in the environment. Not those who came to it,
     with what they run in their own session, and not sway with its Xwayland,
     which programs need until they have ended."""
-    parents, me, out = processes(), os.getpid(), []
-    mark, sessions = ("XDG_RUNTIME_DIR=" + folder).encode(), set()
+    them, me, out, sessions = processes(), os.getpid(), [], set()
+    mark = ("XDG_RUNTIME_DIR=" + folder).encode()
     for pid in guests:
-        with contextlib.suppress(OSError):
+        try:
             sessions.add(os.getsid(pid))
+        except OSError:
+            pass
 
     def ours(pid):
-        while pid in parents:
+        while pid in them:
             if pid == me:
                 return True
-            pid = parents[pid]
+            pid = them[pid][0]
         return False
-    for pid in parents:
-        if pid in (me, os.getppid()) or pid in helpers or \
-                pid in guests or parents[pid] in helpers:
+    for pid, (parent, started) in them.items():
+        if started < them[me][1] or pid == me or pid in helpers or \
+                pid in guests or parent in helpers:
             continue
         try:
             with open("/proc/%d/comm" % pid) as f:
@@ -177,8 +187,7 @@ def inhabitants(folder, guests=(), helpers=()):
                     continue
             with open("/proc/%d/environ" % pid, "rb") as f:
                 there = mark in f.read().split(b"\0")
-            if (there or ours(pid)) and os.getsid(pid) not in sessions and \
-                    parents[pid] != os.getppid():  # that is the bus
+            if (there or ours(pid)) and os.getsid(pid) not in sessions:
                 out.append(pid)
         except OSError:
             pass  # it has just ended, or it is somebody else's
@@ -204,7 +213,7 @@ def remove(folder):
     for path in mounts:
         if path.startswith(folder + "/"):
             for tool in ("fusermount3", "fusermount"):
-                if shutil.which(tool):
+                if which(tool):
                     subprocess.call([tool, "-uz", path],
                                     stderr=subprocess.DEVNULL)
                     break
@@ -253,25 +262,24 @@ def card_with_screen():
 # --------------------------------------------------------------------------
 
 class Keeper:
-    """Runs on the new bus, one for each hidden desktop. Everybody else talks
+    """A process of its own, one for each hidden desktop. Everybody else talks
     to it through the socket "desk" in its folder, in lines of JSON:
 
       {"as": "server"|"command"}   somebody who works in there, as long as the
                                    connection lasts -> {"env": what makes a
                                    program run in there}
-      {"as": "hands"}              a qwen_hands.py -> {"mouse": "ai"|"user"},
-                                   and again whenever that changes
+      {"as": "hands"}              a qwen_hands.py -> {"mouse": "ai"|"user",
+                                   "x": the X display}, and the mouse again
+                                   whenever that changes
       {"banner": ...}              what it does now, for the line
       {"free": true}               it has let go of the mouse
       {"may": "go on"}             the user has written to the AI
       {"do": "open"|"show"|"close"|"list", ...}
     """
 
-    def __init__(self):
-        self.folder = os.environ["XDG_RUNTIME_DIR"]
-        with open(os.path.join(self.folder, "about"), encoding="utf-8") as f:
-            self.about = json.load(f)
-        self.log = open(os.path.join(self.folder, "log"), "ab", buffering=0)
+    def __init__(self, folder, about):
+        self.folder, self.about = folder, about
+        self.log = open(os.path.join(folder, "log"), "ab", buffering=0)
         self.select = selectors.DefaultSelector()
         self.env = {}           # what makes a program run in here
         self.guests = {}        # connection -> what is known of it
@@ -281,7 +289,7 @@ class Keeper:
         self.windows, self.owners = [], set()
         self.stale, self.seen_at = True, 0.0
         self.empty = time.monotonic()      # since when there is no window
-        self.had_window = self.opened = self.visited = False
+        self.had_window = self.opened = False
         self.view, self.wanted = None, self.about["view"]
         self.last = self.about["name"] or "Hidden desktop"
         self.dismissed = self.focused = False
@@ -298,14 +306,18 @@ class Keeper:
         self.helpers.append(p)
         return p
 
-    def wait_for(self, prefix, process):
-        """The name of a file that appears; None when the process ends."""
+    def wait_for(self, process, *starts):
+        """Files whose names start so, once they are all there; None when the
+        process ends before."""
         end = time.monotonic() + 10
         while time.monotonic() < end and process.poll() is None:
-            for name in sorted(os.listdir(self.folder)):
-                if name.startswith(prefix) and not name.endswith(".lock"):
-                    return name
-            time.sleep(0.01)
+            there = [n for n in sorted(os.listdir(self.folder))
+                     if not n.endswith(".lock")]
+            found = [next((n for n in there if n.startswith(s)), None)
+                     for s in starts]
+            if all(found):
+                return found
+            time.sleep(0.002)
         return None
 
     def start_sway(self):
@@ -314,7 +326,7 @@ class Keeper:
         about, folder = self.about, self.folder
         config = os.path.join(folder, "sway.conf")
         with open(config, "w", encoding="utf-8") as f:
-            f.write(CONFIG % about["size"])
+            f.write(CONFIG.format(size=about["size"], folder=folder))
         env = dict(os.environ, WLR_BACKENDS="headless",
                    WLR_LIBINPUT_NO_DEVICES="1")
         card = card_with_screen()
@@ -325,30 +337,33 @@ class Keeper:
         for renderer in dict.fromkeys((best, "pixman")):
             sway = self.helper("sh", "-c", AROUND, "sh", "sway", "-c", config,
                                env=dict(env, WLR_RENDERER=renderer))
-            ipc = self.wait_for("sway-ipc", sway)
-            screen = ipc and self.wait_for("wayland-", sway)
-            if screen:
-                return sway, os.path.join(folder, ipc), screen
-            self.helpers.remove(sway)
-            self.stop(sway)
-        raise SystemExit("sway did not start")
+            made = ("sway-ipc", "wayland-")
+            found = self.wait_for(sway, *made)
+            if found:
+                return [sway] + found
+            self.stop([sway])
+            for name in os.listdir(folder):
+                if name.startswith(made):
+                    os.unlink(os.path.join(folder, name))
+        raise RuntimeError("sway did not start")
 
-    @staticmethod
-    def stop(helper):
-        helper.terminate()
-        try:
-            helper.wait(3)
-        except subprocess.TimeoutExpired:
-            parents = processes()
-            signal_all([pid for pid in parents if helper.pid in
-                        (pid, parents[pid])], signal.SIGKILL)
-            helper.wait()
+    def stop(self, helpers):
+        for p in helpers:
+            p.terminate()
+        for p in helpers:
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                signal_all([pid for pid, (parent, _) in processes().items()
+                            if p.pid in (pid, parent)], signal.SIGKILL)
+                p.wait()
+        self.helpers = [p for p in self.helpers if p not in helpers]
 
     def ask_sway(self, kind, text=""):
         """None when it does not answer: it may be busy, or has ended."""
         try:
-            with contextlib.closing(qh_window.Ipc(self.env["SWAYSOCK"])) as s:
-                return s.ask(kind, text)
+            with qh_window.Ipc(self.env["SWAYSOCK"]) as sway:
+                return sway.ask(kind, text)
         except (OSError, ValueError) as e:
             self.log.write(("keeper, sway: %r\n" % e).encode())
             return None
@@ -356,35 +371,47 @@ class Keeper:
     def tell_sway(self, command):
         self.ask_sway(0, command)
 
-    def start(self):
+    def start(self, guest):
         env, about, folder = os.environ, self.about, self.folder
+        self.door = socket.socket(socket.AF_UNIX)
+        self.door.bind(os.path.join(folder, "desk"))
+        self.door.listen(16)  # who comes now waits until all of it is there
+        self.watch(self.door, self.come_in)
         sway, ipc, screen = self.start_sway()
+        bus = "unix:path=%s/bus" % folder
         self.env = {
             "XDG_RUNTIME_DIR": folder, "XDG_SESSION_TYPE": "wayland",
-            "SWAYSOCK": ipc, "WAYLAND_DISPLAY": screen,
-            "DBUS_SESSION_BUS_ADDRESS": env["DBUS_SESSION_BUS_ADDRESS"],
+            "SWAYSOCK": os.path.join(folder, ipc), "WAYLAND_DISPLAY": screen,
+            "DBUS_SESSION_BUS_ADDRESS": bus,
             # programs tell what is in their windows over the same bus
-            "AT_SPI_BUS_ADDRESS": env["DBUS_SESSION_BUS_ADDRESS"],
+            "AT_SPI_BUS_ADDRESS": bus,
             "QT_QPA_PLATFORM": "wayland;xcb", "GDK_BACKEND": "wayland,x11",
             "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1", "GTK_A11Y": "atspi",
             "QWEN_HANDS_SEAT": "1", "QWEN_HANDS_NO_CUE": "1",
             "QWEN_HANDS_DESK": os.path.join(folder, "desk")}
-        # only sway knows which number its X display got; Xwayland itself
-        # starts with the first program that needs it
-        self.tell_sway("exec echo $DISPLAY > %s/x-new && mv %s/x-new "
-                       "%s/x-display" % (folder, folder, folder))
-        name = self.wait_for("x-display", sway)
-        with open(os.path.join(folder, name), encoding="utf-8") as f:
-            shown = f.read().strip()
-        if shown:
-            self.env["DISPLAY"] = shown
         if about["sound"] and about["outside"].get("XDG_RUNTIME_DIR"):
             home = about["outside"]["XDG_RUNTIME_DIR"]
             self.env["PULSE_SERVER"] = env.get("PULSE_SERVER") or \
                 "unix:%s/pulse/native" % home
             self.env["PIPEWIRE_RUNTIME_DIR"] = \
                 env.get("PIPEWIRE_RUNTIME_DIR") or home
+        if b'"server"' in guest.recv(4096, socket.MSG_PEEK):
+            # it needs longer to load than the rest of this takes, and gets
+            # the X display when it comes back as "hands"
+            self.guest_says(guest)
+        x_display = self.wait_for(sway, "x-display")
+        if not x_display:
+            raise RuntimeError("sway has ended")
+        with open(os.path.join(folder, x_display[0]), encoding="utf-8") as f:
+            shown = f.read().strip()
+        if shown:
+            self.env["DISPLAY"] = shown
         env.update(self.env)
+        # after sway: the bus starts programs too, and they need its display
+        if not self.wait_for(self.helper(
+                "dbus-daemon", "--session", "--nofork", "--nopidfile",
+                "--address=" + bus), "bus"):
+            raise RuntimeError("the message bus did not start")
         for registry in ("/usr/lib/at-spi2-registryd",
                          "/usr/libexec/at-spi2-registryd"):
             if os.access(registry, os.X_OK):
@@ -397,11 +424,6 @@ class Keeper:
         self.events.ask(qh_window.Ipc.SUBSCRIBE, '["window", "shutdown"]')
         self.watch(self.events.sock, self.sway_says)
         self.watch_process(sway)
-        self.door = socket.socket(socket.AF_UNIX)
-        self.door.bind(os.path.join(folder, "desk-new"))
-        self.door.listen(16)
-        os.rename(os.path.join(folder, "desk-new"), self.env["QWEN_HANDS_DESK"])
-        self.watch(self.door, self.come_in)
 
     def watch(self, what, then):
         self.select.register(what, selectors.EVENT_READ, then)
@@ -420,9 +442,14 @@ class Keeper:
 
     # -- its life ------------------------------------------------------------
 
-    def run(self):
-        # PR_SET_CHILD_SUBREAPER: orphans in here come to us
-        LIBC.prctl(36, 1, 0, 0, 0)
+    def run(self, guest):
+        """`guest` is the connection to whoever has started us."""
+        global LIBC
+        import ctypes
+        LIBC = ctypes.CDLL(None)
+        LIBC.prctl(PR_SET_NAME, b"qh-keeper", 0, 0, 0)
+        # orphans in here come to us
+        LIBC.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
         wake, tell = os.pipe()
         os.set_blocking(tell, False)
         signal.set_wakeup_fd(tell, warn_on_full_buffer=False)
@@ -433,8 +460,15 @@ class Keeper:
             signal.signal(name, stop)
         signal.signal(signal.SIGCHLD, lambda *_: None)
         self.watch(wake, lambda: (os.read(wake, 4096), self.reap()))
+        self.meet_guest(guest, "first")
         try:
-            self.start()
+            try:
+                self.start(guest)
+            except Exception as e:
+                with open(self.log.name, errors="replace") as f:
+                    self.answer(guest, {"error": "%s\n%s" % (
+                        e, f.read()[-2000:])})
+                raise
             now = 0.0
             while not self.over:
                 for key, _ in self.select.select(self.next_turn(now)):
@@ -451,6 +485,7 @@ class Keeper:
         try:
             what(*args)
         except Exception:
+            import traceback
             self.log.write(traceback.format_exc().encode())
             self.errors += 1
             if self.errors > 100:
@@ -492,10 +527,11 @@ class Keeper:
             if times else None
 
     def come_in(self):
-        guest, _ = self.door.accept()
-        guest.setblocking(True)
+        self.meet_guest(self.door.accept()[0])
+
+    def meet_guest(self, guest, kind=None):
         guest.settimeout(1)
-        self.guests[guest] = {"as": None, "data": b""}
+        self.guests[guest] = {"as": kind, "data": b""}
         self.watch(guest, lambda: self.guest_says(guest))
 
     def guest_says(self, guest):
@@ -524,10 +560,14 @@ class Keeper:
             pass  # its end is noticed when it is read
 
     def hear(self, guest, about, what):
+        if about["as"] == "first":  # it says now what it is
+            about["as"] = None
         if "as" in what:
             about.update({k: what.get(k) for k in ("as", "pid")})
             if what["as"] == "hands":
-                self.answer(guest, {"mouse": "user" if self.theirs else "ai"})
+                self.answer(guest, {
+                    "mouse": "user" if self.theirs else "ai",
+                    "x": self.env.get("DISPLAY")})
             else:
                 self.meet(what)
                 self.answer(guest, {"env": self.env})
@@ -756,11 +796,8 @@ class Keeper:
     # -- its end -------------------------------------------------------------
 
     def needed(self, now):
-        self.visited |= self.at_work() or self.opened
         if self.at_work() or self.theirs and self.windows:
             return True
-        if not self.visited:  # whoever started us is about to come in
-            return now - self.empty < CLOSE_S
         if self.dismissed or not self.opened:
             return False  # nobody would see it, or it was the AI's
         if self.windows:
@@ -817,13 +854,14 @@ class Keeper:
         helpers = {p.pid for p in self.helpers}
         for sig, patience in ((signal.SIGTERM, 3), (signal.SIGKILL, 1)):
             left = inhabitants(self.folder, guests, helpers)
+            if not left:
+                break
             signal_all(left, sig)
             end = time.monotonic() + patience
             while time.monotonic() < end and any(map(alive, left)):
                 time.sleep(0.02)
                 self.reap()
-        for p in reversed(self.helpers):
-            self.stop(p)
+        self.stop(self.helpers)
         remove(self.folder)
 
 
@@ -855,7 +893,7 @@ def outside(env=os.environ):
 
 def runtime():
     # sockets have short names, so not in a deep temporary folder
-    return os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 
 
 def send(sock, what):
@@ -916,35 +954,49 @@ def find(name, found=None):
 
 def start(about):
     """A new desktop: the connection to its keeper."""
-    for name in ("sway", "dbus-run-session"):
-        if not shutil.which(name):
+    for name in ("sway", "dbus-daemon"):
+        if not which(name):
             sys.exit("qwen-hands hidden desktop: %s is not installed" % name)
     if not os.access(SEAT, os.X_OK):
         sys.exit("qwen-hands hidden desktop: run hidden/build.sh first")
-    folder = tempfile.mkdtemp(prefix=PREFIX, dir=runtime())
-    env = {k: v for k, v in os.environ.items() if k not in OUTSIDE}
-    env["XDG_RUNTIME_DIR"] = folder
-    with open(os.path.join(folder, "about"), "w", encoding="utf-8") as f:
-        json.dump(about, f)
-    log = os.path.join(folder, "log")
-    with open(log, "ab") as out:  # in a session of its own: Ctrl+C is not for it
-        keeper = subprocess.Popen(
-            ["dbus-run-session", "--", sys.executable,
-             os.path.abspath(__file__), "--keep"], env=env, cwd="/",
-            stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-            start_new_session=True)
-    while keeper.poll() is None:
-        sock = os.path.exists(os.path.join(folder, "desk")) and connect(folder)
-        if sock:
-            return sock
-        time.sleep(0.01)
+    folder = os.path.join(runtime(), PREFIX + os.urandom(6).hex())
+    os.mkdir(folder, 0o700)
+    ours, its = socket.socketpair()
+    child = os.fork()
+    if not child:
+        try:
+            ours.close()
+            keep(folder, about, its)
+        finally:
+            os._exit(1)
+    its.close()
+    os.waitpid(child, 0)
+    return ours
+
+
+def keep(folder, about, guest):
+    """The keeper, in the new process: nothing of the old one stays, and it is
+    nobody's child: whoever ends with all its children does not take it along,
+    and Ctrl+C is not for it."""
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    os.chdir("/")
+    out = os.open(os.path.join(folder, "log"),
+                  os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    for fd, to in ((os.open(os.devnull, os.O_RDONLY), 0), (out, 1), (out, 2)):
+        os.dup2(fd, to)
+    os.closerange(3, guest.fileno())
+    os.closerange(guest.fileno() + 1, 1 << 20)
+    for name in OUTSIDE:
+        os.environ.pop(name, None)
+    os.environ["XDG_RUNTIME_DIR"] = folder
     try:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            why = f.read()[-2000:]
-    except OSError:
-        why = "see above"
-    remove(folder)
-    sys.exit("the hidden desktop did not start: %s" % why)
+        Keeper(folder, about).run(guest)
+    except Exception:
+        sys.excepthook(*sys.exc_info())
+        os._exit(1)
+    os._exit(0)
 
 
 def enter(argv):
@@ -959,8 +1011,9 @@ def enter(argv):
             "outside": about["outside"], "view": about["view"]})
     except OSError:
         answer = None
-    if not answer:
-        sys.exit("the hidden desktop has ended")
+    if not answer or answer.get("error"):
+        sys.exit("the hidden desktop did not start: %s" %
+                 (answer or {}).get("error", "it has ended"))
     env = {k: v for k, v in os.environ.items() if k not in OUTSIDE}
     env.setdefault("QWEN_HANDS_SPEED", "instant")
     env.update(answer["env"])
@@ -997,7 +1050,7 @@ def cli_open(argv):
             sys.exit("open: unknown option %s" % option)
     if not argv:
         sys.exit("open: which program?")
-    if not shutil.which(argv[0]):
+    if not which(argv[0]):
         sys.exit("open: there is no program %s" % argv[0])
     there = about["name"] and find(about["name"])
     if not about["name"]:
@@ -1074,8 +1127,6 @@ COMMANDS = {"open": cli_open, "list": cli_list, "show": cli_show,
 
 
 def main(argv):
-    if argv[:1] == ["--keep"]:
-        return Keeper().run()
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__)
         return 0

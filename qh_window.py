@@ -151,19 +151,22 @@ class Ipc:
     def close(self):
         self.sock.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
 
 class Sway(Place):
     def __init__(self, path, name):
         self.path, self.name = path, name
 
     def before(self):
-        ipc = Ipc(self.path)
-        try:  # sway keeps each rule once, however often it hears it
+        with Ipc(self.path) as ipc:  # sway keeps a rule only once
             ipc.do('no_focus [app_id="^%s$"]' % APP_ID)
             ipc.do('for_window [app_id="^%s$"] move container to workspace '
                    '"%s"' % (APP_ID, self.name.replace('"', "")))
-        finally:
-            ipc.close()
 
 
 class Niri(Place):
@@ -173,7 +176,7 @@ class Niri(Place):
     def __init__(self, path, name, folder, size=(16, 10)):
         self.path, self.name, self.size = path, name, size
         self.mark = os.path.join(folder, "qwen-hands-workspace")
-        self.space = self.events = None
+        self.space = self.events = self.had_focus = None
 
     def _open(self, what, timeout):
         s = socket.socket(socket.AF_UNIX)
@@ -218,12 +221,14 @@ class Niri(Place):
             with open(self.mark, "w", encoding="utf-8") as f:
                 f.write("%d" % ours["id"])  # it is ours to take away again
         self.space = ours["id"]
+        self.had_focus = self.ask("FocusedWindow")["FocusedWindow"]
         self.events = self._open("EventStream", 15)
 
     def opened(self, pid):
         """A new window has the focus until it is moved away, which is at
-        once: niri hands the focus back to the window that had it. Then it
-        gets as wide as its picture is at the height of the row."""
+        once: niri hands the focus back to the window that had it; when the
+        user is on that row already, we do. Then it gets as wide as its
+        picture is at the height of the row."""
         if self.events is None:
             return
         with self.events, self.events.makefile() as f:
@@ -233,6 +238,8 @@ class Niri(Place):
         if win["workspace_id"] != self.space:
             self.do("MoveWindowToWorkspace", window_id=win["id"],
                     reference={"Id": self.space}, focus=False)
+        elif win["is_focused"] and self.had_focus:
+            self.do("FocusWindow", id=self.had_focus["id"])
         if not self.size:
             return
         output = next(w["output"] for w in self.spaces()
@@ -249,11 +256,13 @@ class Niri(Place):
                 space = int(f.read())
         except (OSError, ValueError):
             return  # it was there before: the user's own
-        if any(w.get("workspace_id") == space
-               for w in self.ask("Windows")["Windows"]):
-            return
+        ours = self._ours()
+        if ours and ours["id"] == space:  # not one of a niri before this one
+            if any(w["workspace_id"] == space
+                   for w in self.ask("Windows")["Windows"]):
+                return
+            self.do("UnsetWorkspaceName", reference={"Id": space})
         os.unlink(self.mark)
-        self.do("UnsetWorkspaceName", reference={"Id": space})
 
 
 def place(outside, name, size):
@@ -407,6 +416,8 @@ class Link:
 
     def hear(self, line):
         what = json.loads(line or "{}")
+        if what.get("x"):  # sway was not ready when this server started
+            os.environ["DISPLAY"] = what["x"]
         if "size" in what:  # of the screen in here: read it anew
             self.ctx["screen"].checked = 0.0
         if what.get("mouse") == "user":
