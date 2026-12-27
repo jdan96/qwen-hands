@@ -56,8 +56,10 @@ class Case(test_pause.Case):
         return result
 
     def answer(self, seconds=5.0):
-        until(lambda: self.sent, seconds)
-        (message,) = self.sent
+        def messages():  # not where the pointer went
+            return [m for m in self.sent if isinstance(m, dict)]
+        until(messages, seconds)
+        (message,) = messages()
         self.assertEqual(message["id"], 7)
         return message["result"]["content"][0]["text"], \
             bool(message["result"].get("isError"))
@@ -114,6 +116,52 @@ class AskTests(Case):
         with mock.patch.object(qh_talk, "another_acts", lambda turn: True):
             time.sleep(0.6)
             self.assertFalse(self.view["hide"])
+
+    def test_the_hands_wait_while_they_write_in_another_ais_card(self):
+        """What the hands type now would land in that card."""
+        with open(self.talk.writer, "w") as f:
+            f.write("%d %s" % (os.getppid(), qh_talk.born(os.getppid())))
+        done = []
+        t = threading.Thread(target=lambda: done.append(self.step(
+            name="type_text", args={"text": "for a window"})))
+        t.start()
+        self.assertTrue(until(lambda: self.mode() == "paused"))
+        self.tap(30, 31)  # that is for the card, not for a window
+        time.sleep(0.5)
+        self.assertEqual(done, [])
+        os.unlink(self.talk.writer)
+        t.join(5)
+        self.assertEqual(done[0]["content"][0]["text"], "done.")
+
+    def test_the_ai_goes_on_while_they_write_the_answer(self):
+        """The line is not taken from them; the step waits until it is sent."""
+        self.ask()
+        self.heard({"typing": True})
+        self.talk.acts("click")
+        self.assertIsNotNone(self.view["card"])
+        done = []
+        t = threading.Thread(target=lambda: done.append(self.step()))
+        t.start()
+        time.sleep(0.5)
+        self.assertEqual(done, [])
+        self.user(text="the blue one")
+        self.assertIn("“the blue one”", self.answer()[0])
+        t.join(5)
+        self.assertEqual(done[0]["content"][0]["text"], "done.")
+        self.ask("Another one?")
+        self.heard({"typing": True})
+        self.talk.acts("click")
+        self.heard({"typing": False})  # they did not finish it
+        self.assertIsNone(self.view["card"])
+
+    def test_a_bubble_that_ends_has_no_keyboard(self):
+        self.ask()
+        self.heard({"typing": True})
+        self.assertEqual(qh_talk.holder(self.talk.writer), os.getpid())
+        proc = types.SimpleNamespace(stderr=open(os.devnull, "rb"))
+        qh_talk.listen(proc, self.heard, print)
+        self.assertFalse(self.talk.typing)
+        self.assertIsNone(qh_talk.holder(self.talk.writer))
 
     def test_nothing_that_cannot_be_asked(self):
         for args in ({}, {"question": " "}, {"question": "A?", "choices": "B"},
@@ -492,19 +540,27 @@ class SmallThingsTests(unittest.TestCase):
     def test_only_the_newest_card_of_several_servers_is_seen(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         path = os.path.join(folder, "qwen-hands-top")
-        self.assertTrue(qh_talk.on_top(folder, True))
+        self.assertIsNone(qh_talk.holder(path))
+        qh_talk.hold(path, True)
+        self.assertEqual(qh_talk.holder(path), os.getpid())
         other = subprocess.Popen([sys.executable, "-c",
                                   "import time; time.sleep(60)"])
         self.addCleanup(other.kill)
         with open(path, "w") as f:
-            f.write("%d" % other.pid)
-        self.assertFalse(qh_talk.on_top(folder))
-        qh_talk.on_top(folder, False)  # ours goes, theirs stays the newest
+            f.write("%d %s" % (other.pid, qh_talk.born(other.pid)))
+        self.assertEqual(qh_talk.holder(path), other.pid)
+        qh_talk.hold(path, False)  # ours goes, theirs stays the newest
         self.assertTrue(os.path.exists(path))
+        with open(path, "w") as f:
+            f.write("%d 1" % other.pid)  # another process with that number
+        self.assertIsNone(qh_talk.holder(path))
+        with open(path, "w") as f:
+            f.write("%d %s" % (other.pid, qh_talk.born(other.pid)))
         other.kill()
         other.wait()
-        self.assertTrue(qh_talk.on_top(folder))  # that server has ended
-        qh_talk.on_top(folder, False)
+        self.assertIsNone(qh_talk.holder(path))  # that server has ended
+        qh_talk.hold(path, True)
+        qh_talk.hold(path, False)
         self.assertEqual(os.listdir(folder), [])
 
     def test_the_card_of_a_dead_server_makes_room(self):

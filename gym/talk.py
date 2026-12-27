@@ -420,6 +420,28 @@ the_hands_do_not_answer_themselves.hands = {"env": {"LAB_PATIENCE": "4"}}
 
 
 @case
+def it_goes_on_while_they_write_the_answer(s):
+    """Not under their fingers: the step waits until the line is sent."""
+    ask(s)
+    s.user.twice("ctrl")
+    time.sleep(0.15)
+    s.user.type("the blue", 0.03)
+    number = s.hands.start("click", text="Save")
+    time.sleep(2.5)
+    assert number not in s.hands.answers, "it did not wait"
+    same(s.a.holds()["saved"], 0, "saved")
+    s.user.type(" one", 0.03)
+    s.user.key("enter")
+    same(s.told(4)[0], "The user answered in their own words: “the blue "
+         "one”.", "answer")
+    said, wrong, _ = s.hands.told(number, 5)
+    assert not wrong, said
+    same(s.a.holds()["saved"], 1, "saved")
+    for w in (s.a, s.b):
+        same([e for e in w.events("key") if e["text"]], [], w.title)
+
+
+@case
 def two_ais_at_once(s):
     """Another server asks as well: only the newer card is seen, the older one
     comes back after it. While the other one acts, neither is in its way."""
@@ -454,6 +476,41 @@ def two_ais_at_once(s):
 
 
 two_ais_at_once.hands = {"env": {"LAB_PATIENCE": "3"}}
+
+
+@case
+def another_ai_acts_while_they_write(s):
+    """The line does not vanish under their fingers, and what that one types
+    does not get into it."""
+    s.hands.call("click", text="Next")
+    s.hands.call("click", text="Back")
+    ask(s)
+    s.user.twice("ctrl")
+    time.sleep(0.15)
+    s.user.type("the blue", 0.03)
+    time.sleep(1.5)  # its turn with the mouse ends 1 s after its last step
+    folder = s.folder + "/other"
+    os.makedirs(folder)
+    other = lab.Hands(folder)
+    try:
+        number = other.start("type_text", field="Name", text="for a window")
+        time.sleep(2.5)  # longer than the hands wait for a mouse at rest
+        lab.shot(s.folder + "/both.png")
+        assert number not in other.answers, "it did not wait"
+        s.user.type(" one", 0.03)
+        s.user.key("enter")
+        same(s.told(4)[0], "The user answered in their own words: “the blue "
+             "one”.", "answer")
+        said, wrong, _ = other.told(number, 5)
+        assert not wrong, said
+        same(s.a.holds()["name"], "for a window", "the field")
+        same(s.b.events("key"), [], "the other window's keys")
+    finally:
+        other.close()
+
+
+another_ai_acts_while_they_write.hands = {
+    "env": {"QWEN_HANDS_CUE_IDLE": "1"}}
 
 
 # -- the user tells the AI something ---------------------------------------------

@@ -322,7 +322,7 @@ class Pauser:
         self.ctrl = code in CTRL and len(self.held) == 1
         shortcut = SUPER & self.held.keys() or \
             code in SWITCH and ALT & self.held.keys()
-        typing = self.talk and self.talk.typing
+        typing = self.talk and (self.talk.typing or self.talk.others())
         if typing and shortcut:
             self.talk.elsewhere()
         if not self.on():
@@ -783,6 +783,8 @@ class Pauser:
     def ready(self, name, args, typed=0):
         """None when this step may go out now, else the answer for the AI."""
         while True:
+            if self.talk and self.talk.holds() and not self.paused:
+                self._sign("moved", self.clock())  # they write in a card
             if self.talk and self.talk.unread and name not in LOOKING:
                 # it made this call before it could know that
                 return self._answer("paused", self.talk.read())

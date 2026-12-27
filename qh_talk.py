@@ -206,12 +206,15 @@ class Talk:
         self.asking = None        # the number of the call that waits for...
         self.got = None           # ...the answer: (chosen, words)
         self.closing = None       # a card is on its way out, since
+        self.late = False         # it goes when they have written their line
         self.unread = []          # what the user wrote, for the AI
         self.acted = False        # the hands, since the user's last request
         self.last_words = None    # the AI's, when they are short: they stand
                                   # in the banner
         self.way = None           # into a chat whose turn is over
         self.hidden = False       # while another AI has the mouse
+        self.top, self.writer = (os.path.join(q.private_tmp(), name) for name
+                                 in ("qwen-hands-top", "qwen-hands-writer"))
         pauser.talk, pauser.twice = self, self.twice
         self.popup.heard = self.heard
 
@@ -226,7 +229,7 @@ class Talk:
         self.count += 1
         self.card = dict(more, id=self.count, kind=kind, text=text)
         self.popup._change(card=self.card)
-        on_top(self.q.private_tmp(), True)
+        hold(self.top, True)
         if kind != "tell":
             threading.Thread(target=self._give_way, args=(self.count,),
                              daemon=True).start()
@@ -236,8 +239,15 @@ class Talk:
         if self.card:
             self.card, self.closing = None, self.pauser.clock()
             self.popup._change(card=None)
-            on_top(self.q.private_tmp(), False)
-        self.typing = False
+            hold(self.top, False)
+        self.late = False
+        self._types(False)
+
+    def _types(self, wanted):
+        """The card has the keyboard, or no longer."""
+        if self.typing != wanted:
+            self.typing = wanted
+            hold(self.writer, wanted)
 
     def clear(self):
         """Before the hands do something: a card that was just taken away is
@@ -267,7 +277,13 @@ class Talk:
 
     def holds(self):
         """The hands wait for what the user is writing."""
-        return bool(self.card) and self.card["kind"] == "tell"
+        return bool(self.card) and self.card["kind"] == "tell" or \
+            self.typing or self.others()
+
+    def others(self):
+        """Is the user writing in another AI's card? What the hands type
+        would land there."""
+        return holder(self.writer) not in (None, os.getpid())
 
     @locked
     def heard(self, what):
@@ -278,7 +294,9 @@ class Talk:
             if not what["tall"]:
                 self.closing = None
         elif "typing" in what:
-            self.typing = bool(what["typing"]) and bool(self.card)
+            self._types(bool(what["typing"]) and bool(self.card))
+            if self.late and not self.typing:
+                self._close()
         elif what.get("pressed"):
             self.pauser.on_bubble()
         elif what.get("go"):
@@ -470,7 +488,10 @@ class Talk:
         self.acted, self.last_words = True, None
         if self.card and (self.card["kind"] == "answer" or
                           self.card["kind"] == "ask" and name != "ask"):
-            self._close()
+            if self.typing:
+                self.late = True
+            else:
+                self._close()
         self.hidden = False
         self.popup._change(alone=False, hide=False, reply=False)
         self._shut_way()
@@ -539,9 +560,12 @@ class Talk:
             with self.come:
                 if not self.card or self.card["id"] != number:
                     return
+                newest = holder(self.top)
+                if newest is None:
+                    hold(self.top, True)  # it is this one again
                 other = not self.typing and (
-                    another_acts(self.q._turn) or
-                    not on_top(self.q.private_tmp()))
+                    newest not in (None, os.getpid()) or
+                    another_acts(self.q._turn))
                 if other != self.hidden:
                     self.hidden = other
                     self.popup._change(hide=other)
@@ -667,6 +691,7 @@ def listen(proc, heard, log):
                     heard(json.loads(line[3:]))
                 except Exception as e:
                     log("bubble: %r" % e)
+    heard({"typing": False})  # it has ended
 
 
 def outlives(popup):
@@ -720,30 +745,37 @@ def read_s(text):
     return min(12.0, READ_S[0] + READ_S[1] * len(text))
 
 
-def on_top(folder, wanted=None):
-    """Of the cards of several servers only the newest is seen: its server's
-    number is in this file. True: this one is the newest now; False: it has
-    gone; None: is it this one? (It is, when the other has gone.)"""
-    path = os.path.join(folder, "qwen-hands-top")
+# Several servers may run at once. A file with a server's number in it says
+# which one has the newest card, and in whose card the user is writing.
+
+def born(pid):
+    """When this process began: its number may be another one's later."""
+    with open("/proc/%d/stat" % pid) as f:
+        return f.read().rpartition(")")[2].split()[19]
+
+
+def holder(path):
+    """The number of the server that this file names, while it still runs."""
     try:
         with open(path) as f:
-            newest = int(f.read())
-        if newest != os.getpid():
-            os.kill(newest, 0)
-    except (OSError, ValueError):
-        newest = None
+            pid, since = f.read().split()
+        return int(pid) if born(int(pid)) == since else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def hold(path, wanted):
+    """This server's number goes into the file, or out of it again."""
+    me = os.getpid()
     try:
-        if wanted is False:
-            if newest == os.getpid():
-                os.unlink(path)
-        elif wanted or newest is None:
-            with open(path + ".%d" % os.getpid(), "w") as f:
-                f.write("%d" % os.getpid())
+        if wanted:
+            with open("%s.%d" % (path, me), "w") as f:
+                f.write("%d %s" % (me, born(me)))
             os.replace(f.name, path)
-            newest = os.getpid()
+        elif holder(path) == me:
+            os.unlink(path)
     except OSError:
-        return True
-    return newest == os.getpid()
+        pass  # then there is only one
 
 
 def another_acts(turn):
