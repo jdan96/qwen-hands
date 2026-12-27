@@ -39,6 +39,7 @@ CHOICES = 8            # more would not fit
 SHORT = 105            # characters that the banner holds, in two lines
 READ_S = 1.6, 0.05     # to read a text: at first, and for each character
 FOR_US_S = 0.12        # a click comes from the mouse and from the bubble
+GONE_S = 0.4           # longest wait for a card to leave the screen
 WAKE_S = 1.5           # so long qh_reply.py looks for the server
 
 
@@ -64,10 +65,11 @@ def answer(ctx, text):
         ctx["talk"].answer(plain(text))
 
 
-def acts(ctx):
-    """The hands begin to do something: an older answer goes."""
+def acts(ctx, name):
+    """The hands begin to do something: what stood on the screen goes. They
+    could click on it."""
     if ctx.get("talk"):
-        ctx["talk"].acts()
+        ctx["talk"].acts(name)
 
 
 def stay(ctx, seconds):
@@ -136,10 +138,21 @@ def arrived(ctx, msg):
     return True
 
 
-def requested(ctx):
-    """The user has written in the chat: what stood on the screen is old."""
-    if ctx.get("talk"):
+def requested(ctx, prompt):
+    """The user has written in the chat: what stood on the screen is old.
+    (Claude Code calls it a request too when a call in the background ends.)"""
+    if ctx.get("talk") and not str(prompt or "").lstrip().startswith(
+            "<task-notification"):
         ctx["talk"].requested()
+
+
+def cancelled(ctx, number):
+    """The AI app does not want the answer to this call any more."""
+    talk = ctx.get("talk")
+    if talk and number is not None and talk.asking == number:
+        with talk.come:
+            talk.asking = None
+            talk._close()
 
 
 def _error(text):
@@ -165,8 +178,9 @@ class Talk:
         self.card = None          # what stands there: {id, kind, text, ...}
         self.count = self.keys = 0
         self.typing = False       # the card has the keyboard
-        self.asking = False       # a call waits for the answer...
-        self.got = None           # ...which is this: (chosen, words)
+        self.asking = None        # the number of the call that waits for...
+        self.got = None           # ...the answer: (chosen, words)
+        self.closing = None       # a card is on its way out, since
         self.unread = []          # what the user wrote, for the AI
         self.acted = False        # the hands, since the user's last request
         self.last_words = None    # the AI's, when they are short
@@ -190,10 +204,26 @@ class Talk:
     def _close(self):
         """The card goes, and the keyboard is the window's again."""
         if self.card:
-            self.card = None
-            self.popup.tall = 0
+            self.card, self.closing = None, self.pauser.clock()
             self.popup._change(card=None)
         self.typing = False
+
+    def clear(self):
+        """Before the hands do something: a card that was just taken away is
+        still there for a moment, and they could click on it."""
+        while self.closing is not None and \
+                self.pauser.clock() - self.closing < GONE_S and \
+                self.popup.proc is not None:
+            time.sleep(0.002)
+        self.closing = None
+
+    def _on_again(self):
+        """The AI reads now what the user wrote, and goes on."""
+        self.q._cue.update(over=False, last=time.monotonic())
+        self.popup._change(alone=False, hide=False)
+        self.q.cue(self.ctx, "busy")
+        if not self.q._cue["running"]:
+            self.popup.set_mode("waiting")
 
     def _keyboard(self, wanted):
         self.keys = (abs(self.keys) + 1) * (1 if wanted else -1)
@@ -207,8 +237,10 @@ class Talk:
     def heard(self, what):
         """The user did something in the bubble (bubble.qml says what)."""
         if "tall" in what:
-            if self.card:
+            if self.card or not what["tall"]:
                 self.popup.tall = what["tall"]
+            if not what["tall"]:
+                self.closing = None
         elif "typing" in what:
             self.typing = bool(what["typing"]) and bool(self.card)
         elif what.get("pressed"):
@@ -233,13 +265,14 @@ class Talk:
                 what["text"]
         else:
             return
-        if self.asking:
+        if self.asking is not None:
             self.got = got
         else:  # that call had to come back before the answer did
             self._write("To your question “%s”: %s" % (self.card["text"],
                                                        got[1]))
         self._close()
         self.pauser.go()
+        self._on_again()
 
     def _tell(self, what):
         if what.get("text"):
@@ -250,18 +283,23 @@ class Talk:
             self.pauser.go()  # as planned
 
     def _answer(self, what):
-        if what.get("text"):
-            self._write("The user replied on the screen: “%s”." % what["text"])
+        sent = what.get("text") and self._write(
+            "The user replied on the screen: “%s”." % what["text"])
         self._shut_way()
         self._close()
-        self.popup.show(False)
+        if sent:
+            self._on_again()
+        else:
+            self.popup.show(False)
 
     def _write(self, words):
-        """To the AI: at once when its turn is over and there is a way, else
-        with its next result."""
+        """To the AI: at once when its turn is over and there is a way (then
+        it is True), else with its next result."""
         way, self.way = self.way, None
-        if not (way and way.send(words)):
-            self.unread.append(words)
+        if way and way.send(words):
+            return True
+        self.unread.append(words)
+        return False
 
     @locked
     def read(self):
@@ -296,23 +334,45 @@ class Talk:
     # -- a question -------------------------------------------------------------
 
     def ask(self, question, choices, wait):
-        q, ctx, pauser = self.q, self.ctx, self.pauser
+        """The answer, for a step of a plan. For a call of its own None: the
+        answer is sent when it comes, and other calls go on meanwhile."""
+        ctx = self.ctx
+        alone = ctx.get("_call") == "ask"
         with self.come:
-            card = self.card or {}
             if self.unread:  # they said something before they saw this one
                 return self._not_yet(self.read(), "asked")
+            card = self.card or {}
             if (card.get("kind"), card.get("text"), card.get("choices")) != (
                     "ask", question, choices):
                 self._show("ask", question, choices=choices, wait=wait)
-                chime(q.private_tmp())
-            self.asking, self.got = True, None
-            start = tell = pauser.clock()
-            end = max(ctx.get("_call_at", start) + pauser.patience(),
-                      start + qh_pause.LEAST_WAIT_S)
+                chime(self.q.private_tmp())
+            self.asking, self.got = ctx.get("current") or -1, None
+            self.come.notify_all()  # an older call that waits ends now
+            call = self.asking, ctx.get("_token"), ctx.get(
+                "_call_at", self.pauser.clock())
+        if not alone:
+            return self._wait(*call)
+
+        def later():
+            result = self._wait(*call, more=False)
+            if result:
+                ctx["send"]({"jsonrpc": "2.0", "id": call[0],
+                             "result": self.q.say_why(ctx, result)})
+        threading.Thread(target=later, daemon=True).start()
+        return None
+
+    def _wait(self, number, token, since, more=True):
+        """`more`: does another call end this one?"""
+        q, ctx, pauser = self.q, self.ctx, self.pauser
+        start = tell = pauser.clock()
+        end = max(since + pauser.patience(), start + qh_pause.LEAST_WAIT_S)
+        with self.come:
             pauser.waits(1)
             try:
-                while self.got is None:
+                while self.got is None or self.asking != number:
                     now = pauser.clock()
+                    if self.asking is None:
+                        return None  # nobody wants to know any more
                     if ctx.get("stopped"):
                         self._close()
                         return q.err_result(q.STOP_MESSAGE)
@@ -320,25 +380,30 @@ class Talk:
                         pauser.wrote = False
                         self._close()
                         return self._not_yet(qh_pause.IN_THE_CHAT, "asked")
+                    if self.asking != number or not self.card:
+                        return self._not_yet("You went on without the answer, "
+                                             "so the question was taken away.",
+                                             "asked")
                     if self.popup.proc is None or \
                             self.popup.proc.poll() is not None:
                         self._close()
                         return _error("the question cannot be shown any more:"
                                       " ask in the chat.")
-                    if pauser.more or now >= end:
+                    if more and pauser.more or now >= end:
                         return self._not_yet(
-                            "NO ANSWER YET. The question stays on the screen, "
-                            "and the answer comes with the result of your next"
-                            " call. The same ask() again goes on waiting; or "
-                            "end your turn and say what you are waiting for.",
-                            "asked")
+                            "NO ANSWER YET. The question stays on the screen "
+                            "until you act again. The same ask() again goes on"
+                            " waiting; or end your turn and say what you are "
+                            "waiting for: the answer comes to you.", "asked")
                     if now > tell:
                         tell = now + 10
-                        qh_pause.progress(ctx, "waiting for the user's answer")
+                        qh_pause.progress(ctx, "waiting for the user's answer",
+                                          (token, since))
                     self.come.wait(0.05)
                 pick, words = self.got
             finally:
-                self.asking, self.got = False, None
+                if self.asking == number:
+                    self.asking = self.got = None
                 pauser.waits(-1, start)
         if pick == 0:
             return {"content": [{"type": "text", "text": words}]}
@@ -353,9 +418,10 @@ class Talk:
     # -- the AI's last words ----------------------------------------------------
 
     @locked
-    def acts(self):
+    def acts(self, name):
         self.acted, self.last_words = True, None
-        if self.card and self.card["kind"] == "answer":
+        if self.card and (self.card["kind"] == "answer" or
+                          self.card["kind"] == "ask" and name != "ask"):
             self._close()
         self.hidden = False
         self.popup._change(alone=False, hide=False)
@@ -364,6 +430,7 @@ class Talk:
     @locked
     def requested(self):
         self.acted = False
+        self.pauser.wrote = self.asking is not None
         self._shut_way()
         if self.card:
             answered = self.card["kind"] == "answer"
@@ -402,7 +469,7 @@ class Talk:
             n, "s"[:n > 1], qh_pause.span(self.q._cue["last"] - since))
 
     def stay(self, seconds):
-        if self.card and self.card["kind"] == "answer":
+        if self.card:
             return None
         words, self.last_words = self.last_words, None
         return max(seconds, read_s(words)) if words else seconds
@@ -425,15 +492,17 @@ class Talk:
         has not read makes it go on."""
         if self.unread and event == "stop":
             return {"decision": "block", "reason": self.read()}
+        if event == "stop" and (self.q._cue["running"] or
+                                self.asking is not None):
+            return None  # a call goes on in the background and will wake it
         acted, self.acted = self.acted, False
         self.q._cue["over"] = True
-        if self.card and self.card["kind"] == "ask" and event == "interrupt":
+        if event == "interrupt":
             self._close()
         if event == "interrupt" or not acted:
             return None
         text = plain(args.get("text"))
-        if text and not self.last_words and not (
-                self.card and self.card["kind"] == "answer"):
+        if text and not self.last_words and not self.card:
             self.answer(text)
         if args.get("session") and self.card:
             self._shut_way()

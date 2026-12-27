@@ -194,14 +194,15 @@ def called(ctx, name, params):
         ctx.pop(key, None)
 
 
-def progress(ctx, text):
-    """A sign of life during a long call, for an app that asked for it."""
-    if ctx.get("_token") is None or not ctx.get("send"):
+def progress(ctx, text, call=None):
+    """A sign of life during a long call, for an app that asked for it.
+    `call`: (its token, when it began)."""
+    token, since = call or (ctx.get("_token"), ctx.get("_call_at"))
+    if token is None or not ctx.get("send"):
         return
     ctx["send"]({"jsonrpc": "2.0", "method": "notifications/progress",
-                 "params": {"progressToken": ctx["_token"], "message": text,
-                            "progress": round(time.monotonic() -
-                                              ctx["_call_at"], 1)}})
+                 "params": {"progressToken": token, "message": text,
+                            "progress": round(time.monotonic() - since, 1)}})
 
 
 # --------------------------------------------------------------------------
@@ -263,7 +264,8 @@ class Pauser:
         the mouse means nothing here."""
         return not self.ctx.get("stopped") and not self.q._popup.missing and \
             (self.paused or self.q._cue["running"] > 0 or
-             self.q._cue["state"] == "busy")
+             self.q._cue["state"] == "busy" or
+             bool(self.talk) and self.talk.asking is not None)
 
     def _old_rules(self):
         """StopLatch's: after a stop (Enter lets the AI go on), and where the
@@ -547,6 +549,8 @@ class Pauser:
             time.sleep(0.002)
         if self.paused and not self.ctx.get("stopped"):
             raise self.q.Paused("the user has the mouse")
+        if self.talk and self.talk.closing is not None:
+            self.talk.clear()
 
     def unchanged(self, count):
         if (self.count != count or self.paused) and \

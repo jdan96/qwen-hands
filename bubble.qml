@@ -132,7 +132,7 @@ QtObject {
         LayerShell.Window.keyboardInteractivity: app.typing ? LayerShell.Window.KeyboardInteractivityExclusive : LayerShell.Window.KeyboardInteractivityNone
         LayerShell.Window.exclusionZone: -1
         onHeightChanged: if (app.open) app.tell({tall: height})
-        onVisibleChanged: if (visible) app.tell({tall: height})
+        onVisibleChanged: if (visible) app.tell({tall: height}); else off.restart()
         onActiveChanged: app.tell({typing: active && app.typing})
         Card {
             id: card
@@ -148,6 +148,7 @@ QtObject {
             PointHandler { acceptedButtons: Qt.AllButtons; onActiveChanged: if (active) app.tell({pressed: true}) }
         }
     }
+    property Timer off: Timer { interval: 20; onTriggered: app.tell({tall: 0}) }   // nothing takes a click there now
     property Window whole: Window {
         visible: app.show
         color: "transparent"

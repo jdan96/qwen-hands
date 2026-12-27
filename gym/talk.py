@@ -278,20 +278,97 @@ the_same_question_goes_on_waiting.hands = {"env": {"LAB_PATIENCE": "4"}}
 @case
 def another_call_meanwhile(s):
     """Claude Code goes on after two minutes: a look must not wait behind the
-    question."""
+    question, nor end it."""
     ask(s)
     start = time.monotonic()
-    look = s.hands.start("look")
-    said, _, _ = s.told(3)
-    assert "NO ANSWER YET" in said, said
-    said, wrong, pictures = s.hands.told(look, 5)
+    said, wrong, pictures = s.hands.call("look")
     same((wrong, pictures), (False, 1), "the look")
     took = time.monotonic() - start
+    s.hands.call("hook", event="request",
+                 prompt="<task-notification>\n<task-id>x</task-id>")
+    assert s.number not in s.hands.answers, "it did not wait"
     s.user.click(*row(1))
-    time.sleep(0.3)
-    said, _, _ = s.hands.call("windows")
-    assert "“The later one”" in said, said
+    same(s.told(3)[0], "The user chose: “The later one”.", "answer")
     return "the look took %.2f s" % took
+
+
+@case
+def it_goes_on_without_the_answer(s):
+    ask(s)
+    said, wrong, _ = s.hands.call("click", text="Save")
+    assert not wrong, said
+    said, wrong, _ = s.told(3)
+    assert wrong and "went on without" in said, said
+    same(s.a.holds()["saved"], 1, "saved")
+
+
+@case
+def they_write_in_the_chat_instead(s):
+    ask(s)
+    s.hands.call("hook", event="request", prompt="blue, please")
+    said, wrong, _ = s.told(3)
+    assert wrong and "written to you in the chat" in said, said
+
+
+@case
+def the_app_gives_up_on_the_question(s):
+    ask(s)
+    s.hands.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                  "params": {"requestId": s.number}})
+    lab.until(lambda: s.heard("tall")[-1] == 0, 2)
+    same(s.heard("tall")[-1], 0, "the card")
+    assert s.number not in s.hands.answers, "an answer nobody wants"
+    said, wrong, _ = s.hands.call("click", text="Save")
+    assert not wrong, said
+
+
+@case
+def the_turn_ends_before_the_answer(s):
+    """The question stays, and the answer wakes the chat."""
+    ask(s)
+    s.told(8)
+    p = waiter()
+    end(s, "I have asked you on the screen.")
+    time.sleep(1.5)
+    lab.shot(s.folder + "/still.png")
+    s.user.click(*row(2))
+    same(p.wait(3), 2, "exit code")
+    same(p.stderr.read(), "To your question “Which invoice?”: The user chose: "
+         "“The first one”.", "what the AI is told")
+    time.sleep(0.4)
+    lab.shot(s.folder + "/thinks.png")
+
+
+the_turn_ends_before_the_answer.hands = {"env": {"LAB_PATIENCE": "4"}}
+
+
+@case
+def the_turn_ends_while_the_call_waits(s):
+    """As Claude Code does after two minutes: its closing words must not
+    replace the question."""
+    ask(s)
+    end(s, "I have asked you on the screen, and will go on when you answer.")
+    time.sleep(1.5)
+    assert 0 not in s.heard("tall"), "the question has gone"
+    assert s.number not in s.hands.answers, "it did not wait"
+    s.user.click(*row(2))
+    same(s.told(3)[0], "The user chose: “The first one”.", "answer")
+
+
+@case
+def the_hands_do_not_answer_themselves(s):
+    """They act again although the question is open: it goes first."""
+    ask(s)
+    s.told(8)
+    s.hands.call("click", points=[[v * 0.8 for v in row(2)]],
+                 look_after=False)
+    time.sleep(0.4)
+    same(s.heard("pick"), [], "picked")
+    said, _, _ = s.hands.call("windows")
+    assert "chose" not in said, said
+
+
+the_hands_do_not_answer_themselves.hands = {"env": {"LAB_PATIENCE": "4"}}
 
 
 # -- the user tells the AI something ---------------------------------------------
@@ -518,8 +595,10 @@ def a_reply_wakes_the_chat(s):
          "what the AI is told")
     same(len(s.a.events("press")), 1, "clicks")  # the hands' own
     same(s.a.holds().get("name", ""), "", "the form")
-    assert lab.until(lambda: not lab.bubbles(), 2), "it did not close"
-    return "%.0f ms after Enter" % (1000 * (time.monotonic() - start))
+    took = time.monotonic() - start
+    time.sleep(0.4)
+    lab.shot(s.folder + "/thinks.png")  # the AI does, until it acts
+    return "%.0f ms after Enter" % (1000 * took)
 
 
 @case

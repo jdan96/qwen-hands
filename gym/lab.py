@@ -23,7 +23,8 @@ import qh_hidden  # noqa: E402
 SIZE = (1600, 1000)
 KEYS = {"esc": 1, "tab": 15, "enter": 28, "ctrl": 29, "shift": 42, "alt": 56,
         " ": 57, "f4": 62, "down": 108, "volume": 115, "super": 125,
-        "-": 12, "'": 40, ",": 51, ".": 52, "/": 53}
+        "-": 12, "'": 40, ",": 51, ".": 52, "/": 53, ";": 39}
+UPPER = {"?": "/", ":": ";", "!": "1", "(": "9", ")": "0"}
 for _row, _first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl", 30),
                      ("zxcvbnm", 44)):  # an American keyboard, as in there
     KEYS.update({c: _first + i for i, c in enumerate(_row)})
@@ -222,10 +223,10 @@ class User:
 
     def type(self, text, gap=0.03):
         for c in text:
-            upper = c.isupper() or c == "?"
+            upper = c.isupper() or c in UPPER
             if upper:
                 self.key("shift", True)
-            self.key("/" if c == "?" else c.lower())
+            self.key(UPPER.get(c, c.lower()))
             if upper:
                 self.key("shift", False)
             time.sleep(gap)
@@ -372,7 +373,8 @@ def serve(repo, pipe, sent_log):
             q.StopLatch(ctx, may_allow=lambda: q.enter_is_for_ai(ctx))
 
         def read():
-            with os.fdopen(int(pipe)) as f:
+            # a number: a pipe we have; else the path of one (mkfifo)
+            with open(int(pipe) if pipe.isdigit() else pipe) as f:
                 for line in f:
                     hear(q, latch, line)
         threading.Thread(target=read, daemon=True).start()

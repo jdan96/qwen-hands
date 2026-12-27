@@ -4978,7 +4978,7 @@ def tool_hook(args, ctx):
         if say:
             answer = {"continue": False, "stopReason": say}
     elif args.get("event") == "request":
-        qh_talk.requested(ctx)
+        qh_talk.requested(ctx, args.get("prompt"))
     if args.get("event") == "request" and not ctx.get("stopped"):
         ctx.pop("_task_done", None)
         acted = _cue["last"] and time.monotonic() - _cue["last"] < HOOK_SOON_S
@@ -7214,7 +7214,7 @@ def handle(msg, ctx):
                 "goes on, tell the user." % CUE_IDLE_S)}
         try:
             if acting:
-                qh_talk.acts(ctx)
+                qh_talk.acts(ctx, name)
                 cue_action(ctx, True)
                 cue_key(ctx, name, arguments)
                 qh_talk.say(ctx, remark)
@@ -7231,6 +7231,8 @@ def handle(msg, ctx):
             if acting:
                 cue_action(ctx, False)
                 _turn.done()
+        if result is None:
+            return None  # ask() answers when the user does
         if name != "hook":
             result = qh_talk.told(ctx, result)
         write_timing(name, start, result)
@@ -7283,6 +7285,7 @@ def cancel(ctx, msg_id):
         else:
             ctx["cancel_ids"].append(msg_id)
             del ctx["cancel_ids"][:-100]  # some were answered already
+    qh_talk.cancelled(ctx, msg_id)
 
 
 def run_message(msg, ctx):
