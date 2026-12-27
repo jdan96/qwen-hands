@@ -69,6 +69,23 @@ def until(what, seconds=5.0, every=0.01):
         time.sleep(every)
 
 
+def bubbles():
+    """The process ids of the banners on this desktop."""
+    here = ("XDG_RUNTIME_DIR=" + os.environ["XDG_RUNTIME_DIR"]).encode()
+    out = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                words = f.read().split(b"\0")
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                ours = here in f.read().split(b"\0")
+        except OSError:
+            continue  # it has ended, or is somebody else's
+        if ours and any(w.endswith(b"bubble.qml") for w in words):
+            out.append(int(pid))
+    return out
+
+
 def shot(path, box=None):
     """A picture of the hidden screen, as somebody there would see it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)

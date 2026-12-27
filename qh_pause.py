@@ -259,14 +259,18 @@ class Pauser:
     # -- what the watcher tells ---------------------------------------------
 
     def on(self):
-        """Can there be a pause now? Else the rules are StopLatch's."""
+        """Is the AI at work, so that there can be a pause? Between its tasks
+        the mouse means nothing here."""
         return not self.ctx.get("stopped") and not self.q._popup.missing and \
             (self.paused or self.q._cue["running"] > 0 or
              self.q._cue["state"] == "busy")
 
     def _old_rules(self):
+        """StopLatch's: after a stop (Enter lets the AI go on), and where the
+        banner cannot be shown."""
         self.latch.device = self.device
-        return self.latch
+        return self.latch if self.q._popup.missing or \
+            self.ctx.get("stopped") else None
 
     def on_move(self, amount):
         now, amount = self.clock(), abs(amount)
@@ -278,7 +282,8 @@ class Pauser:
         if self.finger:
             self.finger[1] += amount
         if not self.on():
-            self._old_rules().on_move(amount)
+            if self._old_rules():
+                self.latch.on_move(amount)
         elif self.total > (FELT if self.paused else self.q.STOP_MOVE_COUNTS):
             self._sign("moved", now)
         elif self.total > FELT:
@@ -291,7 +296,8 @@ class Pauser:
         if typing and code is not None:
             self.talk.elsewhere()
         if not self.on():
-            self._old_rules().on_input()
+            if self._old_rules():
+                self.latch.on_input()
         elif code is None:
             self._sign("scrolled", now)
         elif code < 0x140:
@@ -313,14 +319,15 @@ class Pauser:
         if typing and shortcut:
             self.talk.elsewhere()
         if not self.on():
-            if not typing:
-                self._old_rules().on_key(name)
+            if self._old_rules() and not typing:
+                self.latch.on_key(name)
             return
         if name == "esc":
             before, self.escaped = self.escaped, now
             if before is not None and now - before <= self.q.STOP_WINDOW_S:
                 self.escaped = None
-                self._old_rules().stop("you pressed Esc twice")
+                self.latch.device = self.device
+                self.latch.stop("you pressed Esc twice")
                 if self.talk:
                     self.talk.stopped()
                 with self.come:

@@ -46,6 +46,8 @@ class Scene:
         for w in (self.a, self.b):
             if w and w.it.poll() is None:
                 w.close()
+        for pid in lab.bubbles():  # not on top of the next case's
+            os.kill(pid, 15)
 
     def plan(self, *steps, **more):
         self.number = self.hands.start("run_actions", actions=[

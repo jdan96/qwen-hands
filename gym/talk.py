@@ -386,29 +386,6 @@ def end(s, text, session="lab", wait=0.0):
     return s.hands.call("hook", event="stop", text=text, session=session)
 
 
-def gone(s):
-    """Is the bubble's process over?"""
-    return not subprocess.run(["pgrep", "-g", "0", "-f", "nothing"],
-                              capture_output=True).stdout and not bubbles(s)
-
-
-def bubbles(s):
-    out = []
-    for pid in os.listdir("/proc"):
-        if pid.isdigit():
-            try:
-                with open("/proc/%s/cmdline" % pid, "rb") as f:
-                    words = f.read().split(b"\0")
-                with open("/proc/%s/environ" % pid, "rb") as f:
-                    here = ("XDG_RUNTIME_DIR=" + os.environ[
-                        "XDG_RUNTIME_DIR"]).encode() in f.read().split(b"\0")
-            except OSError:
-                continue
-            if here and any(w.endswith(b"bubble.qml") for w in words):
-                out.append(int(pid))
-    return out
-
-
 @case
 def a_long_answer_stays(s):
     s.hands.call("click", text="Save")
@@ -417,7 +394,7 @@ def a_long_answer_stays(s):
     lab.shot(s.folder + "/answer.png")
     same(lab.focused(), "Orders", "the keyboard")
     time.sleep(5)  # longer than the banner stays after a task
-    assert bubbles(s), "it has gone"
+    assert lab.bubbles(), "it has gone"
     before = len(s.a.events("press")) + len(s.b.events("press"))
     s.user.click(MIDDLE - 400, 340)  # beside it: that is for the window
     lab.until(lambda: len(s.a.events("press")) + len(s.b.events("press"))
@@ -425,7 +402,7 @@ def a_long_answer_stays(s):
     same(len(s.a.events("press")) + len(s.b.events("press")), before + 1,
          "a click beside it")
     s.user.click(MIDDLE + 233 - 25, 28)  # x
-    assert lab.until(lambda: not bubbles(s), 2), "it did not close"
+    assert lab.until(lambda: not lab.bubbles(), 2), "it did not close"
     same(len(s.a.events("press")) + len(s.b.events("press")), before + 1,
          "the click on x")
 
@@ -438,7 +415,7 @@ def a_short_answer_stands_in_the_banner(s):
     lab.shot(s.folder + "/short.png")
     same(s.heard("tall"), [], "a card")
     start = time.monotonic()
-    assert lab.until(lambda: not bubbles(s), 12), "it did not go"
+    assert lab.until(lambda: not lab.bubbles(), 12), "it did not go"
     return "it stood there for %.1f s" % (time.monotonic() - start + 0.5)
 
 
@@ -448,7 +425,7 @@ def no_answer_when_the_hands_did_nothing(s):
     s.hands.call("windows")
     end(s, ANSWER)
     time.sleep(1.5)
-    same(bubbles(s), [], "bubbles")
+    same(lab.bubbles(), [], "bubbles")
 
 
 @case
@@ -461,7 +438,7 @@ def proven_with_a_long_sentence(s):
     up(s)
     lab.shot(s.folder + "/proven.png")
     time.sleep(4.5)
-    assert bubbles(s), "it has gone"
+    assert lab.bubbles(), "it has gone"
 
 
 @case
@@ -473,7 +450,7 @@ def the_answer_goes_when_the_hands_act_again(s):
     time.sleep(0.3)
     lab.shot(s.folder + "/again.png")
     same(s.a.holds()["saved"], 2, "saved")
-    same(len(bubbles(s)), 1, "bubbles")
+    same(len(lab.bubbles()), 1, "bubbles")
 
 
 @case
@@ -484,11 +461,11 @@ def the_server_ends_and_the_answer_stays(s):
     s.hands.it.stdin.close()
     s.hands.it.wait(5)
     time.sleep(5)
-    assert bubbles(s), "it has gone"
+    assert lab.bubbles(), "it has gone"
     lab.shot(s.folder + "/orphan.png")
     s.user.tell = lambda line: None  # nobody hears that any more
     s.user.click(MIDDLE + 233 - 25, 28)  # x
-    assert lab.until(lambda: not bubbles(s), 2), "it did not close"
+    assert lab.until(lambda: not lab.bubbles(), 2), "it did not close"
 
 
 @case
@@ -498,13 +475,13 @@ def the_next_server_takes_an_old_answer_away(s):
     up(s)
     s.hands.close()
     time.sleep(0.5)
-    old = bubbles(s)
+    old = lab.bubbles()
     assert old, "it has gone"
     s.hands = lab.Hands(s.folder)
     s.user = s.hands.user
     s.hands.call("click", text="Save")
     time.sleep(0.5)
-    now = bubbles(s)
+    now = lab.bubbles()
     assert len(now) == 1 and now != old, (old, now)
 
 
@@ -539,9 +516,25 @@ def a_reply_wakes_the_chat(s):
     same(p.wait(3), 2, "exit code")
     same(p.stderr.read(), "The user replied on the screen: “and april?”.",
          "what the AI is told")
-    untouched_but_esc(s)
-    assert lab.until(lambda: not bubbles(s), 2), "it did not close"
+    same(len(s.a.events("press")), 1, "clicks")  # the hands' own
+    same(s.a.holds().get("name", ""), "", "the form")
+    assert lab.until(lambda: not lab.bubbles(), 2), "it did not close"
     return "%.0f ms after Enter" % (1000 * (time.monotonic() - start))
+
+
+@case
+def the_mouse_after_the_end(s):
+    """The task is over: a movement stops nothing, and the next one runs."""
+    s.hands.call("click", text="Save")
+    end(s, "Saved.")
+    for i in range(6):
+        s.user.move(400 + 60 * (i % 2), 420, 0.2)
+        time.sleep(0.15)
+    s.user.key("esc")
+    s.user.key("esc")
+    said, wrong, _ = s.hands.call("click", text="Save")
+    assert not wrong, said
+    same(s.a.holds()["saved"], 2, "saved")
 
 
 @case

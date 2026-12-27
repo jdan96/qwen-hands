@@ -252,6 +252,7 @@ class Talk:
     def _answer(self, what):
         if what.get("text"):
             self._write("The user replied on the screen: “%s”." % what["text"])
+        self._shut_way()
         self._close()
         self.popup.show(False)
 
