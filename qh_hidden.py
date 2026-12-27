@@ -6,7 +6,8 @@ their own, while the user goes on with their mouse and keyboard.
 without a screen, a message bus of its own and a mouse and keyboard that exist
 only in there (hidden/qh-seat), then runs qwen_hands.py inside. All of it ends
 with the server. QWEN_HANDS_HIDDEN_SIZE=1600x1000 sets the size of the screen,
-QWEN_HANDS_HIDDEN_VIEW=1 opens a small window that shows what happens there.
+QWEN_HANDS_HIDDEN_VIEW=1 opens a small window that shows what happens there,
+QWEN_HANDS_HIDDEN_FILM=FOLDER keeps every picture.
 """
 
 import os
@@ -106,6 +107,9 @@ def inside(argv):
         if env.get("QWEN_HANDS_HIDDEN_VIEW") == "1":
             start(sys.executable, os.path.join(HERE, "qh_view.py"),
                   "--camera", os.path.join(folder, "view.jpg"))
+        if env.get("QWEN_HANDS_HIDDEN_FILM"):
+            start(sys.executable, os.path.join(HERE, "qh_view.py"),
+                  "--camera", env["QWEN_HANDS_HIDDEN_FILM"])
         return subprocess.call(argv)
     finally:
         for p in reversed(started):

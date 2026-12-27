@@ -31,6 +31,8 @@ def outcome(task, log):
 
 
 KEEP_WORDS = False  # write down what each view says (words.jsonl)
+FILM = False      # keep pictures of the whole run (simdesk.film)
+HOOKS = False     # the two settings of Claude Code (tool "hook")
 PREPARED = None   # {program: file with prepared functions} for the tool do
 
 
@@ -40,6 +42,8 @@ def one(job):
     folder = os.path.join(out, name)
     os.makedirs(folder)
     log = os.path.join(folder, "log")
+    if FILM:
+        os.mkdir(os.path.join(folder, "film"))
     app = [os.path.join(HERE, "trip.py"), log, "3"] if program(task) == "trip" else \
         [os.path.join(HERE, "office.py"), program(task), log]
     a_book = KEEP_WORDS
@@ -52,6 +56,8 @@ def one(job):
                 "--unshare-net", "--die-with-parent", "--setenv", "QH_REPO",
                 repo, "--setenv", "QWEN_HANDS_PREPARED",
                 (PREPARED or {}).get(program(task), "/nonexistent"),
+                "--setenv", "SIM_FILM",
+                os.path.join(folder, "film") if FILM else "",
                 "--setenv", "SIM_WORDS", os.path.join(folder, "words.jsonl")
                 if a_book else "", "python3",
                 os.path.join(HERE, "simdesk.py"), "--mcp"] +
@@ -59,6 +65,15 @@ def one(job):
     # not the marks of the terminal and session this was started from
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("KONSOLE", "CLAUDECODE", "CLAUDE_CODE"))}
+    def hook(**given):
+        return {"type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+                "input": given, "timeout": 10}
+    more = ["--debug-file", os.path.join(folder, "debug"),
+            "--settings", json.dumps({"hooks": {
+        "UserPromptSubmit": [{"hooks": [hook(
+            event="request", prompt="${prompt}", always=True)]}],
+        "PostToolUse": [{"matcher": "mcp__qwen-hands__(run_actions|do)",
+                         "hooks": [hook(event="after")]}]}})] if HOOKS else []
     start = time.monotonic()
     p = subprocess.Popen(
         ["claude", "-p", "The program is already open and in front. " +
@@ -66,7 +81,7 @@ def one(job):
          config, "--strict-mcp-config", "--allowedTools", "mcp__qwen-hands__*",
          "--disallowedTools",
          "mcp__qwen-hands__run_code,mcp__qwen-hands__replay", "--tools", "ToolSearch", "--disable-slash-commands",
-         "--output-format", "stream-json", "--verbose"],
+         "--output-format", "stream-json", "--verbose"] + more,
         cwd=folder, env=env, stdin=subprocess.DEVNULL, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     calls, hands, errors, first, last, result, at = 0, 0.0, 0, None, 0, {}, {}
@@ -98,6 +113,8 @@ def one(job):
     row = {"task": task, "repo": os.path.basename(repo), "model": model,
            "right": got == want, "s": round((last or 0) - (first or 0), 1),
            "all_s": round((last or now) - start, 1),
+           "start": round(start, 3),
+           "end_s": round(now - start, 1),
            "out": (result.get("usage") or {}).get("output_tokens"),
            "hands_s": round(hands, 1), "calls": calls, "errors": errors,
            "usd": round(result.get("total_cost_usd") or 0, 4), "n": n,
@@ -121,10 +138,16 @@ def main():
     a.add_argument("-r", action="append")
     a.add_argument("-n", type=int, default=1)
     a.add_argument("-j", type=int, default=4)
+    a.add_argument("--film", action="store_true")
+    a.add_argument("--prepared", help="JSON: {program: file for the tool do}")
+    a.add_argument("--hooks", action="store_true",
+                   help="with the two settings of Claude Code")
     a.add_argument("--words", action="store_true",
                    help="keep the words of every view, for prefill.py")
     a = a.parse_args()
-    global KEEP_WORDS
+    global KEEP_WORDS, HOOKS, FILM, PREPARED
+    FILM, PREPARED = a.film, json.loads(a.prepared or "null")
+    HOOKS = a.hooks
     KEEP_WORDS = a.words
     os.makedirs(a.out, exist_ok=True)
     first = len(os.listdir(a.out))

@@ -517,6 +517,27 @@ class Finder:
             return None
         raise NotThere(why or self._missing(words))
 
+    def count(self, words):
+        """How often one of these labels is on the screen now."""
+        self.see()
+        return self.counted(words)
+
+    def says(self, rect, words):
+        """Are just these words on this piece of the screen?"""
+        full, scale = self.grab(rect)
+        pieces = self.reader.read(full, scale, self.stopped)
+        return any(m.rank >= 2 for m in qh_text.find_words(pieces, words))
+
+    def counted(self, words):
+        """The same in what was read last."""
+        return max(len(qh_text.find_words(self.pieces, w)) for w in words)
+
+    def see(self):
+        """Read the window in front as it is now; its pieces."""
+        full, scale = self.grab(None)
+        self._read(full, scale, self._places(full, scale))
+        return self.pieces
+
     def prepare(self, fields):
         """Find the coming fields of this form in the picture that has just
         been read: [(words, near)]. Typing moves nothing, so each needs only

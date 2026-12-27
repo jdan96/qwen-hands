@@ -603,10 +603,38 @@ def run_app(argv, work):
         raise problem[0]
 
 
+def film(desk, ctx, folder):
+    """The app's half of the screen, 20 times a second, whenever it changed:
+    folder/SECONDS.jpg by the clock of time.monotonic()."""
+    from PIL import Image, ImageDraw
+    last = None
+    while True:
+        start = time.monotonic()
+        try:
+            a = desk.ask(desk.draw)
+        except RuntimeError:
+            return  # the app has ended
+        at = ctx["pointer"].x, ctx["pointer"].y
+        if last is None or a is not last[0] or at != last[1]:
+            last = a, at
+            half = a[::2, WIDTH // 2 - GAP // 2::2]
+            pic = Image.fromarray(half.copy())
+            if at[0] is not None:
+                x, y = (at[0] - WIDTH // 2 + GAP // 2) / 2, at[1] / 2
+                ImageDraw.Draw(pic).polygon(
+                    [(x, y), (x, y + 20), (x + 5, y + 15), (x + 13, y + 14)],
+                    fill="white", outline="black")
+            pic.save(os.path.join(folder, "%.3f.jpg" % start), quality=88)
+        time.sleep(max(0.005, 0.05 - (time.monotonic() - start)))
+
+
 def main(argv):
     if argv[:1] == ["--mcp"]:
         def work(desk):
             q, ctx = server(desk)
+            if os.environ.get("SIM_FILM"):
+                threading.Thread(target=film, daemon=True, args=(
+                    desk, ctx, os.environ["SIM_FILM"])).start()
             serve(q, ctx, sys.stdin, sys.stdout)
         run_app(argv[1:], work)
     elif argv[:1] == ["--plan"] and len(argv) > 2:

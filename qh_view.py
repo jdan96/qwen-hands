@@ -31,8 +31,11 @@ def camera(path):
         w, h, rgb = cap.grab(0, 0, *size)
         picture = Image.frombytes("RGB", (w, h), bytes(rgb))
         picture.thumbnail((SIDE, SIDE))
-        picture.save(path + ".new", "JPEG", quality=80)
-        os.replace(path + ".new", path)  # never a half-written picture
+        if os.path.isdir(path):  # a film: every picture, named by its time
+            picture.save(os.path.join(path, "%.3f.jpg" % start), quality=85)
+        else:
+            picture.save(path + ".new", "JPEG", quality=80)
+            os.replace(path + ".new", path)  # never a half-written picture
         cap.wait(0, 0, *size, 1000)
         time.sleep(max(0, EVERY_S - (time.monotonic() - start)))
 

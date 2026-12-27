@@ -468,6 +468,12 @@ class Reader:
             zoom, left = enlarged(y1 - y0), max(0, x0 - pad) - MARGIN
             words = tuple((t, left + x // zoom, max(1, w // zoom))
                           for t, x, w, conf in found)
+            if len(words) == 1 and x1 - x0 <= 1.4 * (y1 - y0):
+                # one sign as wide as high, read as a letter twice: "×", "xX"
+                t = words[0][0]
+                if len(t) == 2 and t[0] != t[1] and t[0].lower() == \
+                        t[1].lower():
+                    words = ((t[0].lower(),) + words[0][1:],)
             text = " ".join(t for t, _, _ in words)
             if any(c.isalnum() for c in text):
                 out.append(Piece(text, x0, y0, x1 - x0, y1 - y0,
@@ -524,6 +530,7 @@ def plain(text):
     """Only letters and digits, lower case, no accents: how words are
     compared. "Save As…" and "save as" are the same."""
     text = unicodedata.normalize("NFKD", str(text)).casefold()
+    text = text.replace("\u00d7", "x")  # the sign in 8 × 8
     return "".join(c for c in text if c.isalnum())
 
 

@@ -19,7 +19,9 @@ Reading = namedtuple("Reading", "controls lists texts unread")
 
 
 def plain(words):
-    return " ".join(str(words or "").split()).casefold()
+    """One label however it is written: "Save As...", "save as"."""
+    words = " ".join(str(words or "").replace("...", "…").split()).casefold()
+    return words.rstrip("… ") or words
 
 
 def reading(controls=(), lists=(), texts=(), unread=()):
