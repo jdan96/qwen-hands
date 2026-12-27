@@ -36,16 +36,14 @@ TASKS = [("quiet/en05-ryan.wav", lambda s: dict(s, saved=s["saved"] + 1)),
 class Desk:
     """The voice inside the pretend desktop, seen from here."""
 
-    def __init__(self, folder, models, on_send, **more):
+    def __init__(self, folder, models, on_send):
         self.port = os.path.join(folder, "voice")
         repo = os.path.dirname(HERE)
         self.config, self.events, self.log = voice_ways.desk(
-            folder, VOICE_PORT=self.port, QWEN_HANDS_TALK_KEY="KEY_F13",
-            QWEN_HANDS_EARS_PYTHON=os.path.join(
+            folder, VOICE_PORT=self.port, QWEN_HANDS_EARS_PYTHON=os.path.join(
                 repo, ".venv", "bin", "python"),
             QWEN_HANDS_EARS_MODEL=os.path.join(
-                os.path.abspath(models), "transcribe", qh_voice.MODEL),
-            **more)
+                os.path.abspath(models), "transcribe", qh_voice.MODEL))
         self.on_send, self.lines = on_send, []
 
     def connect(self, seconds=20):

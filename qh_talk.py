@@ -85,8 +85,6 @@ class Later:
     def stop(self):
         self._soon(lambda hands: hands.stop())
 
-    drop = stop
-
     def eyes(self):
         """Its first look waits, in the thread of Follow."""
         later = self
@@ -120,7 +118,6 @@ class Session:
     def __init__(self, key, show=show_in_terminal, model="opus", effort="low",
                  stay=STAY_S, cwd=None, more=(), program="claude"):
         import qh_chat
-        qh_voice.session = self
         self.key, self.stay = key, stay
         self.line, self.hands = Line(), Later()
         config = json.dumps({"mcpServers": {"qwen-hands": {
@@ -137,6 +134,8 @@ class Session:
         ctx["voice"], ctx["talk"] = self.voice, talk(self.voice, self.key)
         if ctx.get("show_words"):
             self.voice.show = ctx["show_words"]
+            if self.voice.state != "idle":  # it began without the bubble
+                self.voice.tell("listening")
         self.hands.arrive(Hands(server, ctx, jobs))
         if qh_voice.HIDDEN:
             threading.Thread(target=qh_voice.watch, args=(
@@ -271,11 +270,14 @@ def main(argv=None):
     session = Session(a.key)
     if not a.ready:
         session.voice.begin()  # the key is down now: listen first
-    session.chat.start()
+    try:
+        session.chat.start()
+    except OSError:
+        pass  # send() says so, when it is needed
     sys.stdin = sys.stdout = session.line
     import qwen_hands
     threading.Thread(target=session.wait, daemon=True).start()
-    return qwen_hands.main([])
+    return qwen_hands.main([], session.attach)
 
 
 if __name__ == "__main__":

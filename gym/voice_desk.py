@@ -4,13 +4,11 @@ there:
 SIM_EVENTS  a file that gets every click and key with its time
             (time.monotonic(), the same clock in all programs)
 VOICE_PORT  a socket file. The server then runs with its real main loop and
-            the voice (QWEN_HANDS_TALK_KEY must be set). Lines to it:
+            the voice. Lines to it:
                 {"hear": "speech.wav"}    as if the talk key went down now
-                {"pointer": [x, y]}       the user's pointer is there
             Lines from it: {"show": [...]} what the bubble would show,
             {"heard": {...}} from the listener, {"step": [kind, name]} done
-            without the AI, {"send": text} for the AI; each has "t".
-VOICE_WAY   "running": the text goes into the running chat, see qh_said.py"""
+            without the AI, {"send": text} for the AI; each has "t"."""
 import json
 import os
 import signal
@@ -54,44 +52,30 @@ def with_voice(q, ctx, inp, out):
                 on(event)
             super().__init__(both, file)
 
-    def attach(server, ctx, jobs, _old=qh_voice.attach):
-        ctx["show_words"] = lambda *a: tell(show=a)
-        _old(server, ctx, jobs)
-        voice = ctx["voice"]
-        voice.ears_for = Ears
-        start = voice.hands.start
+    def attach(server, ctx, jobs):
+        hands = qh_voice.Hands(server, ctx, jobs)
+        start = hands.start
 
         def step_too(step, then):
             tell(step=step[:2])
             start(step, then)
-        voice.hands.start = step_too
-        into_the_chat = voice.send
-        running = os.environ.get("VOICE_WAY") == "running"
-        if not running:
-            voice.hands.said = None
-
-        def send(text):
-            tell(send=text)
-            if running:
-                into_the_chat(text)
-        voice.send = send
+        hands.start = step_too
+        voice = ctx["voice"] = qh_voice.Voice(
+            hands, lambda text: tell(send=text), lambda *a: tell(show=a),
+            Ears)
 
         def listen():
             while True:
                 c, _ = s.accept()
                 with c, c.makefile("w") as line["out"], c.makefile() as f:
                     for order in map(json.loads, f):
-                        if "hear" in order:
-                            voice.begin(order["hear"])
-                        elif "pointer" in order:
-                            voice.pointer(*order["pointer"])
+                        voice.begin(order["hear"])
         threading.Thread(target=listen, daemon=True).start()
-    qh_voice.attach = attach
     q.make_context = lambda path: ctx
     q.start_evdev_watcher = lambda ctx: None  # never the real keyboard
     os.environ.pop("QWEN_HANDS_FAKE", None)
     signal.signal = lambda *a: None  # the main thread belongs to Qt here
-    q.main([])
+    q.main([], attach)
 
 
 if EVENTS:

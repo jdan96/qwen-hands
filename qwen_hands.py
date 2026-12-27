@@ -5867,8 +5867,8 @@ class StopLatch:
             cue(self.ctx, "idle")  # it no longer says how to let it go on
 
     def on_move(self, amount):
-        if self.ctx.get("voice"):
-            self.ctx["voice"].moved()  # "this" is where it comes to rest
+        if self.ctx.get("voice") and self.ctx["voice"].moved():
+            return  # they point at something while they speak
         now = self.clock()
         self.moves = [(t, c) for (t, c) in self.moves if now - t <= STOP_WINDOW_S]
         self.moves.append((now, abs(amount)))
@@ -6998,7 +6998,7 @@ def handle(msg, ctx):
             else PROTOCOL_VERSIONS[-1],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
-            "instructions": SERVER_INSTRUCTIONS + ctx.get("instructions", ""),
+            "instructions": SERVER_INSTRUCTIONS,
         }}
 
     if method == "notifications/initialized":
@@ -7232,7 +7232,7 @@ def _reader(ctx, out_q, stdout_lock):
         out_q.put(None)
 
 
-def main(argv=None):
+def main(argv=None, attach=None):
     argv = sys.argv[1:] if argv is None else argv
     fake_path = os.environ.get("QWEN_HANDS_FAKE")
     if fake_path:
@@ -7262,9 +7262,8 @@ def main(argv=None):
 
     out_q = queue.Queue()
     stdout_lock = threading.Lock()
-    if os.environ.get("QWEN_HANDS_TALK_KEY") or "qh_voice" in sys.modules:
-        import qh_voice
-        qh_voice.attach(sys.modules[__name__], ctx, out_q)
+    if attach:  # the voice: see qh_talk.py
+        attach(sys.modules[__name__], ctx, out_q)
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)
     reader.start()
@@ -7284,7 +7283,7 @@ def main(argv=None):
             continue
         msg = payload
         try:
-            resp = ctx.get("run", run_message)(msg, ctx)  # see qh_said
+            resp = run_message(msg, ctx)
         except Exception as e:  # belt and suspenders: never crash
             log("handler crashed: %r" % e)
             resp = {"jsonrpc": "2.0", "id": (msg.get("id")

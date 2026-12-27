@@ -7,13 +7,7 @@ harmless may start before the sentence is over (qh_early.py), "this" and
 "there" get the places where the pointer was (qh_this.py), and the rest goes
 to the AI as text.
 
-Two ways to use it:
-
-1. By itself, with a chat of its own: see qh_talk.py.
-2. In a chat that is running: see qh_said.py. The hands may be on the hidden
-   desktop there.
-
-python3 qh_talk.py --setup gets the speech model (0.33 GB) and its Python.
+qh_talk.py starts it, with a chat of its own.
 """
 
 import json
@@ -28,7 +22,6 @@ import threading
 import time
 
 import qh_early
-import qh_said
 import qh_this
 import qh_where
 
@@ -152,7 +145,7 @@ class Voice:
            eyes() -> a function that finds the user's pointer, or None
            start(step, then) does a step; then(ok, text) reports it
            stop() ends what the hands are doing, at once
-           drop() the same, because it is not what was meant
+           at_work() -> True while a call of the AI runs
            look() -> what the window in front shows, as text for the AI
            under(x, y), in_picture(x, y): see qh_this.told
            again() -> a stop is over: there is a new request
@@ -227,10 +220,12 @@ class Voice:
             self._soon(self._call_off, held)
 
     def moved(self):
-        """The user moved the mouse."""
+        """The user moved the mouse. True when they only point at something:
+        they are speaking, and the AI is not using the mouse right now."""
         now = self.now
         if now and now.follow:
             now.follow.moved()
+        return bool(now) and not self.hands.at_work()
 
     # -- listening --
 
@@ -340,7 +335,7 @@ class Voice:
                 self._finished(s.notes[-1])
         else:
             if qh_early.corrects(text):
-                self.hands.drop()
+                self.hands.stop()
             ask()
 
     def _ask(self, s, text, event):
@@ -408,9 +403,8 @@ class Hands:
     other in the server's main thread, with the popup and the stop.
     jobs: put(("job", function)) runs it there."""
 
-    def __init__(self, server, ctx, jobs, said=None):
+    def __init__(self, server, ctx, jobs):
         self.q, self.ctx, self.jobs = server, ctx, jobs
-        self.said = said     # of a running chat
         self.programs = None, None
 
     def _call(self, tool, **args):
@@ -496,8 +490,7 @@ class Hands:
     # -- what the AI gets with a sentence --
 
     def look(self):
-        if self.ctx.get("current") is not None and \
-                not self.ctx.get("stopped"):
+        if self.at_work() and not self.ctx.get("stopped"):
             return ""  # a call is running: its answer shows what is there
         return self._wait(lambda: self.q.front_words(self.ctx), 3) or ""
 
@@ -533,6 +526,9 @@ class Hands:
         self.again()
         self.jobs.put(("job", lambda: then(*self._do(step))))
 
+    def at_work(self):
+        return self.ctx.get("current") is not None
+
     def stop(self):
         """As the user's own stop: a running call ends and says why."""
         with self.ctx["cancel_lock"]:
@@ -540,10 +536,6 @@ class Hands:
                 self.ctx.update(stopped=True, stopped_at=time.monotonic(),
                                 stopped_why="you said stop")
         self.q.cue_stopped(self.ctx)
-
-    def drop(self):
-        if not self.said:  # that ends the call itself, with the words
-            self.stop()
 
     def again(self):
         """A new spoken request ends a stop, as Enter in the chat does."""
@@ -570,34 +562,7 @@ class Hands:
                           look_after=False)
 
 
-# ---- inside the server of a running chat --------------------------------------
-
-session = None   # of qh_talk.py, when that started this server
-
-
-def attach(server, ctx, jobs):
-    """The server calls this when it starts. Nothing listens unless a talk
-    key is set or this process was started by one."""
-    if session:
-        session.attach(server, ctx, jobs)
-        return
-    name = os.environ.get("QWEN_HANDS_TALK_KEY")
-    if not name:
-        return
-
-    said = qh_said.Said(server, ctx, qh_early.corrects)
-
-    def send(text):
-        if not said.send(text):
-            voice.tell("off", "this chat does not listen: see qh_said.py")
-    voice = Voice(Hands(server, ctx, jobs, said), send, lambda *a: ctx.get(
-        "show_words", show_nothing)(*a))
-    ctx["voice"], ctx["talk"] = voice, talk(voice, name)
-    ctx["run"], ctx["instructions"] = said.run, " " + SPOKEN
-    if HIDDEN:  # nobody watches the user's keyboard there
-        threading.Thread(target=watch, args=(ctx["talk"], name),
-                         daemon=True).start()
-
+# ---- the key -----------------------------------------------------------------
 
 SHORTCUTS = ("CTRL", "ALT", "SHIFT", "META")
 
