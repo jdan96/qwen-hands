@@ -1,7 +1,23 @@
 # qwen-hands with a memory: the plan
 
-Draft 1, 2026-12-27. Research reports still to be folded in:
-`~/Code/qwen-hands/reports/v2-research-feedback.md` and `v2-research-repos.md`.
+Draft 2, 2026-12-27. Folded in: `~/Code/qwen-hands/reports/v2-research-repos.md`
+(its sections 11 and 12) and our own runs. Still to come:
+`v2-research-feedback.md` and `v2-research-input-screen.md`.
+
+## Measured so far (pretend desktop, Opus 5.6, jobs 2 to 4 of five programs, one run each)
+
+| | right | the 13 jobs right in all |
+|---|---|---|
+| A. the AI writes every step | 14 of 15 | 284 s |
+| B. drafted after job 1, no AI, guessed names | 7 of 12 | |
+| B. with the words of the screens seen | 14 of 15 | 73 s |
+| B. the same with the faster hands | 15 of 15 | 65 s |
+| C. the AI calls prepared functions (`do`) | 15 of 15 | 170 s |
+| C. with the words of the screens seen | 14 of 15 | 184 s |
+
+Preparing costs one AI call per program (4 to 23 s), not counted above.
+Known, harmless steps can go without the AI (B); whatever deletes, sends or
+pays, and every surprise, goes through it (C).
 
 ## The one idea
 
@@ -43,25 +59,28 @@ pausing instead of stopping, questions in the bubble, voice, watching.
 - `program_of(window)`: id and kind from the process (Flatpak, Steam, package, plain file, web page).
 - `version_of(program)`: Flatpak version, Steam build number, package version; else size and date of the program file.
 - `page_of(window)`: site and page pattern for a browser, without the private part of the address.
-- `setting_of(window)`: window size, scale, language, light or dark.
-- `label(window)` -> `Label(program, version, setting)`; cached per process, asked again when the process changes.
+- `setting_of(window)`: window size, scale, light or dark. Belongs to stored places and small pictures only, not to a view: words and roles survive all of these.
+- `label(window)` -> `Label(program, language)`, with the version it was last confirmed with; cached per process, asked again when the process changes.
 
 ### 2. `qh_views.py`: recognise and remember
-- `parts_of(picture, elements)`: controls with role, words, small picture, place relative to the nearest window edge.
-- `split(parts, earlier)`: which parts are fixed and which change, by comparing visits.
-- `sketch(parts)`: a small fingerprint of the fixed parts, quick to compare.
-- `same_view(a, b)` -> `yes | no | unsure`, with the reason.
-- `where_am_i(window)` -> `View` or `None`: expected view first, then its neighbours, then the whole book.
+- Built: `Reading`, `View.compare`, `View.learn`, `where_am_i`. No likeness score: it is the same view only when **every difference is explained** (nothing fixed gone, nothing new, the same kinds of rows, the same number of plain texts per box). Not read is not the same as not there.
+- Always compared with all views of the book: when two fit, the answer is `unsure`.
+- `read_view(window)` -> `Reading`: `real_elements` with the boxes around each control, the plain texts and the states, and with what was cut off. Comes first: without it the rule cannot run.
+- State (ticks, choices, typed text, "Delete *X*?") is kept apart from the view and belongs to the move.
 - `Book.open(label)`, `Book.add_view`, `Book.add_move`, `Book.forget`; one SQLite file, readable only by the user.
 - `Book.carry_over(old, new)`: after an update, old views become "to be checked", not deleted.
-- `private(part)`: password fields and typed text are dropped; text that is not a control is kept only as a salted hash until it proves to be fixed.
+- Private: password fields and typed text are dropped; of plain texts only the number is kept.
 
 ### 3. `qh_moves.py`: predict, act, check
 - `expect(view, action)` -> the views it led to before, with how often and how long it took.
-- `check(expected)` -> `as expected | known but different | surprise`; looks only at the deciding parts.
-- `learn(before, action, after)`: called after every action of any tool, also in normal use.
-- `route(view, goal)`: shortest known way by time and reliability. Keyboard shortcuts are just moves, so the fastest way wins by itself.
-- `habits()`: moves that held in many programs (Escape closes a pop-up), as weak first guesses in a new one.
+- `check(expected)` -> `as expected | known but different | surprise`; the full rule every time. Checking only deciding parts passed a wrong view of the same program in 8 to 21% of cases, the full rule in about 1%.
+- `learn(before, action, after)`: writes down every action; a move is used only after it was seen twice or came from a checked run.
+- A route is a candidate until the result of one run was checked where it is stored. Its key is start view + goal.
+- `done_already(goal)`: before the first step, or a replay switches a setting off again.
+- A step that failed is not tried again in that run.
+- `route(view, goal)`: all known ways that still fit, best first. Keyboard shortcuts are just moves, so the fastest way wins by itself.
+- `habits()`: last of all, and only for looking, never for clicking: such transfer hurt wherever it was measured.
+- On a stored route a control must be there exactly once: the helpers of `_choose` that pick one of several are off.
 
 ### 4. `qh_go.py`: do a task
 - `go(steps)`: each step names a control or a view, not a place. Runs until done or surprised.
@@ -84,8 +103,8 @@ pausing instead of stopping, questions in the bubble, voice, watching.
 | Step | Build | Goes on only if |
 |---|---|---|
 | 0 | Baseline: 20 tasks timed with today's code; count AI calls | numbers written down before any change |
-| 1 | Label + recognise views | on held-back screens: no wrong "yes" in 500 comparisons, at least 90% of known views found, under 150 ms |
-| 2 | Moves + check + `go` | known tasks: at least 5x faster than step 0 with no more errors |
+| 1 | Label + recognise views | no wrong "yes" in 3,000 comparisons **with look-alikes** (one control removed, renamed, moved, a message or dialog on top, a reading cut off); at least 90% found from the third visit on; reading timed on its own |
+| 2 | Moves + check + `go` | known tasks: at least 2.5x faster than step 0 with the preparing counted, and no more errors |
 | 3 | Change tests: moved button, new version, other size, scrolled list, pop-up in the way | 0 wrong clicks; it says it is surprised |
 | 4 | Programs never used in development | fewer AI calls on the second visit, without any code change |
 | 5 | Pause and go on, `ask` in the bubble | live test with the user |
