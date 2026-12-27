@@ -545,6 +545,7 @@ static void next_picture(void) {
 /* ------------------------------------------- the pointer of the hidden --- */
 
 static void user_pointer_image(void);
+static void give_back(void);
 
 static void next_arrow(void) {
     if (arrow.w != arrow.next_w || arrow.h != arrow.next_h) {
@@ -1378,7 +1379,7 @@ static void p_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t
     if (button == BTN_LEFT) {
         if (line.over_button || line.pressed) {
             if (!down && line.pressed && line.over_button)
-                tell("give");
+                give_back();
             line.pressed = down && line.over_button;
             line.changed = true;
         } else if (line.over_close) {
@@ -1501,7 +1502,7 @@ static void k_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t t
         for (int i = 0; i < back_count; i++)
             if (sym == back[i]) {
                 if (sym < XKB_KEY_Shift_L || sym > XKB_KEY_Hyper_R) {
-                    tell("give");
+                    give_back();
                     return;
                 }
                 user.lone = key;   /* a modifier gives it back when tapped alone */
@@ -1522,7 +1523,7 @@ static void k_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t t
     }
     zwp_virtual_keyboard_v1_key(in.keys, now_ms(), key, down);
     if (give)
-        tell("give");
+        give_back();
 }
 static void k_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched,
                         uint32_t locked, uint32_t group) {
@@ -1572,6 +1573,14 @@ static void hands(bool theirs) {
     }
     consider_lock();
     user_pointer_image();
+}
+
+/* From the user's hands to the AI's: all of theirs has arrived in there before anybody hears of it, and nothing
+   that they do afterwards does. */
+static void give_back(void) {
+    hands(false);
+    wl_display_flush(in.display);
+    tell("give");
 }
 
 /* ------------------------------------------------- the window's events --- */

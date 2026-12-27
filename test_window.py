@@ -482,6 +482,10 @@ class InsideTests(unittest.TestCase):
         with open(self.log) as f:
             return f.read().splitlines()
 
+    def note_says(self, last):
+        until(lambda: self.said()[-1:] == [last])
+        self.assertEqual(self.said()[-1:], [last], self.said())
+
     def windows(self):
         out = []
 
@@ -489,6 +493,7 @@ class InsideTests(unittest.TestCase):
             row = node["name"] if node.get("type") == "workspace" else row
             if node.get("app_id") == qh_window.APP_ID:
                 out.append((node["name"], row, node["focused"]))
+                self.pid = node["pid"]
             for n in node["nodes"] + node["floating_nodes"]:
                 walk(n, row)
         with qh_window.Ipc(os.environ["SWAYSOCK"]) as sway:
@@ -572,7 +577,7 @@ class InsideTests(unittest.TestCase):
         self.point(300, 300, click=True)
         self.press(KEY_A, KEY_B, ESC)
         self.call("type_text", text="c")
-        self.assertTrue(until(lambda: self.said()[-1] == "text abc"))
+        self.note_says("text abc")
         # Esc twice in the middle of a plan
         self.begin("tools/call", {"name": "run_actions", "arguments": {
             "actions": [{"tool": "wait", "args": {"ms": 400}}] * 30}})
@@ -584,20 +589,22 @@ class InsideTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 1)
         time.sleep(0.3)  # nobody is faster
         self.press(KEY_A)
-        self.assertTrue(until(lambda: self.said()[-1] == "text abca"))
+        self.note_says("text abca")
         self.assertIn("The user took over", self.call("type_text", text="NO"))
         self.begin("tools/call", {"name": "look", "arguments": {}})
         time.sleep(0.3)
-        self.press(KEY_B, RIGHT_CTRL)
+        self.assertTrue(self.windows())
+        os.kill(self.pid, signal.SIGSTOP)  # it is slow, and hears all at once
+        self.press(KEY_B, RIGHT_CTRL, KEY_A)  # the last one is for nobody
+        os.kill(self.pid, signal.SIGCONT)
         self.assertIn("has given them back", text_of(self.answer()))
-        self.press(KEY_A)  # theirs no more
         self.call("type_text", text="d")
-        self.assertTrue(until(lambda: self.said()[-1] == "text abcabd"))
+        self.note_says("text abcabd")
         # closing the window does not stop the AI, and `show` brings it back
         self.do('[app_id="qwen-hands"] kill')
         self.assertTrue(until(lambda: not self.windows()))
         self.call("type_text", text="e")
-        self.assertTrue(until(lambda: self.said()[-1] == "text abcabde"))
+        self.note_says("text abcabde")
         self.assertEqual(self.cli("show")[0], 0)
         self.assertTrue(until(self.windows))
         # the end of the server: the note asks, and the user answers
@@ -631,8 +638,7 @@ class InsideTests(unittest.TestCase):
         self.serve(QWEN_HANDS_HIDDEN_NAME="notes")
         self.assertIn("nothing was done", self.call("type_text", text="NO"))
         self.call("type_text", text="y")
-        self.assertTrue(until(lambda: self.said()[-1] == "text axby"),
-                        self.said())
+        self.note_says("text axby")
         self.server.stdin.close()
         self.server.wait(10)
         code, told = self.cli("close", "notes")
