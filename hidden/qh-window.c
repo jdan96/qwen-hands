@@ -21,8 +21,9 @@
  *   hands 0|1      1: the user's mouse and keyboard work in there
  *   quit           so does the end of the input
  * Writes lines: "shown W H" the first picture is on the screen; "take" Esc
- * twice; "give" the button, or its key; "area W H" the room for the picture in
- * pixels, once it has settled; "close" the user closes the window.
+ * twice; "give" the button, or its key; "in" and "out" the user's keys come
+ * here, or not any more; "area W H" the room for the picture, once it has
+ * settled; "close" the user closes the window.
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -1471,12 +1472,14 @@ static void release_keys(void) {
 static void k_enter(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {
     user.focus = true;
     user.esc_at = 0;
+    tell("in");
     consider_lock();
 }
 static void k_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
     user.focus = false;
     if (user_has_it)
         release_keys();
+    tell("out");
     consider_lock();
 }
 static void k_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t down) {

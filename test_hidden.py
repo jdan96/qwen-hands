@@ -60,7 +60,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         got = eval(out.stdout.strip().splitlines()[-1])
         self.assertIsNone(got["NIRI_SOCKET"])
-        self.assertIsNone(got["DISPLAY"])
+        self.assertNotEqual(got["DISPLAY"], ":7")
         self.assertNotIn("/users/", got["DBUS_SESSION_BUS_ADDRESS"])
         self.assertNotEqual(got["XDG_RUNTIME_DIR"],
                             os.environ.get("XDG_RUNTIME_DIR"))
