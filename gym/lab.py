@@ -367,6 +367,14 @@ def serve(repo, pipe, sent_log):
     for name in ("BOOKS", "PREPARED_FILE", "SKILLS_DIR", "REPLAYS_DIR",
                  "SPEED_FILE"):
         setattr(q, name, os.path.join(folder, name.lower()))
+    if hasattr(q, "qh_talk"):  # what the bubble says, for the test to see
+        heard = q.qh_talk.Talk.heard
+
+        def noted_too(self, what):
+            q.sys.stderr.write("bubble says %s\n" % json.dumps(what))
+            q.sys.stderr.flush()
+            heard(self, what)
+        q.qh_talk.Talk.heard = noted_too
     if os.environ.get("LAB_PATIENCE") and hasattr(q, "qh_pause"):
         q.qh_pause.PATIENCE_S = ("", float(os.environ["LAB_PATIENCE"])),
         q.qh_pause.LEAST_WAIT_S = 1.0

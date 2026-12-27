@@ -506,11 +506,16 @@ def run(names, folder):
     return bad
 
 
-if __name__ == "__main__":
+def main(path):
+    """In the hidden desktop: runs the cases. Outside: starts it."""
     if os.environ.get("LAB_IN"):
-        sys.exit(min(1, run(sys.argv[1:], os.environ["LAB_IN"])))
+        return min(1, run(sys.argv[1:], os.environ["LAB_IN"]))
     folder = os.environ.get("LAB_OUT") or tempfile.mkdtemp("-qwen-hands-lab")
     os.makedirs(folder, exist_ok=True)
-    sys.exit(lab.main(["env", "LAB_IN=" + os.path.abspath(folder),
-                       sys.executable, os.path.abspath(__file__)] +
-                      sys.argv[1:]))
+    return lab.main(["env", "LAB_IN=" + os.path.abspath(folder),
+                     "QWEN_HANDS_SOUND=0", sys.executable,
+                     os.path.abspath(path)] + sys.argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(__file__))

@@ -31,6 +31,7 @@ from PIL import Image, ImageDraw
 
 import qh_pause
 import qh_prepared
+import qh_talk
 import qh_target
 
 MAX_SIDE = int(os.environ.get("QWEN_HANDS_MAX_SIDE", "1280"))  # longest side of a picture, in pixels
@@ -267,8 +268,8 @@ def settle_mask():
         return SETTLE_SKIP_TOP, SETTLE_BAR_H, SETTLE_BUBBLE_HALF_W
     if desktop().name == "macos":  # qh-mac draws its own
         return 56, 0, 380
-    return banner_top() + int(BANNER_H * _popup.size), banner_top(), \
-        int(BANNER_HALF_W * _popup.size)
+    return banner_top() + max(int(BANNER_H * _popup.size), int(
+        _popup.tall + 14)), banner_top(), int(BANNER_HALF_W * _popup.size)
 
 
 def _tile_rects(rect, pw, ph, screen_w=None):
@@ -3981,10 +3982,16 @@ FINISH_PROP = {
     "description": "Only with the last steps of the whole task: {\"when\": "
                    "words that will be on the screen only if it worked and "
                    "are not there yet (a message such as \"Saved\", or the "
-                   "new entry), \"say\": your closing sentence to the user}. "
-                   "When they appear, the user gets that sentence and you "
+                   "new entry), \"say\": your closing sentence to the user, "
+                   "or the whole answer when they want to know something}. "
+                   "When they appear, the user gets that and you "
                    "need not check or write anything more; when not, you get "
                    "the usual picture.",
+}
+SAY_PROP = {
+    "type": "string",
+    "description": "one short sentence for the user, on their screen while "
+                   "this runs: only when there is news for them.",
 }
 LOOK_AFTER_PROP = {
     "type": ["boolean", "string"],
@@ -4379,7 +4386,8 @@ TOOLS = [
                     "type": "array",
                     "description": "list of {\"tool\": NAME, \"args\": {...}}; "
                                    "NAME is click, go, move, drag, scroll, "
-                                   "type_text, press, focus or open_app, and "
+                                   "type_text, press, focus, open_app or ask, "
+                                   "and "
                                    "args are that tool's arguments. "
                                    "Example: [{\"tool\": \"click\", \"args\": "
                                    "{\"text\": \"New contact\"}}, {\"tool\": "
@@ -4390,9 +4398,35 @@ TOOLS = [
                     "items": {"type": "object"},
                 },
                 "finish": FINISH_PROP,
+                "say": SAY_PROP,
                 "look_after": LOOK_AFTER_PROP,
             },
             "required": ["actions"],
+        },
+    },
+    {
+        "name": "ask",
+        "description": "Ask the user on their screen, when only they can "
+                       "decide: they answer with a click or in their own "
+                       "words, and that is the result. It waits for them, "
+                       "also for minutes. Put first what you would take. As "
+                       "a step of run_actions the first choice goes on with "
+                       "the plan; any other answer comes back to you.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "choices": {"type": "array", "items": {"type": "string"},
+                            "description": "2 to 5 short ones (\"Something "
+                                           "else\" is added). Without them "
+                                           "the user writes."},
+                "wait_s": {"type": "number",
+                           "description": "take the first choice after so "
+                                          "many seconds without an answer: "
+                                          "when a wrong guess is easily put "
+                                          "right."},
+            },
+            "required": ["question"],
         },
     },
     {
@@ -4430,6 +4464,7 @@ TOOLS = [
                                        "do instead of it ([] skips it). "
                                        "Then the rest of the plan runs."},
                 "finish": FINISH_PROP,
+                "say": SAY_PROP,
                 "look_after": LOOK_AFTER_PROP,
             },
         },
@@ -4508,6 +4543,7 @@ TOOLS = [
                 "args": {"type": "object",
                          "description": "inputs for the program, readable "
                                         "inside it as the dict `args`."},
+                "say": SAY_PROP,
                 "look_after": LOOK_AFTER_PROP,
             },
         },
@@ -4515,7 +4551,7 @@ TOOLS = [
 ]
 
 BATCH_TOOLS = ("click", "move", "drag", "scroll", "type_text", "press",
-               "focus", "open_app", "wait", "go")
+               "focus", "open_app", "wait", "go", "ask")
 LOOK_AFTER_TOOLS = ("click", "go", "drag", "scroll", "type_text", "press",
                     "focus", "open_app")
 
@@ -4551,7 +4587,7 @@ def _settle_after(action, nxt):
     if "settle" in action:
         return bool(action["settle"])
     tool = action["tool"]
-    if tool in ("move", "wait"):
+    if tool in ("move", "wait", "ask"):
         return False
     if tool in ("open_app", "focus", "click", "drag"):
         return True
@@ -4608,7 +4644,8 @@ def finish_arg(args):
         words = qh_target.as_words(finish.get("when"))
     except ValueError as e:
         raise ValueError("finish: when %s; nothing ran." % e)
-    return words, " ".join(clean(finish["say"]).split())[:300]
+    return words, "\n".join(clean(line, 2000) for line in
+                            finish["say"].strip().splitlines())[:4000]
 
 
 # next to one of these, new on the screen, no proof counts
@@ -4698,6 +4735,7 @@ def tool_run_actions(args, ctx):
         if action["tool"] in LOOK_AFTER_TOOLS:
             sub["look_after"] = False
         cue_key(ctx, action["tool"], sub)
+        qh_talk.say(ctx, action.get("say"))
         if len(actions) > 1 and shown(ctx):
             _popup.step(i - 1, by_words(sub, action["tool"]))
         if ctx.get("_guide") and action["tool"] not in (
@@ -4734,8 +4772,8 @@ def tool_run_actions(args, ctx):
         finally:
             ctx.pop("_plan", None)
             ctx.pop("_ahead", None)
-        if result.get("isError"):
-            waits = ctx.get("_waits")  # the user took the mouse
+        if result.get("isError") or ctx.get("_waits") == "answered":
+            waits = ctx.get("_waits")  # the user took the mouse, or decides
             if ctx.get("_left"):  # a part of it was done before that
                 actions = actions[:i - 1] + [dict(
                     action, args=ctx.pop("_left"))] + actions[i:]
@@ -4744,6 +4782,7 @@ def tool_run_actions(args, ctx):
             failure = "action %d of %d (%s) %s: %s" % (
                 i, len(actions), step_text({"tool": action["tool"],
                                             "args": sub}),
+                "has its answer" if waits == "answered" else
                 "was not done" if waits else "failed", _text_of(result))
             break
         if wait and not last:
@@ -4754,10 +4793,11 @@ def tool_run_actions(args, ctx):
             note_focus(ctx)  # it may have opened a window: expected
     if not failure and len(actions) > 1 and shown(ctx):
         _popup.done()
-    done = i - 1 if failure else len(actions)
+    answered = failure and waits == "answered"
+    done = i - 1 if failure and not answered else i
     text = failure or "ran %d actions." % done
-    if failure and done:
-        text += " The %d before it ran." % done
+    if failure and i > 1:
+        text += " The %d before it ran." % (i - 1)
     if failure and not ctx.get("stopped"):
         # places in later steps are from a picture that is old by now
         end = next((n for n in range(i, len(actions)) if any(
@@ -4768,9 +4808,11 @@ def tool_run_actions(args, ctx):
                         if end == len(actions) else None,
                         "look_after": args.get("look_after", True),
                         "origins": (origins or [None] * len(actions))[done:end]}
-        text += " do(fix={%s}) %s this step%s%s." % (
-                           *(("", "goes on with") if waits else
-                             ("what to change in it", "corrects only")),
+        text += " do(fix={%s}) %s%s%s." % (
+                           *(("", "goes on as planned") if answered else
+                             ("", "goes on with this step") if waits else
+                             ("what to change in it",
+                              "corrects only this step")),
                            " and runs the %d after it" % (end - i)
                            if i < end else "",
                            "; not action %d and later, which name places of an "
@@ -4780,6 +4822,7 @@ def tool_run_actions(args, ctx):
         if qh_pause.undisturbed(ctx, lambda: proven(
                 ctx, finish_with[0], before)):
             ctx["_task_done"] = finish_with[1]
+            qh_talk.answer(ctx, finish_with[1])
             return {"content": [{"type": "text",
                                  "text": TASK_DONE + finish_with[1]}]}
         if not ctx.get("stopped"):
@@ -4787,7 +4830,7 @@ def tool_run_actions(args, ctx):
                 " or ".join("%r" % w for w in finish_with[0])
     text = with_notes(ctx, text)
     if not look_after or ctx.get("stopped"):
-        return err_result(text) if failure else \
+        return err_result(text) if failure and not answered else \
             {"content": [{"type": "text", "text": text}]}
     away = failure and qh_pause.away(ctx)
     if away:
@@ -4800,7 +4843,7 @@ def tool_run_actions(args, ctx):
         picture = finish(ctx, look_after, text)
     if picture.get("content") and picture["content"][0].get("type") == "image":
         picture["content"].insert(0, {"type": "text", "text": text})
-    if failure:
+    if failure and not answered:
         picture["isError"] = True
     return picture
 
@@ -4934,7 +4977,9 @@ def tool_hook(args, ctx):
         say = ctx.pop("_task_done", None)
         if say:
             answer = {"continue": False, "stopReason": say}
-    elif args.get("event") == "request" and not ctx.get("stopped"):
+    elif args.get("event") == "request":
+        qh_talk.requested(ctx)
+    if args.get("event") == "request" and not ctx.get("stopped"):
         ctx.pop("_task_done", None)
         acted = _cue["last"] and time.monotonic() - _cue["last"] < HOOK_SOON_S
         if acted or args.get("always") or \
@@ -5810,6 +5855,7 @@ TOOL_FUNCS = {
     "go": tool_go,
     "hook": tool_hook,
     "run_code": tool_run_code,
+    "ask": qh_talk.tool_ask,
 }
 for _name in set(RECORDED) & set(TOOL_FUNCS):  # not wait: run_actions' own
     TOOL_FUNCS[_name] = recorded(_name, TOOL_FUNCS[_name])
@@ -5934,8 +5980,9 @@ def new_latch(ctx):
             and not os.environ.get("QWEN_HANDS_NO_CUE") and \
             desktop().name != "macos" and not noctalia_popup() and \
             _popup.command():
-        ctx["pauser"] = latch = qh_pause.Pauser(ctx, sys.modules[__name__],
-                                                latch)
+        q = sys.modules[__name__]
+        ctx["pauser"] = latch = qh_pause.Pauser(ctx, q, latch)
+        qh_talk.begin(ctx, q, latch)
     return latch
 
 
@@ -6230,7 +6277,7 @@ def watch_words(ctx, latch, pipe):
 CUE_IDLE_S = float(os.environ.get("QWEN_HANDS_CUE_IDLE", "30"))  # stays up through reasoning; hides this long after the last action
 ACTING_TOOLS = {"move", "click", "drag", "scroll", "type_text", "press",
                 "open_app", "focus", "run_actions", "do", "go", "run_code",
-                "replay"}
+                "replay", "ask"}
 _cue = {"state": None, "last": 0.0, "running": 0, "thread": None,
         "lock": threading.Lock()}
 
@@ -6284,6 +6331,8 @@ class Popup:
         self.sights = 0
         self.size = 1.0        # larger on a screen with more pixels
         self.missing = False   # it should be up but cannot be shown
+        self.heard = None      # qh_talk: called with what the user does in it
+        self.tall = 0          # its card's height on the screen
         self.path = os.path.join(private_tmp(),
                                  "qwen-hands-popup-%d" % os.getpid())
 
@@ -6339,18 +6388,29 @@ class Popup:
                         return
                     self.view = {"sight": {"n": 0}} if SHOW else {}
                     self._write()
+                    qh_talk.clear_old(private_tmp())
                     self.proc = subprocess.Popen(
                         [qml, "popup", self.path] if desktop().name == "macos"
                         else [qml, os.path.join(os.path.dirname(os.path.abspath(
                             __file__)), "bubble.qml"), "--",
                             str(self.size), str(banner_top()), self.path],
                         env=dict(os.environ, QML_XHR_ALLOW_FILE_READ="1",
-                                 QT_QPA_PLATFORM="wayland"),
+                                 QT_QPA_PLATFORM="wayland", **qh_talk.QT_SAYS),
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE if self.heard
+                        else subprocess.DEVNULL,
+                        restore_signals=not self.heard,  # no SIGPIPE
                         start_new_session=True)  # it may outlive the server
+                    if self.heard:
+                        threading.Thread(target=qh_talk.listen, daemon=True,
+                                         args=(self.proc, self.heard,
+                                               log)).start()
                 elif not on and running and desktop().name != "macos":
                     if self.leaving:
+                        return
+                    if stay is None:  # until the user closes the card
+                        self.view["alone"] = True
+                        self._write()
                         return
                     self.leaving, self.left_at = True, time.monotonic()
                     if stay:
@@ -6370,7 +6430,9 @@ class Popup:
         """The server ends: what is on show stays for its last seconds and
         ends by itself."""
         with self.lock:
-            if not self.leaving or not self.view.get("stay"):
+            if self.view.get("alone") and self.proc is not None:
+                qh_talk.leave_card(self, private_tmp())
+            elif not self.leaving or not self.view.get("stay"):
                 self._end()
                 return
             time.sleep(0.1)  # it reads the file every 33 ms
@@ -6637,7 +6699,7 @@ def cue(ctx, state):
             _cue["ended"], _cue["quiet"] = _cue.get("over"), time.monotonic()
             _popup.farewell("done" if _cue.get("over") else "idle",
                             _cue["last"])
-            stay = DONE_POPUP_S
+            stay = qh_talk.stay(ctx, DONE_POPUP_S)
         elif state == "idle" and before == "stopped" and _cue.get("closing"):
             stay = DONE_POPUP_S  # the app closed right after the user's stop
         elif state == "stopped":
@@ -7024,10 +7086,11 @@ SERVER_INSTRUCTIONS = (
     "each remark makes them wait. In the call "
     "that ends the task always give finish={when, say}: words that will "
     "prove it and your closing sentence; after TASK DONE write nothing "
-    "more. Without it, end with one short sentence. The dark strip at the top centre of the "
-    "screen is qwen-hands' own sign for the user (it names your step): not "
-    "part of any app, and it does not react to clicks. The user stops you by moving the "
-    "mouse or pressing Esc twice.")
+    "more. Without it, end with one short sentence. What only the user can "
+    "decide you ask with ask(), on their screen. The dark strip at the top "
+    "centre of the screen is qwen-hands' own sign for the user (it names your "
+    "step): not part of any app, never click it. When the user takes the "
+    "mouse, the hands wait and go on by themselves; Esc twice stops you.")
 if sys.platform == "darwin":
     SERVER_INSTRUCTIONS += (
         " This is a Mac: super is the Command key and alt is Option, so copy "
@@ -7124,6 +7187,7 @@ def handle(msg, ctx):
                 "folder.")}
         _spent.clear()
         qh_pause.called(ctx, name, params)
+        remark = arguments.pop("say", None) if acting else None
         ctx.pop("_notes", None)
         ctx.pop("_words_app", None)
         if ctx.get("_guide"):  # the user may have clicked since
@@ -7150,10 +7214,12 @@ def handle(msg, ctx):
                 "goes on, tell the user." % CUE_IDLE_S)}
         try:
             if acting:
+                qh_talk.acts(ctx)
                 cue_action(ctx, True)
                 cue_key(ctx, name, arguments)
+                qh_talk.say(ctx, remark)
                 if name not in ("run_actions", "do", "run_code", "move",
-                                "replay") and \
+                                "replay", "ask") and \
                         look_after_arg(arguments):
                     settle_begin(ctx)  # so settle() knows what "no change" is
             result = TOOL_FUNCS[name](arguments, ctx)
@@ -7165,6 +7231,8 @@ def handle(msg, ctx):
             if acting:
                 cue_action(ctx, False)
                 _turn.done()
+        if name != "hook":
+            result = qh_talk.told(ctx, result)
         write_timing(name, start, result)
         if acting and result.get("isError") and shown(ctx) and \
                 not ctx.get("stopped") and not ctx.get("_waits") and \
@@ -7287,6 +7355,8 @@ def _reader(ctx, out_q, stdout_lock):
                             {"jsonrpc": "2.0", "id": msg["id"],
                              "result": {}}) + "\n")
                         sys.stdout.flush()
+                continue
+            if qh_talk.arrived(ctx, msg):
                 continue
             out_q.put(("msg", msg))
     finally:

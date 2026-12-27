@@ -37,12 +37,15 @@ PICTURE_S = 0.5      # how old the picture from before the user's click may be
 LEAST_WAIT_S = 15.0  # a call waits at least this long, however late it is
 ROUNDS = 3           # so many calls in vain, and the AI ends its turn
 
-# How long a call may take before the AI's app gives up on it or stops
-# waiting: Claude Code moves one to the background after two minutes; Codex
-# ends one after 60 s; Qwen Code and Gemini after ten minutes.
-PATIENCE_S = (("claude", 105.0), ("qwen", 500.0), ("gemini", 500.0),
+# How long a call may take before the AI's app gives up on it: Codex ends one
+# after 60 s, Qwen Code and Gemini after ten minutes. Claude Code lets it go on
+# in the background after two minutes, and its result wakes the AI (half an
+# hour without a sign of life would end it).
+PATIENCE_S = (("claude", 1500.0), ("qwen", 500.0), ("gemini", 500.0),
               ("", 50.0))
-PROGRAM_S = 1500.0   # a program would be lost: better in the background
+IN_THE_CHAT = "The user has just written to you in the chat, so nothing more " \
+    "was done. Read that first: it comes with this result or right after " \
+    "your turn."
 
 CTRL, ALT, SUPER = {29, 97}, {56}, {125, 126}
 MODIFIERS = CTRL | ALT | SUPER | {42, 54, 100}
@@ -215,6 +218,8 @@ class Pauser:
         self.come = threading.Condition(threading.RLock())
         self.device = self.code = None  # the watcher says whose event it is
         self.twice = self.go
+        self.talk = None        # qh_talk: what is said in the bubble
+        self.bubbled = -9.0     # the last click that was for the bubble
         # what comes in
         self.moves, self.total = collections.deque(), 0
         self.hold, self.nudged = 0.0, False  # hold still until then
@@ -230,10 +235,11 @@ class Pauser:
         self.rest = REST_S
         self.accepted = None    # when they said "go on"
         self.wrote = False      # they sent something in the chat
+        self.more = False       # another call has come meanwhile
         self.waiting = 0        # calls that wait for the user to be done
         self.rounds, self.gave_up = 0, None
         self.lost = 0.0         # seconds spent waiting, in all
-        self.said = None
+        self.said, self.clicks = None, (0, -9.0)
         self._forget()
 
     def _forget(self):
@@ -281,13 +287,16 @@ class Pauser:
     def on_input(self):
         """A button, the wheel (no code) or a finger on a touchpad."""
         code, now = self.code, self.clock()
+        typing = self.talk and self.talk.typing
+        if typing and code is not None:
+            self.talk.elsewhere()
         if not self.on():
             self._old_rules().on_input()
         elif code is None:
             self._sign("scrolled", now)
         elif code < 0x140:
             self.held[code] = now
-            self._sign("clicked", now)
+            self._sign("moved" if now - self.bubbled < 0.1 else "clicked", now)
         else:
             if code == TOUCH:
                 self.finger = [now, 0]
@@ -295,25 +304,33 @@ class Pauser:
 
     def on_key(self, name):
         code, now = self.code, self.clock()
+        if code not in NOT_FOR_WINDOWS:
+            self.held[code] = now
+        self.ctrl = code in CTRL and len(self.held) == 1
+        shortcut = SUPER & self.held.keys() or \
+            code in SWITCH and ALT & self.held.keys()
+        typing = self.talk and self.talk.typing
+        if typing and shortcut:
+            self.talk.elsewhere()
         if not self.on():
-            self._old_rules().on_key(name)
+            if not typing:
+                self._old_rules().on_key(name)
             return
         if name == "esc":
             before, self.escaped = self.escaped, now
             if before is not None and now - before <= self.q.STOP_WINDOW_S:
                 self.escaped = None
                 self._old_rules().stop("you pressed Esc twice")
+                if self.talk:
+                    self.talk.stopped()
                 with self.come:
                     self.come.notify_all()
                 return
         if code in NOT_FOR_WINDOWS or not self.q.STOP_ON_KEYS:
             return
-        self.held[code] = now
-        self.ctrl = code in CTRL and len(self.held) == 1
-        self._sign("moved" if code in MODIFIERS else "shortcut" if
-                   SUPER & self.held.keys() or
-                   code in SWITCH and ALT & self.held.keys() else "typed", now)
-        if name == "enter":
+        self._sign("moved" if code in MODIFIERS else "shortcut" if shortcut
+                   else "moved" if typing else "typed", now)
+        if name == "enter" and not typing:
             threading.Thread(target=self._enter, daemon=True).start()
 
     def on_release(self, value):
@@ -331,7 +348,7 @@ class Pauser:
         if code in CTRL and self.ctrl:
             self.ctrl = False
             again, self.tapped = now - self.tapped < TWICE_S, now
-            if again:
+            if again and (self.paused or self.talk and self.talk.card):
                 self.tapped = -9.0
                 self.twice()
 
@@ -348,20 +365,42 @@ class Pauser:
         self.wrote = self.waiting > 0
         self.go()
 
-    def go(self, clicked=False):
-        """The user says "go on". `clicked`: on the banner, so that this
-        click was for no window."""
+    def go(self):
+        """The user says "go on"."""
         with self.come:
-            now = self.clock()
-            self.accepted = now
-            if clicked and self.clicks[1] > now - 0.6:
-                self.events = [e for e in self.events
-                               if e != ("clicked", self.clicks[1])]
-                if self.clicks[0] == 1:  # there was no other
-                    for kinds in self.did.values():
-                        kinds.pop("clicked", None)
-                    self.did = {w: k for w, k in self.did.items() if k}
+            self.accepted = self.clock()
             self.come.notify_all()
+
+    def on_bubble(self):
+        """The last click was for the bubble, not for a window. (Says the
+        bubble: mostly a moment after the watcher, but not always.)"""
+        with self.come:
+            self.bubbled = now = self.clock()
+            if self.clicks[1] < now - 0.6:
+                return
+            self.events = [e for e in self.events
+                           if e != ("clicked", self.clicks[1])]
+            if self.clicks[0] == 1:  # there was no other
+                for kinds in self.did.values():
+                    kinds.pop("clicked", None)
+                self.did = {w: k for w, k in self.did.items() if k}
+            self.clicks = self.clicks[0] - 1, -9.0
+
+    def another(self):
+        """The AI, or its app for the user, makes another call: one that
+        waits would hold it up."""
+        with self.come:
+            self.more = self.waiting > 0
+            self.come.notify_all()
+
+    def waits(self, more, since=None):
+        """A call begins (1) or ends (-1) to wait for the user."""
+        with self.come:
+            self.waiting += more
+            if more > 0:
+                self.more = False
+            if since is not None:
+                self.lost += self.clock() - since
 
     def _sign(self, kind, now):
         """The user did something."""
@@ -371,13 +410,13 @@ class Pauser:
                 self.events.append((kind, now))
                 if self.accepted and now - self.accepted > 0.1:
                     self.accepted, self.wrote = None, False
-            if not self.paused:
-                self.clicks = 0, -9.0
-            if kind == "clicked":
-                self.clicks = self.clicks[0] + 1, now
             if self.paused:
+                if kind == "clicked":
+                    self.clicks = self.clicks[0] + 1, now
                 return
             self.paused, self.since, self.count = True, now, self.count + 1
+            self.clicks = int(kind == "clicked"), \
+                now if kind == "clicked" else -9.0
             self.accepted, self.wrote, self.said = None, False, None
             self.rest = min(REST_MAX_S, self.rest * 2) \
                 if now - self.went_on < AT_ONCE_S else REST_S
@@ -446,7 +485,7 @@ class Pauser:
             self.did.setdefault(wid, {})[kind] = when
         if not self.did and (self.before is None or
                              now - self.before[2] > PICTURE_S):
-            self.before = q.screen_picture(ctx) + (now,)
+            self.before = q.screen_picture(ctx) + (now, q.settle_mask()[0])
 
     def _windows(self):
         snapshot = self.q._windows_snapshot(self.ctx)
@@ -463,6 +502,8 @@ class Pauser:
         """(paused | going | offer | free, what it says to that)."""
         now = self.clock()
         still = 0.0 if self._holds(now) else now - self.last
+        if self.talk and self.talk.holds():
+            return "paused", ""
         if self.accepted:
             return ("free" if still >= ACCEPTED_S else "going"), ""
         home, front = (w or {} for w in (self.home, self.front))
@@ -481,6 +522,8 @@ class Pauser:
     def _end(self, forget=False):
         self.paused, self.pending = False, True
         self.went_on = self.clock()
+        if self.waiting:
+            self.q._cue["over"] = False  # its app may think the turn is over
         self.ctx.pop("paused", None)
         if forget:
             self._forget()
@@ -510,8 +553,6 @@ class Pauser:
 
     def patience(self):
         name = str(self.ctx.get("client") or "")
-        if "claude" in name and self.ctx.get("_in_code"):
-            return PROGRAM_S
         return next(s for word, s in PATIENCE_S if word in name)
 
     def wait(self):
@@ -523,7 +564,7 @@ class Pauser:
             max(call + self.patience(), start + LEAST_WAIT_S)
         tell = start + 5
         with self.come:
-            self.waiting += 1
+            self.waits(1)
             self.said = None
             try:
                 while self.paused:
@@ -532,11 +573,13 @@ class Pauser:
                         return q.err_result(q.STOP_MESSAGE)
                     if self.wrote:
                         self.wrote = False
+                        return self._answer("paused", IN_THE_CHAT)
+                    if self.talk and self.talk.unread:
+                        return self._answer("paused", self.talk.read())
+                    if self.more:
                         return self._answer(
-                            "paused", "The user has just written to you in "
-                            "the chat, so nothing more was done. Read that "
-                            "first: it comes with this result or right after "
-                            "your turn.")
+                            "paused", "PAUSED: the user has the mouse. Another"
+                            " call came meanwhile, so this one ends here.")
                     if now >= end:
                         self.rounds += self.gave_up != call
                         self.gave_up = call
@@ -556,8 +599,7 @@ class Pauser:
                     self.come.wait(0.04)
                 self.rounds = 0
             finally:
-                self.waiting -= 1
-                self.lost += self.clock() - start
+                self.waits(-1, start)
         return None
 
     def _answer(self, kind, text):
@@ -693,6 +735,9 @@ class Pauser:
     def ready(self, name, args, typed=0):
         """None when this step may go out now, else the answer for the AI."""
         while True:
+            if self.talk and self.talk.unread and name not in LOOKING:
+                # it made this call before it could know that
+                return self._answer("paused", self.talk.read())
             if self.paused:
                 if name in LOOKING and self.state()[0] != "offer":
                     return None
@@ -793,6 +838,7 @@ class Pauser:
         if self._new_one():
             return "a new window came up"  # which one was the plan for?
         now, scale = self._still(1.2 if came_back else 0.35)
+        now = self._even(now, scale)
         win = q.focused_window(ctx, fresh=True) or {}
         if self.unseen:  # the AI has planned for it without seeing it
             share, moved = 0.0, True
@@ -809,6 +855,20 @@ class Pauser:
             if moved or self._other(now, scale, x, y):
                 return "what is at that place looks different now"
         return None
+
+    def _even(self, now, scale):
+        """The bubble may have been larger in one of the two pictures: blank
+        there in both."""
+        below, top, half = self.q.settle_mask()
+        if self.before and self.before[3] != below:
+            below = max(below, self.before[3])
+            middle = self.ctx["screen"].width // 2
+            now, was = now.copy(), self.before[0].copy()
+            for picture in (now, was):
+                picture[int(top * scale):int(below * scale), int(
+                    (middle - half) * scale):int((middle + half) * scale)] = 0
+            self.before = (was,) + self.before[1:]
+        return now
 
     def _new_one(self):
         """Has a window come up that may be the plan's own? One of another
