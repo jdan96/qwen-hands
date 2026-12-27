@@ -359,6 +359,54 @@ def left_during_blind_typing(s):
     only_hello(s)
 
 
+def allowed(s, how):
+    """An AI app that asks before each call: its window is Mail here."""
+    said, wrong, _ = s.hands.call("click", text="Next")
+    assert not wrong, said
+    s.user.move(1100, 420, 0.3)
+    how()
+    start = time.monotonic()
+    s.plan(("click", {"text": "Next"}))
+    said, wrong, _ = s.told(4)
+    assert not wrong, said
+    same(s.a.holds()["page"], 3, "page")
+    return "%.2f s after it" % (time.monotonic() - start)
+
+
+@case
+def allowed_by_a_click_in_the_chat(s):
+    return allowed(s, s.user.click)
+
+
+@case
+def allowed_by_a_key_in_the_chat(s):
+    return allowed(s, lambda: s.user.key("1"))
+
+
+@case
+def writing_in_the_chat_is_no_yes(s):
+    """They write to the AI while it thinks: its next call must not take the
+    keyboard away from them. Enter sends it, and lets it go on."""
+    s.hands.call("click", text="Next")
+    s.user.click(1100, 420)
+    s.user.type("and after that")
+    s.plan(("click", {"text": "Next"}))
+    time.sleep(2.2)
+    same(s.a.holds()["page"], 2, "page meanwhile")
+    same(lab.focused(), "Mail", "in front")
+    s.user.type(" save it")
+    s.user.key("enter")
+    said, wrong, _ = s.told(4)
+    assert wrong and "written to you in the chat" in said, said
+    said, wrong, _ = s.hands.call("click", text="Next")
+    assert not wrong, said
+    same(s.a.holds()["page"], 3, "page in the end")
+
+
+for _case in CASES[-3:]:
+    _case.hands = {"env": {"LAB_CHAT": "Mail"}}
+
+
 @case
 def closed_the_window(s):
     s.plan(("type_text", {"field": "Name", "text": LONG}),
@@ -395,6 +443,30 @@ def never_comes_back(s):
 
 
 never_comes_back.hands = {"env": {"LAB_PATIENCE": "6"}}
+
+
+@case
+def typed_there_and_never_says_go_on(s):
+    """The AI gets a picture with what they typed, and still has to wait."""
+    s.hands.call("click", text="Name", look_after=False)
+    s.plan(*[("click", {"text": "Next"})] * 3, ("click", {"text": "Save"}))
+    lab.until(lambda: s.a.holds().get("page") == 2)
+    s.user.click(500, 600)  # the large field below
+    s.user.type("mine")
+    page = s.a.holds()["page"]
+    said, wrong, pictures = s.told()
+    assert wrong and "PAUSED" in said and "do(fix={})" in said, said
+    same(pictures, 1, "pictures")
+    rest = time.monotonic()
+    again = s.hands.start("do", fix={})
+    s.quiet(rest, 2.5)
+    s.user.twice("ctrl")
+    said, wrong, _ = s.hands.told(again)
+    same(s.a.holds()["page"], 4 if not wrong else page, "page")
+    return said.split("\n")[0][:150]
+
+
+typed_there_and_never_says_go_on.hands = {"env": {"LAB_PATIENCE": "4"}}
 
 
 @case

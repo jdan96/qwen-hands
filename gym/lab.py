@@ -394,6 +394,10 @@ def serve(repo, pipe, sent_log):
             q.sys.stderr.flush()
             heard(self, what)
         q.qh_talk.Talk.heard = noted_too
+    if os.environ.get("LAB_CHAT"):  # this window is the AI app's own
+        q.parent_pids = lambda pid=None: {
+            w.get("pid") for w in json.loads(q.real_niri(
+                "msg", "-j", "windows")) if w["title"] == os.environ["LAB_CHAT"]}
     if os.environ.get("LAB_PATIENCE") and hasattr(q, "qh_pause"):
         q.qh_pause.PATIENCE_S = ("", float(os.environ["LAB_PATIENCE"])),
         q.qh_pause.LEAST_WAIT_S = 1.0

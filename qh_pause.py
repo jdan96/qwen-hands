@@ -30,6 +30,8 @@ FELT = 12            # counts of movement that make the hands hold still...
 HOLD_S = 0.15        # ...for so long, to see whether more of it comes
 TWICE_S = 0.45       # between two taps of Ctrl
 ACCEPTED_S = 0.3     # after "go on" the hand may still come to rest
+YES_S = 1.5          # a call that begins so soon after a click or a key or
+YES_KEYS = 2         # two in the AI's own window: that was the yes to it
 LOST_KEY_S = 20.0    # a key held for so long without any other sign: its
 #                      release was lost
 SAME = 0.85          # of the words still there: it is the same page
@@ -186,6 +188,8 @@ def client_name(params):
 
 def called(ctx, name, params):
     """A call begins."""
+    if ctx.get("pauser") and name != "hook":
+        ctx["pauser"].begins()
     meta = params.get("_meta")
     ctx["_call_at"], ctx["_call"] = time.monotonic(), name
     ctx["_token"] = meta.get("progressToken") if isinstance(meta, dict) \
@@ -241,6 +245,7 @@ class Pauser:
         self.rounds, self.gave_up = 0, None
         self.lost = 0.0         # seconds spent waiting, in all
         self.said, self.clicks = None, (0, -9.0)
+        self.row = None, 0, -9.0  # the last signs of one kind: how many, when
         self._forget()
 
     def _forget(self):
@@ -381,6 +386,22 @@ class Pauser:
             self.accepted = self.clock()
             self.come.notify_all()
 
+    def begins(self):
+        """A call begins while the user has the mouse. Some apps ask them
+        before each one: then their click on "Allow" (or the "1" they pressed)
+        says "go on" as well, and nothing more is needed for it."""
+        kind, many, when = self.row
+        if not self.paused or self.waiting or self.clock() - when > YES_S or \
+                not (kind == "clicked" or
+                     kind == "typed" and many <= YES_KEYS):
+            return
+        try:
+            win = self.q.focused_window(self.ctx, fresh=True) or {}
+            if win.get("pid") and win["pid"] in self.q.parent_pids():
+                self.go()
+        except Exception as e:
+            self.q.log("could not tell which window the click was for: %s" % e)
+
     def on_bubble(self):
         """The last click was for the bubble, not for a window. (Says the
         bubble: mostly a moment after the watcher, but not always.)"""
@@ -417,6 +438,8 @@ class Pauser:
         with self.come:
             self.last = now
             if kind != "moved":
+                self.row = kind, 1 + self.row[1] * (
+                    kind == self.row[0] and self.paused), now
                 self.events.append((kind, now))
                 if self.accepted and now - self.accepted > 0.1:
                     self.accepted, self.wrote = None, False
@@ -495,7 +518,7 @@ class Pauser:
             self.did.setdefault(wid, {})[kind] = when
         if not self.did and (self.before is None or
                              now - self.before[2] > PICTURE_S):
-            self.before = q.screen_picture(ctx) + (now, q.settle_mask()[0])
+            self.before = self._picture()
 
     def _windows(self):
         snapshot = self.q._windows_snapshot(self.ctx)
@@ -559,9 +582,16 @@ class Pauser:
             raise self.q.Paused("the user took the mouse")
 
     def seen(self):
+        if self.paused and self.home:  # they are not done yet
+            self.before = self._picture()
+            return
         with self.come:
             self.events = []
             self._forget()
+
+    def _picture(self):
+        return self.q.screen_picture(self.ctx) + (
+            self.clock(), self.q.settle_mask()[0])
 
     def patience(self):
         name = str(self.ctx.get("client") or "")
@@ -635,7 +665,8 @@ class Pauser:
                 if todo is not args:
                     ctx["_left"] = todo
                 if q.look_after_arg(args) and not self.paused and \
-                        name not in LOOKING and not ctx.get("stopped"):
+                        name not in LOOKING and not ctx.get("stopped") and \
+                        not self.away():
                     answer["content"] += q.tool_look({}, ctx)["content"]
                 return answer
             finder = ctx.get("_finder")
@@ -733,11 +764,16 @@ class Pauser:
         return result
 
     def away(self):
+        none = " No picture: the user is in another window. look() waits for "\
+            "them."
+        if self.ctx.get("_waits") == "paused":  # it ends before they are done
+            home = (self.home or {}).get("id")
+            return none if (self.paused or self.pending) and \
+                home is not None and self._front() != home else None
         if not self.paused or self.state()[0] != "offer":
             return None
         if self.wait():
-            return " No picture: the user is in another window. look() waits "\
-                "for them."
+            return none
         if not self.unsure and not self._bring_back():
             self._still(1.2)
         return None

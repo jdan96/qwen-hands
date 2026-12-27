@@ -105,8 +105,8 @@ pausing instead of stopping, questions in the bubble, voice, watching.
 - New tools for the model, few on purpose: `where` (current view and what can be reached), `go`, `ask`.
 
 ### 5. Together with the user
-- `StopLatch` gets a third state, `waiting`: a mouse move lets go at once and pauses; when the user is still, `where_am_i()` decides how to go on. Escape twice remains the real stop.
-- `ask(question, choices)`: in the bubble, answered by click, typing or voice.
+- Built: `qh_pause.py`. A mouse move lets go at once and pauses; when the user is still, the step that was cut short is done again, if the window still looks the same (pictures, then words; with the book it can be `where_am_i()`). Escape twice remains the real stop. Tried with `gym/pause.py`.
+- Built: `qh_talk.py`. `ask(question, choices)` in the bubble, answered by click or typing (voice is missing), remarks (`say`), the answer in a card, and a reply that goes into the chat of Claude Code through hooks. Tried with `gym/talk.py`.
 - `qh_watch.py`: only when switched on. Feeds the user's own actions into `learn`; `repeating(actions)` notices a pattern and offers the rest.
 - `qh_voice.py`: hold a key to talk, local recognition, words go to `go` while the user still speaks. No background service.
 - `this_and_there(words, pointer_trail)`: joins "this" and "there" with where the pointer was.
