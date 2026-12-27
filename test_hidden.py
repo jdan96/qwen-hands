@@ -66,6 +66,21 @@ class SettingsTests(unittest.TestCase):
             self.assertIsNone(qh_hidden.which(name))
 
 
+class EndTests(unittest.TestCase):
+    def test_a_program_that_was_missed_at_first_ends_too(self):
+        """While one becomes another program, its environment looks empty."""
+        program = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(program.kill)
+        looks = iter([[], [program.pid]])
+        keeper = mock.Mock(folder=tempfile.mkdtemp(), view=None, guests={},
+                           helpers=[])
+        with mock.patch.object(qh_hidden, "inhabitants",
+                               lambda *_: next(looks)):
+            qh_hidden.Keeper.end(keeper)
+        self.assertEqual(program.wait(5), -signal.SIGKILL)
+        self.assertFalse(os.path.exists(keeper.folder))
+
+
 @unittest.skipUnless(shutil.which("sway") and shutil.which("dbus-daemon")
                      and os.access(qh_hidden.SEAT, os.X_OK),
                      "needs sway and hidden/build.sh")

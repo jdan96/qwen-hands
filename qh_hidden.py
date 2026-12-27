@@ -872,6 +872,8 @@ class Keeper:
                 time.sleep(0.02)
                 self.reap()
         self.stop(self.helpers)
+        # one that was just becoming another program looked like nobody's
+        signal_all(inhabitants(self.folder, guests, helpers), signal.SIGKILL)
         remove(self.folder)
 
 
