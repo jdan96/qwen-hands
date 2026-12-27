@@ -110,6 +110,9 @@ class _Api:
         fn.__name__ = name
         return fn
 
+_loads = json.loads  # windows() used to be text: json.loads(api.windows())
+json.loads = lambda s, *a, **k: s if isinstance(s, list) else _loads(s, *a, **k)
+
 api = _Api(%(names)r)
 sys.path += %(packages)r
 if os.path.isdir(%(skills)r):  # saved skills import each other; last, so

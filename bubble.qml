@@ -25,6 +25,12 @@ QtObject {
     property string stateFile: Qt.application.arguments[Qt.application.arguments.length - 1]
     readonly property real size: parseFloat(Qt.application.arguments[Qt.application.arguments.length - 3]) || Math.min(1.35, Math.max(1, top.screen.height / 1080))
     readonly property int under: parseInt(Qt.application.arguments[Qt.application.arguments.length - 2]) || 0  // a bar's height
+    readonly property string on: Qt.application.arguments[Qt.application.arguments.length - 4]  // the AI's screen; "": any
+    readonly property var home: Qt.application.screens.find(s => s.name === on) || Qt.application.screens[0]
+    // a screen came, went or moved: quit, and the server starts it on the right one
+    readonly property string layout: Array.from(Qt.application.screens).map(s => s ? [s.name, s.virtualX, s.virtualY].join() : "").join(";")
+    property string had: ""
+    onLayoutChanged: if (had === "") had = layout; else if (layout !== had && !orphan) Qt.quit()
     property bool show: false      // the target mark too
     property string beat: ""
     property double heard: Date.now()
@@ -86,6 +92,7 @@ QtObject {
     property Timer bye: Timer { interval: 220; onTriggered: Qt.quit() }
 
     property Window top: Window {
+        screen: app.home; x: app.home.virtualX; y: app.home.virtualY  // without a place Qt picks another
         visible: true              // always: with its last window Qt would end
         color: "transparent"
         width: 500 * app.size; height: Math.max(60, sheet.visible ? card.height + 24 : 0) * app.size
@@ -99,6 +106,7 @@ QtObject {
         Banner { id: banner; visible: !app.hide; scale: app.size; transformOrigin: Item.TopLeft; knob: mode === "offer" && !hearing ? 70 : 0; card: sheet.visible ? card.shown : 0 }
     }
     property Window knob: Window {   // "Go on", over the right end of the banner
+        screen: app.home; x: app.home.virtualX; y: app.home.virtualY
         visible: banner.mode === "offer" && !banner.away && !banner.hearing && !app.open && !app.hide
         onVisibleChanged: if (visible) press.since = Date.now()
         color: "transparent"
@@ -130,6 +138,7 @@ QtObject {
         FontLoader { id: face; source: "font/Outfit-Regular.ttf" }
     }
     property Window sheet: Window {   // the card, exactly its size
+        screen: app.home; x: app.home.virtualX; y: app.home.virtualY
         visible: app.open && !banner.away && !app.hide
         color: "transparent"
         width: 466 * app.size; height: Math.max(40, Math.ceil(card.height)) * app.size
@@ -159,6 +168,7 @@ QtObject {
     }
     property Timer off: Timer { interval: 20; onTriggered: app.tell({tall: 0}) }   // nothing takes a click there now
     property Window whole: Window {
+        screen: app.home; x: app.home.virtualX; y: app.home.virtualY
         visible: app.show
         color: "transparent"
         flags: Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus

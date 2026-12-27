@@ -155,14 +155,28 @@ class TakingTheMouseTests(Case):
             self.assertFalse(self.pauser.paused)
             self.assertNotIn("stopped", self.ctx)
 
-    def test_without_a_banner_it_stops_as_before(self):
+    def test_without_a_banner_it_waits_a_moment_or_stops(self):
         q._popup.missing = True
-        with mock.patch.object(q, "ai_active", lambda: True):
-            latch = q.StopLatch(self.ctx, active=lambda: True)
-            self.pauser.latch = latch
+        self.pauser.latch = q.StopLatch(self.ctx, active=lambda: True)
+        self.pauser.on_move(90)
+        self.assertNotIn("stopped", self.ctx)
+        self.assertTrue(q.wait_for_user(self.ctx))
+        with mock.patch.object(q, "STOP_AFTER_S", 0):  # QWEN_HANDS_PAUSE=0
             self.pauser.on_move(90)
         self.assertTrue(self.ctx["stopped"])
         self.assertFalse(self.pauser.paused)
+
+    def test_never_a_pause_and_that_wait(self):
+        """A touch from the time when the banner was away holds nothing up
+        once it is back."""
+        self.ctx["user_at"] = self.ctx["typed_at"] = time.monotonic()
+        start = time.monotonic()
+        self.assertFalse(q.wait_for_user(self.ctx))
+        self.assertFalse(q.hands_off(self.ctx))
+        self.assertLess(time.monotonic() - start, 0.1)
+        self.pauser.on_move(90)
+        self.assertTrue(self.goes_on())
+        self.assertFalse(q.hands_off(self.ctx))
 
     def test_escape_twice_is_the_real_stop_also_in_a_pause(self):
         self.pauser.on_move(90)
@@ -587,6 +601,37 @@ def lab_missing():
 
 @unittest.skipIf(lab_missing(), "needs sway, grim, qml6, layer-shell-qt and "
                  "hidden/build.sh")
+class SelfTestTests(unittest.TestCase):
+    """check.py --mouse"""
+
+    def test_it_sees_the_users_mouse(self):
+        """Where they pause the AI, the pause must not keep that to itself."""
+        import check
+
+        def watcher(ctx):
+            def user():
+                latch = q.new_latch(ctx)
+                latch.on_move(5)
+                latch.on_key("esc")
+            threading.Timer(1.1, user).start()
+        with mock.patch.object(q, "make_context", lambda fake: {"fake": None}), \
+                mock.patch.object(q, "start_evdev_watcher", watcher), \
+                mock.patch.object(q, "noctalia_popup", lambda: False), \
+                mock.patch.object(q._popup, "command", lambda env=None: "qml"), \
+                mock.patch.object(q, "desktop", return_value=types.
+                                  SimpleNamespace(name="kde")), \
+                mock.patch.object(check, "line") as line, \
+                mock.patch("builtins.print"), mock.patch.dict(os.environ):
+            os.environ.pop("QWEN_HANDS_NO_CUE", None)
+            os.environ.pop("QWEN_HANDS_PAUSE", None)
+            self.assertTrue(q.talks())
+            check.your_input(q)
+            self.assertTrue(q.talks())
+        self.assertEqual([c[0] for c in line.call_args_list],
+                         [(True, "your mouse", "seen"),
+                          (True, "your Esc key", "seen")])
+
+
 class DesktopTests(unittest.TestCase):
     """With real windows. All cases: python3 gym/pause.py"""
 

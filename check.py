@@ -76,7 +76,9 @@ def main():
     def screen():
         s = q.Screen(None)
         s.ensure()
-        return "%dx%d" % (s.width, s.height)
+        return "%dx%d%s" % (s.width, s.height, "" if len(d.outputs()) < 2 else
+                            ", %s: one of %d, and the only one the AI uses" % (
+                                q.primary_output_name(), len(d.outputs())))
 
     def picture():
         s = q.Screen(None)
@@ -133,6 +135,7 @@ def your_input(q):
             seen.add("move")
 
     latch, q.StopLatch = q.StopLatch, Seen
+    talks, q.talks = q.talks, lambda: False  # a pause would keep it to itself
     try:
         ctx = q.make_context(None)
         q.start_evdev_watcher(ctx)
@@ -143,9 +146,9 @@ def your_input(q):
         while time.monotonic() < end and not {"move", "esc"} <= seen:
             time.sleep(0.05)
     finally:
-        q.StopLatch = latch
+        q.StopLatch, q.talks = latch, talks
     line("move" in seen, "your mouse", "seen" if "move" in seen else
-         "NOT seen: moving it would not stop the AI")
+         "NOT seen: the AI would not notice when you take it")
     line("esc" in seen, "your Esc key", "seen" if "esc" in seen else "NOT seen")
 
 

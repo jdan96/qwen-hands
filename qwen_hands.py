@@ -415,21 +415,48 @@ def left_view(ctx):
     return True
 
 
+def with_text(picture, text):
+    """The result of tool_look with `text` before the picture."""
+    if text and text != "done." and not picture.get("isError"):
+        picture["content"].insert(0, {"type": "text", "text": text})
+    return picture
+
+
+def failed(ctx, result, look_after):
+    """An action that did not find its target: with the screen as it is now,
+    or the model needs another call to see it."""
+    if not look_after or not result.get("isError") or ctx.get("stopped"):
+        return result
+    picture = with_text(tool_look({"small": look_after == "small"}, ctx),
+                        _text_of(result))
+    if picture.get("isError"):
+        return result
+    picture["isError"] = True
+    return picture
+
+
 def finish(ctx, look_after, text, may_skip=True):
     """The end of an acting tool: with look_after, wait for the screen and
     return a picture, or a short text when the screen surely did not change;
     without, return `text`. look_after "small" sends a small picture;
     "changed" sends only the part of the screen that changed; "window"
     zooms to the focused window, and later pictures stay there."""
+    text = with_notes(ctx, text)
     if not look_after:
         return {"content": [{"type": "text", "text": text}]}
     away = qh_pause.away(ctx)
     if away:
         return {"content": [{"type": "text", "text": text + away}]}
+
+    def look(args):
+        return with_text(tool_look(args, ctx), text)
     changed = settle(ctx)
+    if ctx.get("stopped"):
+        return err_result(STOP_MESSAGE + " What this call asked for was done "
+                          "just before.")
     guide_do(ctx, "arrived")
     view = None
-    if look_after == "window" and not ctx.get("stopped"):
+    if look_after == "window":
         view, _ = focused_window_rect(ctx)  # not found: the usual picture
         if view == ctx["map"].rect:
             view = None
@@ -437,7 +464,7 @@ def finish(ctx, look_after, text, may_skip=True):
         ctx["_view"] = (view, (focused_window(ctx) or {}).get("id"))
         ctx.pop("_auto_crop", None)
         ctx["_look_rect"] = view
-        return tool_look({}, ctx)
+        return look({})
     if left_view(ctx):
         ctx["map"].refresh_default()
         changed = True  # what the model saw last is not in front any more
@@ -458,14 +485,14 @@ def finish(ctx, look_after, text, may_skip=True):
             if (x1 - x0) * (y1 - y0) <= CHANGED_MAX_SHARE * sw * sh:
                 ctx["_look_rect"] = (x0, y0, x1 - x0, y1 - y0)
                 ctx["_auto_crop"] = True
-                result = tool_look({}, ctx)
+                result = look({})
                 if not result.get("isError"):
                     result["content"][-1]["text"] = (
                         "Only the part that changed is shown; look() shows "
                         "the whole screen. " + result["content"][-1]["text"])
                 return result
-        return tool_look({}, ctx)
-    return tool_look({"small": True} if look_after == "small" else {}, ctx)
+        return look({})
+    return look({"small": True} if look_after == "small" else {})
 
 
 CHANGED_PAD = 48          # screen pixels around the changed tiles
@@ -615,6 +642,14 @@ STOP_MESSAGE = ("The user took over. Do nothing more. End your turn, say "
                 "the window where they chat with you, to let you go on.")
 
 
+def stopped_after(done, total, inside=False):
+    """The answer of a plan that the user stopped. `inside`: in the middle of
+    a step, not between two."""
+    return err_result("%s %d of the %d steps ran%s." % (
+        STOP_MESSAGE, done, total,
+        "; the next one may be half done" if inside else ""))
+
+
 class Stopped(RuntimeError):
     """Raised instead of pressing or scrolling when the AI may not act."""
 
@@ -633,7 +668,53 @@ def may_act(ctx):
                       "you: nothing more was done. Tell the user.")
     if ctx.get("stopped"):
         raise Stopped(STOP_MESSAGE)
+    if ctx.get("fake") is None and \
+            getattr(desktop(), "changed", False) is True:
+        why = screens_changed(ctx)  # in the middle of this call
+        if why:
+            raise Stopped(why)
     qh_pause.gate(ctx)
+
+
+USER_QUIET_S = 0.3   # the AI goes on this long after a push of the user's
+USER_WAIT_S = 3.0    # ... and at the latest after this (a mouse that drifts)
+TYPING_QUIET_S = 2.0  # they are typing: a click now would take their next
+TYPING_WAIT_S = 15.0  # letters into another window, so it waits longer
+
+
+def pauses(ctx):
+    """Do the hands pause here when the user takes the mouse (qh_pause)?
+    Where they cannot, they wait a moment instead: the next two."""
+    return bool(ctx.get("pauser")) and not _popup.missing
+
+
+def wait_for_user(ctx):
+    """A push of the mouse or a key of the user's does not stop the AI
+    (StopLatch), but it does nothing meanwhile. True when it had to wait."""
+    if pauses(ctx):
+        return False
+    start, waited = time.monotonic(), False
+    while not ctx.get("stopped") and time.monotonic() < max(
+            min(start + USER_WAIT_S,
+                ctx.get("user_at", -USER_QUIET_S) + USER_QUIET_S),
+            min(start + TYPING_WAIT_S,
+                ctx.get("typed_at", -TYPING_QUIET_S) + TYPING_QUIET_S)):
+        waited = True
+        time.sleep(0.01)
+    return waited
+
+
+def hands_off(ctx):
+    """Before a button goes down or up: when the user has touched something
+    since the last time, wait until they are done and put the pointer back
+    where it was aimed. True when they had."""
+    if ctx.get("user_at", 0) <= ctx.get("_user_seen", 0) or pauses(ctx):
+        return False
+    wait_for_user(ctx)
+    ctx["_user_seen"] = ctx["user_at"]
+    if not ctx.get("stopped"):
+        ctx["pointer"].nudge()
+    return True
 
 
 def stoppable(func):
@@ -651,13 +732,20 @@ def stoppable(func):
 
 def say_why(ctx, result):
     """Put what the user did into a stop message, so that nobody has to guess
-    whether it was a false alarm."""
+    whether it was a false alarm. Esc or a spoken "stop" ends it all; who
+    moves the mouse only wants the mouse."""
     why = ctx.get("stopped_why")
     for item in result.get("content", ()) if why else ():
         if item.get("text", "").startswith(STOP_MESSAGE):
             item["text"] = item["text"].replace(
                 "The user took over.", "The user took over: %s." %
                 why.replace("you ", "they "), 1)
+            if "mouse" in why:
+                item["text"] = item["text"].replace(
+                    "Do nothing more. End your turn",
+                    "Do not use the mouse, keyboard or screen again, with any "
+                    "tool or command. Work that needs none of them may go on. "
+                    "Then end your turn", 1)
     return result
 
 
@@ -809,10 +897,14 @@ def real_elements(ctx):
         if win_err:
             return None, win_err
         Atspi.set_timeout(300, 1000)  # ms for an answer, for a new app
-        desktop = Atspi.get_desktop(0)
+        # on Wayland Qt counts "screen" places from its monitor's corner and
+        # GTK 4 has none: ask for places in the window. X11 has real ones
+        coords = Atspi.CoordType.SCREEN if desktop().name == "x11" \
+            else Atspi.CoordType.WINDOW
+        root = Atspi.get_desktop(0)
         app = None
-        for i in range(desktop.get_child_count()):
-            candidate = desktop.get_child_at_index(i)
+        for i in range(root.get_child_count()):
+            candidate = root.get_child_at_index(i)
             if candidate is None:
                 continue
             try:
@@ -857,8 +949,7 @@ def real_elements(ctx):
                     if role in ELEMENT_ROLES:
                         comp = node.get_component_iface()
                         if comp is not None:
-                            extents = comp.get_extents(
-                                Atspi.CoordType.SCREEN)
+                            extents = comp.get_extents(coords)
                             name = (node.get_name() or "")[:200]
                             elements.append({
                                 "role": role,
@@ -1301,7 +1392,8 @@ class Screen:
         """Read the outputs again now and then: one may have been plugged in,
         turned off or rescaled. Keeps the old values when that fails."""
         if self.fake or not self.width or \
-                time.monotonic() - self.checked < SCREEN_RECHECK_S:
+                time.monotonic() - self.checked < SCREEN_RECHECK_S and \
+                getattr(desktop(), "changed", False) is not True:
             return
         try:
             self.ensure(again=True)
@@ -1354,6 +1446,23 @@ class Screen:
         self.y = int(logical.get("y") or 0) - top
         self.checked = time.monotonic()
         self.width, self.height = w, h
+        if not self.fake and getattr(desktop(), "changed", False) is True:
+            desktop().changed = False
+
+
+def screens_changed(ctx):
+    """None, or an error text when the outputs are not what they were."""
+    screen = ctx["screen"]
+    was = screen.place()
+    screen.refresh()
+    if not was[0] or screen.place() == was:
+        return None
+    # the last picture's coordinates mean nothing on the new screen
+    ctx["map"].refresh_default()
+    for old in ("win_origins", "_elements", "_view", "_nav"):
+        ctx.pop(old, None)
+    return ("the screens changed (now %dx%d), so nothing was done; look again "
+            "first." % screen.place()[:2])
 
 
 class Map:
@@ -1431,6 +1540,13 @@ class Map:
 POINTER_BUTTONS = ("left", "right", "middle")
 GLIDE_STEP_S = 0.008  # one glide step, in seconds (~8 ms)
 GLIDE_MIN_STEPS = 10  # SPEC: a drag glide has at least 10 steps
+# With QWEN_HANDS_LOOP=1, before a way this long (pixels), a small loop shows
+# the user where the pointer is. (Off: it costs more than half a second.)
+LOOP = os.environ.get("QWEN_HANDS_LOOP", "0") not in ("", "0")
+LOOP_FROM = 150
+LOOP_R = 22           # ... its radius,
+LOOP_S = 0.3          # ... how long it takes,
+LOOP_GLIDE_S = 0.25   # ... and at least so long the way, to be followed
 
 
 class Pointer:
@@ -1450,9 +1566,12 @@ class Pointer:
         self.ui = None     # evdev.UInput, created lazily by ensure()
         self.x = None      # last known pointer position, screen pixels
         self.y = None
+        self.moved_at = 0.0  # when it went there
+        self.down = None   # the button held now
         self.axes = None   # the layout size the device was made for
         self.sent = None   # what the device was told last
         self._ensure_lock = threading.Lock()
+        self._writing = threading.RLock()  # nudge() comes from another thread
 
     def ensure(self):
         """Create the UInput device on first real use (never in fake mode).
@@ -1516,23 +1635,38 @@ class Pointer:
         """Move to a screen pixel; record it in fake mode."""
         self.ensure()
         x, y = int(round(x)), int(round(y))
-        self.x, self.y = x, y
+        self.moved_at = time.monotonic()
         if self.ui is None:
+            self.x, self.y = x, y
             self.fake.record("pointer", x=x, y=y)
             return
-        screen = self.ctx["screen"]
-        x, y = screen.x + x, screen.y + y
-        # the kernel drops a value that equals the last one sent: when the
-        # user moved the mouse since, the same place again would be no move
-        # at all, and the click would land where they left the pointer
-        steps = [(x, y)]
-        if self.sent == (x, y):
-            steps = [(x - 1 if x > 0 else x + 1, y), (x, y)]
-        for x, y in steps:
-            self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_X, x)
-            self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_Y, y)
+        screen, ec = self.ctx["screen"], self.evdev.ecodes
+        with self._writing:
+            self.x, self.y = x, y
+            x, y = screen.x + x, screen.y + y
+            # the kernel drops a value that equals the last one sent: when the
+            # user moved the mouse since, the same place again would be no
+            # move at all, and the click would land where they left the pointer
+            if self.sent == (x, y):
+                self._write((ec.EV_ABS, ec.ABS_X, x - 1 if x > 0 else x + 1),
+                            (ec.EV_ABS, ec.ABS_Y, y))
+            self._write((ec.EV_ABS, ec.ABS_X, x), (ec.EV_ABS, ec.ABS_Y, y))
+            self.sent = x, y
+
+    def _write(self, *events):
+        with self._writing:
+            for event in events:
+                self.ui.write(*event)
             self.ui.syn()
-        self.sent = x, y
+
+    def nudge(self):
+        """One pixel aside and back, for programs that hid the pointer."""
+        with self._writing:
+            x, y = self.x, self.y
+            if x is None:
+                return
+            self.move(x - 1 if x else 1, y)
+            self.move(x, y)
 
     def button(self, name, down):
         """Press (`down` true) or release a button by name; fake-mode only
@@ -1544,12 +1678,12 @@ class Pointer:
         if down:
             may_act(self.ctx)
             qh_pause.aim(self.ctx)
+        self.down = name if down else None
         if self.ui is None:
             self.fake.record("button", button=name, down=bool(down))
             return
         code = getattr(self.evdev.ecodes, "BTN_%s" % name.upper())
-        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_KEY, code, 1 if down else 0))
 
     def key(self, key_name, down):
         """Press or release a keyboard key (an evdev KEY_* name), real mode."""
@@ -1557,8 +1691,7 @@ class Pointer:
         if down:
             may_act(self.ctx)
         code = getattr(self.evdev.ecodes, key_name)
-        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_KEY, code, 1 if down else 0))
 
     def key_code(self, code, down, undo=False):
         """Press or release a key by its evdev number, real mode. `undo`:
@@ -1566,8 +1699,7 @@ class Pointer:
         self.ensure()
         if down and not undo:
             may_act(self.ctx)
-        self.ui.write(self.evdev.ecodes.EV_KEY, code, 1 if down else 0)
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_KEY, code, 1 if down else 0))
 
     def escape(self):
         """Tap Esc, also after a stop: it calls off a drag."""
@@ -1590,9 +1722,40 @@ class Pointer:
         if self.ui is None:
             self.fake.record("wheel", notches=int(notches))
             return
-        self.ui.write(self.evdev.ecodes.EV_REL, self.evdev.ecodes.REL_WHEEL,
-                            int(notches))
-        self.ui.syn()
+        self._write((self.evdev.ecodes.EV_REL, self.evdev.ecodes.REL_WHEEL,
+                     int(notches)))
+
+    def where(self):
+        """Where the pointer is: the user may have moved it since. (A pause
+        says no more by now whether they did.)"""
+        ask = getattr(desktop(), "cursor", None)
+        if ask and (self.x is None or self.ctx.get("pauser") or
+                    self.ctx.get("user_at", 0) > self.moved_at):
+            try:
+                return ask() or (self.x, self.y)
+            except Exception as e:
+                log("the place of the pointer is not known: %r" % e)
+        return self.x, self.y
+
+    def loop(self, x, y):
+        """Before the long way to (x, y): a small circle where the pointer is
+        now, so that the user finds it and can follow. True when done."""
+        if not LOOP or self.ctx.get("fake") is not None or self.down:
+            return False
+        x0, y0 = self.where()
+        if x0 is None or math.hypot(x - x0, y - y0) < LOOP_FROM:
+            return False
+        side = LOOP_R if y0 < self.ctx["screen"].height / 2 else -LOOP_R
+        steps = int(LOOP_S / GLIDE_STEP_S)
+        for i in range(1, steps + 1):
+            if self.ctx.get("stopped"):
+                return True
+            qh_pause.gate(self.ctx)
+            turn = 2 * math.pi * i / steps
+            self.move(x0 + LOOP_R * math.sin(turn),
+                      y0 + side * (1 - math.cos(turn)))
+            time.sleep(GLIDE_STEP_S)
+        return True
 
     def glide(self, x, y, duration):
         """Move to (x, y) along a straight line in ~8 ms steps, easing out.
@@ -1604,6 +1767,8 @@ class Pointer:
         if self.ctx.get("stopped"):
             return
         qh_pause.gate(self.ctx)
+        if duration > 0 and self.loop(x, y):
+            duration = max(duration, LOOP_GLIDE_S)
         if duration <= 0 or self.x is None or self.y is None:
             self.move(x, y)
             return
@@ -1630,10 +1795,6 @@ class MacPointer(Pointer):
 
     ENTER, TAB, ESC = 36, 48, 53  # macOS virtual key codes
 
-    def __init__(self, ctx):
-        super().__init__(ctx)
-        self.down = None  # the button held now
-
     def warm_up(self):
         """Nothing to create: the helper starts with the first action, so an
         idle server on a Mac is only this process."""
@@ -1644,6 +1805,7 @@ class MacPointer(Pointer):
     def move(self, x, y):
         self.ensure()
         self.x, self.y = int(round(x)), int(round(y))
+        self.moved_at = time.monotonic()
         self.ui.do("move %d %d" % (self.x, self.y))
 
     def button(self, name, down):
@@ -2074,7 +2236,8 @@ def _is_number(value):
 def window_origin(ctx, win):
     if ctx.get("fake") is None and desktop().name == "x11":
         return 0, 0, None  # X11 accessibility boxes are screen pixels already
-    if ctx.get("fake") is None and desktop().name == "macos":
+    if ctx.get("fake") is None and desktop().name in ("macos", "kde") and \
+            win.get("screen_pos"):
         return win["screen_pos"][0], win["screen_pos"][1], None  # never cached
     return _window_origin(ctx, win)
 
@@ -2529,7 +2692,10 @@ def tool_focus(args, ctx):
         return err_result("focus failed (%s); call windows() to list window "
                           "ids." % e)
     if not fake:  # niri accepts an unknown id silently: check it worked
-        now = focused_window(ctx, fresh=True) or {}
+        end = time.monotonic() + 0.6  # behind a launcher that is closing
+        while (now := focused_window(ctx, fresh=True) or {}).get("id") != wid \
+                and time.monotonic() < end:
+            time.sleep(0.05)
         if now.get("id") != wid:
             return err_result("window %d did not get the focus (it may be "
                               "closed); call windows() to list window ids."
@@ -2538,6 +2704,8 @@ def tool_focus(args, ctx):
     # are stale, so the next elements()/click(mark=N) recomputes them
     ctx.pop("win_origins", None)
     note_focus(ctx)
+    ctx["_opening"] = time.monotonic()  # what comes next is meant for it
+    ctx["_named"] = wid
     if look_after:
         return finish(ctx, look_after, "done.", may_skip=False)
     return {"content": [{"type": "text", "text": "focused window %d" % wid}]}
@@ -2583,6 +2751,7 @@ def tool_open_app(args, ctx):
         return err_result("could not start the program (%s); check the "
                           "command and try again." % e)
     ctx["_sent"], text = True, "started: %s" % command
+    ctx["_opening"] = time.monotonic()  # see desktop_counts
     if before is not None:
         # already open: a single-instance app may only raise its window
         wait_s = OPEN_APP_WAIT_RUNNING_S if _app_has_window(argv, before[2]) \
@@ -2592,6 +2761,22 @@ def tool_open_app(args, ctx):
             text += "; its window is %s %r (%s)." % (
                 win.get("id"), win.get("title") or "", win.get("app_id") or "?")
             ctx["_opened"] = win.get("id")
+            if not fake and _elsewhere(ctx, win):
+                note = (" It is on another screen, where you cannot see or "
+                        "click it: focus(id) brings it here.")
+                # only the program's own new window: another may be the
+                # user's, such as a call that comes in just now
+                if win["id"] not in before[0] and not ctx.get("stopped") and \
+                        _app_has_window(argv, [win]):
+                    try:
+                        desktop().focus(win["id"])  # this brings it here too
+                        note = ""
+                    except (OSError, RuntimeError) as e:
+                        log("could not bring the new window here: %s" % e)
+                text += note
+            if win["id"] not in before[0]:
+                ctx["_named"] = win["id"]
+                ctx.setdefault("_own", set()).add(win["id"])
             note_focus(ctx)
         else:
             text += ("; no new window in %g s (it may still be loading: "
@@ -2599,6 +2784,22 @@ def tool_open_app(args, ctx):
     if look_after:
         return finish(ctx, look_after, text, may_skip=False)
     return {"content": [{"type": "text", "text": text}]}
+
+
+def _elsewhere(ctx, win=None):
+    """KDE: the middle of the window (else of the focused one) is not on the
+    AI's screen. False when that is not known."""
+    if desktop().name != "kde":
+        return False
+    if win is None:
+        win = focused_window(ctx) or {}
+    if not win.get("screen_pos"):
+        return False
+    screen = ctx["screen"]
+    screen.ensure()
+    (x, y), (w, h) = win["screen_pos"], win["layout"]["window_size"]
+    return not (0 <= x + w / 2 < screen.width and
+                0 <= y + h / 2 < screen.height)
 
 
 OPEN_APP_WAIT_S = 6.0          # longest wait for a new program's window
@@ -2722,18 +2923,81 @@ def without_banner(ctx, a, x, y, scale):
     return a
 
 
+def is_chat(ctx, win):
+    """Is it a window of the AI app, or the terminal, this server runs in?
+    Some terminals are one process for all their windows: the ones that the
+    AI has opened itself (tool_open_app) are not the chat."""
+    if ctx.get("fake") is not None or not win.get("pid"):
+        return False
+    if "_ours" not in ctx:
+        ctx["_ours"] = parent_pids()
+    return win["pid"] in ctx["_ours"] and \
+        win.get("id") not in ctx.get("_own", ())
+
+
+def desktop_counts(ctx):
+    """May words on the desktop itself be meant, though a window has the
+    focus? Only KDE says which windows cover it. Not for a field: the text
+    could go to the window. Nor while the plan is in an app, or one was opened
+    just now, or may have been: it means the words of that one."""
+    return ctx.get("fake") is None and desktop().name == "kde" and \
+        not ctx.get("_field") and not ctx.get("_words_app") and \
+        time.monotonic() - ctx.get("_opening", -99) > qh_target.WAIT_S
+
+
+def bare_desktop(ctx, win, why):
+    """The window in front is not one to look in. A widget on the desktop has
+    no window to focus: look for the words there. None = the whole screen,
+    without the windows in ctx["_covered"]; or NotHere(why)."""
+    if not desktop_counts(ctx):
+        raise qh_target.NotHere(why)
+    ctx["_covered"] = window_places(ctx)
+    ctx["_why"] = "Only the desktop was searched: " + why
+    ctx["_front"] = win.get("id"), None
+    return None
+
+
+def window_places(ctx, chat_only=False):
+    """[x, y, w, h] of all windows that show (KDE), or of the chat's."""
+    return [w["covers"] for w in json.loads(real_niri("msg", "-j", "windows"))
+            if w.get("covers") and (not chat_only or is_chat(ctx, w))]
+
+
+def without_windows(ctx, picture, rect):
+    """The picture with the windows in ctx["_covered"] blank."""
+    a, scale = picture
+    if ctx.get("_covered"):
+        a = a.copy()
+        left, top = rect[:2] if rect else (0, 0)
+        for x, y, w, h in ctx["_covered"]:
+            x0, y0, x1, y1 = (max(0, int(v * scale)) for v in (
+                x - left, y - top, x - left + w, y - top + h))
+            a[y0:y1, x0:x1] = 0
+    return a, scale
+
+
 def front_rect(ctx):
     """Screen rectangle of the window in front, where words are looked for;
     None = the whole screen (a launcher has the keyboard, or the place of the
-    window is not known)."""
+    window is not known), or the desktop: see bare_desktop."""
+    ctx["_covered"] = None
     win = focused_window(ctx)
     if not win:
+        ctx["_front"] = None, None  # for still_in_front(): none yet
+        if ctx.get("fake") is None and getattr(desktop(), "desk", False):
+            # a widget has the focus, and the chat may be beside it. (Not
+            # with a launcher: that can be over the chat)
+            ctx["_covered"] = window_places(ctx, chat_only=True)
+            ctx["_why"] = "The window the user chats with you in was left out"
         return None
-    if ctx.get("fake") is None and win.get("pid") and \
-            win["pid"] in ctx.setdefault("_ours", parent_pids()):
-        # the chat shows the words of the plan itself
-        raise qh_target.NotHere("the window in front is the one the user "
-                                "chats with you in: open or focus the app")
+    if is_chat(ctx, win):  # it shows the words of the plan itself
+        return bare_desktop(ctx, win, "the window in front is the one the "
+                            "user chats with you in: open or focus the app")
+    if ctx.get("fake") is None and _elsewhere(ctx, win):
+        return bare_desktop(ctx, win, "the window in front is on another "
+                            "screen: open or focus the app")
+    if ctx.get("_beside"):
+        return bare_desktop(ctx, win, "")
     app, was = (win.get("pid"), win.get("app_id")), ctx.get("_words_app")
     if was and app[0] != was[0] and app[1] != was[1] and \
             "portal" not in str(app[1]).lower():
@@ -2762,16 +3026,27 @@ def finder(ctx):
             last = ctx.pop("_latest", None)
             if last and last[3] == ctx.get("_acts", 0) and \
                     time.monotonic() - last[2] < 0.02:
-                if rect is None:
-                    return last[:2]
-                x, y, w, h = (int(v * last[1]) for v in rect)
-                return last[0][y:y + h, x:x + w], last[1]
-            return screen_picture(ctx, rect)
+                picture = last[:2]
+                if rect is not None:
+                    x, y, w, h = (int(v * last[1]) for v in rect)
+                    picture = last[0][y:y + h, x:x + w], last[1]
+            else:
+                picture = screen_picture(ctx, rect)
+            return without_windows(ctx, picture, rect)
+
+        def area():  # it says which windows grab() leaves out, too
+            ctx["_finder"].covered = []
+            rect = front_rect(ctx)
+            ctx["_finder"].covered = ctx.get("_covered") or []
+            return rect
         ctx["_finder"] = qh_target.Finder(
-            grab,
-            lambda: front_rect(ctx),
+            grab, area,
             lambda: bool(ctx.get("stopped")) or qh_pause.cut_short(ctx), nap)
     return ctx["_finder"]
+
+
+DESKTOP_WAIT_S = 0.5  # for words beside the window in front: all has been
+                      # still for long by then
 
 
 def by_words(args, tool="click"):
@@ -2803,11 +3078,31 @@ def target_by_words(args, ctx, words="text", seen_only=False):
         return None, err_result("optional must be true or false.")
     if seen_only:  # waiting for another app's words: the plan expects it
         ctx.pop("_words_app", None)
-    ctx.pop("_front", None)
+    ctx["_front"], ctx["_field"] = (None, None), field
+
+    def find(wait_s):
+        return qh_pause.steady(ctx, lambda: finder(ctx).find(
+            wanted, near, field, optional=optional, wait_s=wait_s,
+            seen_only=seen_only))
     try:
-        found = qh_pause.steady(ctx, lambda: finder(ctx).find(
-            wanted, near, field, optional=optional, wait_s=None
-            if wait_ms is None else wait_ms / 1000.0, seen_only=seen_only))
+        try:
+            found = find(None if wait_ms is None else wait_ms / 1000.0)
+        except qh_target.Missing as e:
+            if ctx.get("_covered"):
+                return None, err_result("%s. %s." % (e, ctx["_why"]))
+            if not ctx["_front"][1] or not desktop_counts(ctx):
+                raise  # no window was in front, or the plan means its words
+            ctx["_beside"] = True  # it is not in the window in front
+            try:
+                found = find(DESKTOP_WAIT_S)
+            except qh_target.NotThere:
+                raise e
+            finally:
+                ctx.pop("_beside")
+            if found:
+                ctx.setdefault("_notes", []).append(
+                    "%r is on the desktop, not in the window in front"
+                    % wanted[0])
     except Paused:
         raise
     except qh_target.NotThere as e:
@@ -2822,8 +3117,10 @@ def target_by_words(args, ctx, words="text", seen_only=False):
                                    % wanted[0]}]}
     if found.note:
         ctx.setdefault("_notes", []).append(found.note)
-    if ctx.get("_front"):
+    if ctx["_front"][1]:
         ctx["_words_app"] = ctx["_front"][1]
+    if not seen_only:  # what is typed next is for the desktop
+        ctx["_not_for"] = ctx["_covered"] and ctx["_front"][0]
     show_found(ctx, found)
     return found, None
 
@@ -2840,10 +3137,15 @@ def opens_another(tool, args):
 def still_in_front(ctx):
     """None, or an error when another window came in front since the words
     were found: the click would land in it."""
-    front = ctx.get("_front")
-    now = focused_window(ctx) or {}
-    if front is None or now.get("id") == front[0]:
+    front, now = ctx.get("_front"), focused_window(ctx) or {}
+    if front is None:
         return None
+    if now.get("id") == front[0]:
+        if ctx.get("_covered") is None or \
+                ctx["_covered"] == window_places(ctx, chat_only=not now):
+            return None
+        return err_result("a window came up or moved just before the click "
+                          "on the desktop, so nothing was clicked.")
     return err_result("%r came in front just before the click, so nothing "
                       "was clicked." % clean(now.get("title"), 60))
 
@@ -2912,6 +3214,12 @@ def tool_click(args, ctx):
             return err_result(error)
         # element boxes are already screen pixels: click their centre
         # directly, without the picture-to-screen mapping
+        screen = ctx["screen"]
+        screen.ensure()
+        if not (0 <= el["x"] + el["width"] // 2 < screen.width and
+                0 <= el["y"] + el["height"] // 2 < screen.height):
+            return err_result("\"%s\" is not on the screen you see, so nothing "
+                              "was clicked." % element)
         element_target = (el["x"] + el["width"] // 2,
                           el["y"] + el["height"] // 2)
 
@@ -2966,7 +3274,7 @@ def tool_click(args, ctx):
     if by_words(args):
         words, result = target_by_words(args, ctx)
         if result:
-            return result
+            return failed(ctx, result, look_after)
         element_target = int(words.x), int(words.y)
         if ctx.get("_base"):  # taken before the wait for the words
             settle_begin(ctx)
@@ -3004,8 +3312,11 @@ def tool_click(args, ctx):
     if failure:
         return failure
     note_focus(ctx)  # the click may have focused another window: expected
+    if not words:  # or it opens one, from a task bar: see desktop_counts
+        ctx["_opening"] = time.monotonic()
+        ctx["_not_for"] = None
     if look_after:
-        return finish(ctx, look_after, with_notes(ctx, "done."))
+        return finish(ctx, look_after, "done.")
     where = ("%r" % words.words) if words \
         else ("element \"%s\"" % element) if element is not None \
         else ("mark %d" % mark) if mark is not None \
@@ -3044,9 +3355,12 @@ def click_at(ctx, targets, button="left", count=1, hold_s=0, check=None,
                     pause(ctx, gap_s)  # between repeats
                 if ctx.get("stopped"):
                     return err_result(STOP_MESSAGE)
-                failure = check(ctx) if check and not c else None
-                if failure:
-                    return failure
+                for _ in range(3):
+                    failure = check(ctx) if check and not c else None
+                    if failure:
+                        return failure
+                    if not hands_off(ctx):  # else another window may be there
+                        break
                 may_act(ctx)
                 pressed = button
                 pointer.press(button)
@@ -3154,11 +3468,10 @@ def tool_go(args, ctx):
     if ctx.get("stopped"):
         return err_result(STOP_MESSAGE)
     if control is None:
-        picture = finish(ctx, look_after, "", may_skip=False)
-        picture["content"].insert(0, {"type": "text", "text":
-            "stopped on the way to %r: %s. Go on with click or run_actions; "
-            "the way is learned from that." % (clean(to, 60),
-                                               clean("; ".join(why), 300))})
+        picture = finish(
+            ctx, look_after, "stopped on the way to %r: %s. Go on with click "
+            "or run_actions; the way is learned from that." % (
+                clean(to, 60), clean("; ".join(why), 300)), may_skip=False)
         picture["isError"] = True
         return picture
     text = "%r is in view." % control[1]
@@ -3229,12 +3542,14 @@ def tool_drag(args, ctx):
     pressed = None  # not None while the button is logically pressed
     try:
         pointer.glide(sx1, sy1, glide_s)  # move to the start point
+        hands_off(ctx)
         if ctx.get("stopped"):
             return err_result(STOP_MESSAGE)
         may_act(ctx)
         pressed = button
         pointer.press(button)
         pointer.glide(sx2, sy2, glide_s)  # glide to the end point
+        hands_off(ctx)
         if ctx.get("stopped"):
             # interrupted by a stop; finally releases the button
             return err_result(STOP_MESSAGE)
@@ -3312,7 +3627,8 @@ def tool_scroll(args, ctx):
 
     note_spots(ctx, [(sx, sy)])
     may_act(ctx)
-    pointer.move(sx, sy)
+    pointer.glide(sx, sy, ms(ctx, "glide_ms") if LOOP else 0)
+    hands_off(ctx)
     pointer.wheel(-amount)  # SPEC: positive amount = down; wheel: + is up
     if look_after:
         return finish(ctx, look_after, "done.")
@@ -3380,6 +3696,13 @@ class TypingFocus:
     def check(self):
         """Before each key: raises FocusMoved."""
         qh_pause.gate(self.ctx)  # first: then the user has moved it
+        if wait_for_user(self.ctx):
+            if self.next != float("inf"):
+                self.next = 0.0  # they may have clicked elsewhere
+            note = "the user pressed a key or moved the mouse while you " \
+                "typed: check the text"
+            if note not in self.ctx.setdefault("_notes", []):
+                self.ctx["_notes"].append(note)
         if self.ctx.get("fake") is not None or self.next == float("inf") or (
                 time.monotonic() < self.next and
                 self.typed - self.sure < self.UNSEEN):
@@ -3639,8 +3962,8 @@ def tool_type_text(args, ctx):
     if args.get("field") is not None:
         failure = enter_field(args, ctx)
         if failure:
-            return failure
-    failure = focus_guard(ctx)
+            return failed(ctx, failure, look_after)
+    failure = focus_guard(ctx) or chat_guard(ctx)
     if failure:
         return failure
     chars = {} if ctx.get("fake") is not None or \
@@ -3658,6 +3981,10 @@ def tool_type_text(args, ctx):
                           "for %s, and this desktop has no other way to type "
                           "it. Leave it out or write it another way." % lacking)
     focus = ctx["_sent"] = TypingFocus(ctx)
+    # KDE's desktop opens the launcher at the first letter; the start menu
+    # has the keyboard already. (On others a launcher is no window)
+    opens = ctx.get("fake") is None and focus.window is None and \
+        desktop().name == "kde" and not desktop().menu
     try:
         for typeable, run in runs:
             if ctx.get("stopped"):
@@ -3687,10 +4014,23 @@ def tool_type_text(args, ctx):
         return err_result(str(e))
     if ctx.get("stopped"):
         return err_result(STOP_MESSAGE)
+    if opens:
+        end = time.monotonic() + 0.3
+        while not (now := focused_window(ctx, fresh=True)) and \
+                time.monotonic() < end:
+            time.sleep(0.05)
+        if now:
+            ctx.setdefault("_notes", []).append(
+                "no window had the keyboard, and the letters opened %r: look "
+                "where they went" % (now.get("title") or now.get("app_id")))
+    if "\n" in text:  # in a launcher, say
+        ctx["_opening"] = time.monotonic()
     if look_after:
         return finish(ctx, look_after, "done.")
-    return {"content": [{"type": "text",
-                         "text": "typed %d character(s)." % len(text)}]}
+    text = "typed %d character(s)." % len(text)
+    # a plan has the notes in its own answer: what its steps say is not told
+    return {"content": [{"type": "text", "text": text if "_plan" in ctx
+                         else with_notes(ctx, text)}]}
 
 
 def fields_ahead(ctx):
@@ -3751,17 +4091,28 @@ def _runs(text, chars):
     return [(ok, "".join(r)) for ok, r in runs]
 
 
-def focus_guard(ctx):
+def focus_guard(ctx, keys=""):
     """Refuse to type or press keys when the focused window changed since
     the model's last picture or click (real mode). Inside run_code its own
-    guard does this. Returns an error result, or None."""
+    guard does this. Never into a window on another screen: the model cannot
+    see it, and it may be the user's call or chat. Returns an error result,
+    or None."""
+    wait_for_user(ctx)
+    ctx.pop("_in_front", None)
+    if ctx.get("fake") is not None:
+        return None
+    now = ctx["_in_front"] = focused_window(ctx) or {}  # for chat_guard too
+    if _elsewhere(ctx, now) and not NO_WINDOW_KEYS.match(keys):
+        return err_result(
+            "the focused window %r is on another screen, where you cannot "
+            "see it, so nothing was typed. First focus your own window, or "
+            "click in it or on the desktop by points; only if this is the "
+            "one you need, focus(id) brings it here." % now.get("title"))
     seen = ctx.get("_seen_focus")
-    if ctx.get("fake") is not None or ctx.get("_in_code") or seen is None:
+    if ctx.get("_in_code") or seen is None or now.get("id") == seen[0]:
         return None
-    now = focused_window(ctx) or {}
-    if now.get("id") == seen[0]:
-        return None
-    now = focused_window(ctx, fresh=True) or {}  # not a stale event
+    # the first answer can come from an event that is not here yet
+    now = ctx["_in_front"] = focused_window(ctx, fresh=True) or {}
     if now.get("id") == seen[0]:
         return None
     # _seen_focus stays: only a look, a click or focus() accepts the new window
@@ -3826,6 +4177,35 @@ def moved_since(ctx, targets):
     return None
 
 
+def chat_guard(ctx, keys=""):
+    """Nothing goes into the chat itself, where Return would speak for the
+    user, unless this call names or opened that window: after a click that
+    did not take the keyboard it still has it. Which of the program's windows
+    is the chat is not known. Keys for the desktop go through; alt+F4 is none.
+    The same for a window beside the widget that was clicked."""
+    win = ctx.pop("_in_front", None)  # focus_guard has just asked
+    if win is None:
+        win = focused_window(ctx) or {}
+    chat = is_chat(ctx, win)
+    if not win or not chat and win.get("id") != ctx.get("_not_for") or \
+            win.get("id") == ctx.get("_named") or \
+            DESKTOP_KEYS.match(keys) or NO_WINDOW_KEYS.match(keys):
+        return None
+    return err_result("%s has the keyboard, so nothing was typed. Click in "
+                      "your own window first; only if this is the one you "
+                      "mean, name it with window=%d." % (
+                          "the program the user chats with you in" if chat else
+                          "%r, not the desktop," % clean(win.get("title"), 60),
+                          win["id"]))
+
+
+# launchers, switching windows, opening a terminal
+DESKTOP_KEYS = re.compile(r"(?i).*(super|logo|meta)|(ctrl\+alt|alt\+ctrl)\+|"
+                          r"alt\+(shift\+)?(tab|space|f[1-3])$")
+# the volume, a screenshot: no window gets these
+NO_WINDOW_KEYS = re.compile(r"(?i)(.*\+)?(xf86\w+|print)$")
+
+
 def note_focus(ctx):
     """Remember the focused window as the one the model now expects."""
     if ctx.get("fake") is None and not qh_pause.noted_later(ctx):
@@ -3885,7 +4265,7 @@ def tool_press(args, ctx):
     hold_s, error = hold_arg(args, ctx, PRESS_HOLD_MS)
     if error:
         return error
-    failure = focus_guard(ctx)
+    failure = focus_guard(ctx, keys) or chat_guard(ctx, keys)
     if failure:
         return failure
     parts = keys.split("+")
@@ -3907,6 +4287,8 @@ def tool_press(args, ctx):
             codes[-1] = spot[0]  # e.g. ctrl+z on an AZERTY layout
     if key.lower() in ("return", "enter", "kp_enter"):
         ctx["_nav"] = True  # Return may load a page: settle waits for it
+    if opens_another("press", args):
+        ctx["_opening"] = time.monotonic()
     if ctx.get("fake") is None and all(codes) and \
             os.environ.get("QWEN_HANDS_KEYS", "uinput") != "wtype":
         pointer = ctx["pointer"]
@@ -4384,13 +4766,17 @@ TOOLS = [
                        "you go on from there. Points refer to the picture "
                        "you have now: use them only for what is in it. "
                        "Stops at the first action that fails and says which. "
-                       "Between actions it waits for the screen only where "
-                       "needed (after a click, open_app, focus, Return or a "
-                       "key combo, or when the kind of action changes); add "
-                       "\"settle\": true or false to an action to choose. "
+                       "No waits are needed after a click or a key, nor at "
+                       "the end: it waits for the screen by itself (after a "
+                       "click, open_app, focus, Return or a "
+                       "key combo, or when the kind of action changes; add "
+                       "\"settle\": true or false to an action to choose). "
+                       "Only for what comes later than half a second, such "
+                       "as a reply, add a step: "
                        "{\"tool\": \"wait\", \"args\": {\"text\": \"Saved\"}} "
-                       "waits for words, {\"ms\": 2000, \"until_change\": "
-                       "true} for a change, {\"ms\": 500} for a time.",
+                       "waits for words, {\"ms\": 5000, \"until_change\": "
+                       "true} for one more change after the click's own, "
+                       "{\"ms\": 500} always takes the whole time.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4508,10 +4894,12 @@ TOOLS = [
                        "it, coordinates are SCREEN pixels. Functions: "
                        "api.grab(region=[x, y, w, h]) -> {'image': Pillow "
                        "image, 'x', 'y', 'w', 'h'}; api.click(points=[[x, y]], "
-                       "button='left'); api.move(x=, y=); api.drag(x1=, y1=, "
+                       "button='left') or api.click(text='Save'); api.move(x=, y=); api.drag(x1=, y1=, "
                        "x2=, y2=); api.scroll(x=, y=, amount=); "
                        "api.type_text(text=); api.press(keys='ctrl+s'); "
-                       "api.windows(); api.focus(id=); api.elements(); "
+                       "api.windows() -> [{'id', 'app', 'title', 'focused'}]; "
+                       "api.focus(id=); api.elements() -> [{'role', 'name', "
+                       "'x', 'y', 'width', 'height'}]; "
                        "api.settle() (wait for the screen to settle); "
                        "api.wait(ms=). A failed call raises SandboxError. "
                        "print() what you want to read back (first 4000 "
@@ -4734,12 +5122,13 @@ def tool_run_actions(args, ctx):
         return err_result(str(e))
     before = None
     failure = None
+    opened = []
     ctx.pop("_rest", None)
     if len(actions) > 1 and shown(ctx):
         _popup.plan([step_words(a["tool"], a.get("args")) for a in actions])
     for i, action in enumerate(actions, 1):
         if ctx.get("stopped"):
-            return err_result(STOP_MESSAGE)
+            return stopped_after(i - 1, len(actions))
         last = i == len(actions)
         wait = (look_after and not ctx.get("stopped")) if last else \
             _settle_after(action, actions[i])
@@ -4785,6 +5174,8 @@ def tool_run_actions(args, ctx):
             ctx.pop("_plan", None)
             ctx.pop("_ahead", None)
         if result.get("isError") or ctx.get("_waits") == "answered":
+            if ctx.get("stopped"):
+                return stopped_after(i - 1, len(actions), inside=True)
             waits = ctx.get("_waits")  # the user took the mouse, or decides
             if ctx.get("_left"):  # a part of it was done before that
                 actions = actions[:i - 1] + [dict(
@@ -4797,12 +5188,16 @@ def tool_run_actions(args, ctx):
                 "has its answer" if waits == "answered" else
                 "was not done" if waits else "failed", _text_of(result))
             break
+        if action["tool"] == "open_app":  # its window's id
+            opened.append(_text_of(result).rstrip("."))
         if wait and not last:
             settle(ctx)  # a launcher or menu opens before the next key
         if not last and (wait or by_words(actions[i].get("args") or {},
                                           actions[i]["tool"])) and \
                 action["tool"] in ("open_app", "press", "click"):
             note_focus(ctx)  # it may have opened a window: expected
+    if ctx.get("stopped") and not failure:
+        return stopped_after(len(actions), len(actions))
     if not failure and len(actions) > 1 and shown(ctx):
         _popup.done()
     answered = failure and waits == "answered"
@@ -4841,6 +5236,8 @@ def tool_run_actions(args, ctx):
         if not ctx.get("stopped"):
             text += " But %s did not appear, so check whether it worked." % \
                 " or ".join("%r" % w for w in finish_with[0])
+    if opened:  # only now: what is odd is no proof, but this is not odd
+        ctx["_notes"] = opened + (ctx.get("_notes") or [])
     text = with_notes(ctx, text)
     if not look_after or ctx.get("stopped"):
         return err_result(text) if failure and not answered else \
@@ -4851,14 +5248,13 @@ def tool_run_actions(args, ctx):
     if failure:
         if not by_words(sub, action["tool"]):  # that one has waited
             settle(ctx)
-        picture = tool_look({"small": look_after == "small"}, ctx)
-    else:
-        picture = finish(ctx, look_after, text)
-    if picture.get("content") and picture["content"][0].get("type") == "image":
-        picture["content"].insert(0, {"type": "text", "text": text})
-    if failure and not answered:
-        picture["isError"] = True
-    return picture
+        picture = failed(ctx, err_result(text), look_after)
+        if answered:  # no mistake of the plan
+            picture.pop("isError")
+        return picture
+    # "did not change" is only about the last action: an earlier one did what
+    # the plan is for when it ends with a wait
+    return finish(ctx, look_after, text, may_skip=len(actions) == 1)
 
 
 RUN_CODE_NAMES = ("grab", "click", "move", "drag", "scroll", "type_text",
@@ -5203,6 +5599,11 @@ def tool_run_code(args, ctx):
             write_new(os.path.join(RUN_CODE_DIR, ".grab" + ext), raw)
             return {"image_path": "/work/.grab" + ext,
                     "x": x, "y": y, "w": w, "h": h}
+        if name == "elements":
+            elements, error = find_elements(ctx)
+            if error:
+                raise RuntimeError(error)
+            return elements
         # a key call that names its window goes there, like focus()
         names_window = name in ("type_text", "press") and \
             a.get("window") is not None
@@ -5228,7 +5629,8 @@ def tool_run_code(args, ctx):
                 others.discard(now.get("id"))  # the program chose it
         if result.get("isError"):
             raise RuntimeError(_text_of(result))
-        return _text_of(result)
+        text = _text_of(result)
+        return json.loads(text) if name == "windows" else text
 
     ctx["_in_code"] = True
     try:
@@ -5299,7 +5701,11 @@ def focused_window_rect(ctx):
     x1 = min(screen.width, int(ox + size[0]))
     y1 = min(screen.height, int(oy + size[1]))
     if x1 - x0 < 8 or y1 - y0 < 8:
-        return None, "the focused window is not on the screen."
+        return None, ("the focused window is on another screen, which you "
+                      "cannot see. Only if you need it, focus(id) brings it "
+                      "here."
+                      if _elsewhere(ctx, win) else
+                      "the focused window is not on the screen.")
     rect = (x0, y0, x1 - x0, y1 - y0)
     clean, at, acts = ctx.pop("_clean", None) or (None, 0, 0)
     if clean and time.monotonic() - at < 3 and acts == ctx.get("_acts", 0):
@@ -5325,7 +5731,7 @@ def tool_look_screen(args, ctx):
                                 not isinstance(wait_ms, (int, float)) or
                                 not 0 < wait_ms <= 30000):
         return err_result("wait_change_ms must be a number from 1 to 30000.")
-    note = None
+    note = error = None
     if wait_ms is not None and not ctx.get("stopped"):
         settle_begin(ctx)
         start = time.monotonic()
@@ -5336,9 +5742,10 @@ def tool_look_screen(args, ctx):
     if window and not ctx.get("stopped"):
         rect, error = focused_window_rect(ctx)
         if error:
-            return err_result(error)
-        ctx["_look_rect"] = rect
-        ctx["_view"] = (rect, (focused_window(ctx) or {}).get("id"))
+            map_.refresh_default()
+        else:
+            ctx["_look_rect"] = rect
+            ctx["_view"] = (rect, (focused_window(ctx) or {}).get("id"))
     elif args.get("region") is None and not ctx.get("stopped"):
         map_.refresh_default()
     result = tool_look(args, ctx)
@@ -5346,6 +5753,8 @@ def tool_look_screen(args, ctx):
         result["content"][-1]["text"] = note + " " + result["content"][-1]["text"]
     if result.get("isError"):  # nothing was seen: keep the old map
         map_.rect, map_.img_w, map_.img_h = before
+    elif error:  # the whole screen, or the model has to look again
+        with_text(result, error)["isError"] = True
     return result
 
 
@@ -5358,12 +5767,14 @@ def in_window(func):
         if window is not None:
             if isinstance(window, bool) or not isinstance(window, int):
                 return err_result("window must be a window id from windows().")
-            if (focused_window(ctx) or {}).get("id") != window:
+            if (focused_window(ctx) or {}).get("id") != window or \
+                    not ctx.get("fake") and _elsewhere(ctx):
                 result = tool_focus({"id": window, "look_after": False}, ctx)
                 if result.get("isError"):
                     return result
             else:
                 note_focus(ctx)  # the model just said it expects this one
+                ctx["_named"] = window
         return func(args, ctx)
     return run
 
@@ -5736,10 +6147,10 @@ def replay_step(ctx, step):
         return _text_of(result) if result.get("isError") else None
     places = None
     if step.get("words"):  # by its label, wherever that is now
-        ctx.pop("_front", None)
+        ctx["_field"] = bool(step.get("is_field"))  # see desktop_counts
         try:
             found = finder(ctx).find(
-                [step["words"]], field=bool(step.get("is_field")),
+                [step["words"]], field=ctx["_field"],
                 at=(step["spots"][0]["x"], step["spots"][0]["y"]))
         except qh_target.NotThere as e:
             return "%s" % e
@@ -5823,7 +6234,8 @@ def tool_replay(args, ctx):
                 settle_begin(ctx)
             failure = qh_pause.again(ctx, step, lambda: replay_step(ctx, step))
             if ctx.get("stopped"):
-                return err_result(STOP_MESSAGE)
+                return stopped_after(i if not failure else i - 1, len(steps),
+                                     inside=bool(failure))
             if failure:
                 break
             if wait:
@@ -5885,7 +6297,17 @@ batch_wait = qh_pause.resumable("wait", batch_wait)
 # --------------------------------------------------------------------------
 
 STOP_WINDOW_S = 0.5       # double-Escape / mouse-move window (SPEC)
-STOP_MOVE_COUNTS = 80     # total mouse movement within the window (SPEC)
+STOP_MOVE_COUNTS = 80     # so much movement within the window is meant (SPEC)
+BUMP_COUNTS = 8           # ... and so much puts the pointer somewhere else
+# Esc twice always stops the AI. Where there is no pause (talks), so many
+# seconds of the user's mouse or keys do too, when this is a number (0: the
+# first push, as QWEN_HANDS_PAUSE=0 always meant). On a Mac by default, where a
+# password field hides Esc from the stop watcher.
+STOP_AFTER_S = os.environ.get("QWEN_HANDS_STOP_AFTER") or (
+    "0" if os.environ.get("QWEN_HANDS_PAUSE") == "0" else
+    "2" if sys.platform == "darwin" else "off")
+STOP_AFTER_S = None if STOP_AFTER_S == "off" else float(STOP_AFTER_S)
+STOP_REST_S = 1.0         # a longer rest than this, and it counts from the start again
 WATCHER_RESCAN_S = 2.0    # how often to look for newly plugged devices
 STOP_REARM_QUIET_S = 3.0  # Enter re-arms only once the AI has been refused nothing this long
 STOP_ON_KEYS = os.environ.get("QWEN_HANDS_STOP_ON_KEYS", "1") != "0"
@@ -5895,9 +6317,13 @@ class StopLatch:
     """The user-takeover rules, fed with input events by the watcher
     thread (and by tests, with their own clock and `active`).
 
-    While the bubble is up (a task is under way), mouse movement over
-    STOP_MOVE_COUNTS within STOP_WINDOW_S or Escape twice stops it. While a
-    tool is running, so does a key, a mouse button, the wheel or a touch
+    While the bubble is up (a task is under way), Escape twice stops it. What
+    else the user does pauses the AI (qh_pause.Pauser stands before this one
+    and passes only the rest on), or, where there is no pause, makes it wait a
+    moment (wait_for_user), unless STOP_AFTER_S is set: then so many seconds
+    of moving the mouse stop it too (more than STOP_MOVE_COUNTS within
+    STOP_WINDOW_S, again and again; rests up to STOP_REST_S count), and while
+    a tool is running also keys, mouse buttons, the wheel and touches
     (QWEN_HANDS_STOP_ON_KEYS=0 leaves keys out). Typing a message to the
     model between its actions does not stop it, and while it is idle
     nothing latches, so your own clicks never block the next task. Enter clears a
@@ -5918,6 +6344,7 @@ class StopLatch:
         self.on_stop = on_stop or (lambda: cue_stopped(ctx))
         self.moves = []
         self.last_esc = None
+        self.since = self.last = None  # the user is at it: from when, to when
         self.device = None  # the name of the one that sent the last event
         self.code = None    # its key or button, for qh_pause only
 
@@ -5933,14 +6360,28 @@ class StopLatch:
                 self.ctx["stopped"] = True
                 self.ctx["stopped_at"] = self.clock()
                 self.ctx["stopped_why"] = why
+            elif "mouse" not in why:  # it had stopped, and now all ends
+                self.ctx["stopped_why"] = why
         if new:
             log("stopped: %s (%s)" % (why, self.device or "unknown device"))
             self.on_stop()
 
-    def on_input(self):
+    def at_it(self, why):
+        """The user did something that counts. Kept up, it may stop the AI."""
+        if STOP_AFTER_S is None:
+            return
+        now = self.clock()
+        if self.last is None or now - self.last > STOP_REST_S:
+            self.since = now
+        self.last = now
+        if now - self.since >= STOP_AFTER_S:
+            self.stop(why)
+
+    def on_input(self, why="you used the mouse or keyboard"):
         """A key, button, wheel or touch from the user."""
+        self.ctx["user_at"] = self.clock()
         if self.busy():
-            self.stop("you used the mouse or keyboard")
+            self.at_it(why)
 
     def on_key(self, name):
         now = self.clock()
@@ -5964,6 +6405,7 @@ class StopLatch:
                 return
             self.last_esc = now
         if STOP_ON_KEYS:
+            self.ctx["typed_at"] = now
             self.on_input()
 
     def _allow(self, stopped_at):
@@ -5984,16 +6426,26 @@ class StopLatch:
         now = self.clock()
         self.moves = [(t, c) for (t, c) in self.moves if now - t <= STOP_WINDOW_S]
         self.moves.append((now, abs(amount)))
-        if sum(c for (_, c) in self.moves) > STOP_MOVE_COUNTS and self.active():
-            self.stop("you moved the mouse")
+        moved = sum(c for (_, c) in self.moves)
+        if moved > BUMP_COUNTS:
+            self.ctx["user_at"] = now
+        if moved > STOP_MOVE_COUNTS and self.active():
+            self.at_it("you moved the mouse")
 
 
 def talks():
     """Can the banner show a pause and a question on this desktop? Elsewhere,
-    and with QWEN_HANDS_PAUSE=0, a movement stops the AI for good."""
+    and with QWEN_HANDS_PAUSE=0, see wait_for_user and STOP_AFTER_S."""
     return os.environ.get("QWEN_HANDS_PAUSE") != "0" and \
         not os.environ.get("QWEN_HANDS_NO_CUE") and \
         desktop().name not in ("macos", "gnome", "x11")
+
+
+def how_to_stop():
+    """For the AI, which tells the user."""
+    return ("" if STOP_AFTER_S is None else
+            "using the mouse for %g s or " % STOP_AFTER_S if STOP_AFTER_S else
+            "moving the mouse or ") + "pressing Esc twice"
 
 
 def new_latch(ctx):
@@ -6204,7 +6656,7 @@ def _evdev_watcher(ctx):
             for key, _mask in sel.select(timeout=timeout):
                 dev = key.data
                 try:
-                    events = dev.read()
+                    events = list(dev.read())  # it reads only now
                 except OSError:
                     # unplugged or error: drop it; the rescan picks it
                     # up again if it comes back
@@ -6366,6 +6818,8 @@ class Popup:
         self.sights = 0
         self.size = 1.0        # larger on a screen with more pixels
         self.missing = False   # it should be up but cannot be shown
+        self.born = 0.0        # when the process was started
+        self.lost = None       # it has ended by itself, since
         self.heard = None      # qh_talk: called with what the user does in it
         self.tall = 0          # its card's height on the screen
         self.path = os.path.join(private_tmp(env),
@@ -6422,27 +6876,9 @@ class Popup:
                         log("no on-screen popup: install layer-shell-qt and "
                             "qt6-declarative")
                         return
-                    self.view = {"sight": {"n": 0}} if SHOW else {}
-                    self._write()
-                    qh_talk.clear_old(private_tmp(self.env))
-                    self.proc = subprocess.Popen(
-                        [qml, "popup", self.path] if desktop().name == "macos"
-                        else [qml, os.path.join(os.path.dirname(os.path.abspath(
-                            __file__)), "bubble.qml"), "--",
-                            str(self.size), str(banner_top(self.env)),
-                            self.path],
-                        env=dict(self.env or os.environ,
-                                 QML_XHR_ALLOW_FILE_READ="1",
-                                 QT_QPA_PLATFORM="wayland", **qh_talk.QT_SAYS),
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE if self.heard
-                        else subprocess.DEVNULL,
-                        restore_signals=not self.heard,  # no SIGPIPE
-                        start_new_session=True)  # it may outlive the server
-                    if self.heard:
-                        threading.Thread(target=qh_talk.listen, daemon=True,
-                                         args=(self.proc, self.heard,
-                                               log)).start()
+                    if self.proc is None:  # else it goes on where it was
+                        self.view = {"sight": {"n": 0}} if SHOW else {}
+                    self._start(qml)
                 elif not on and running and desktop().name != "macos":
                     if self.leaving or self.view.get("hear"):
                         return  # or: the user is speaking, see qh_words
@@ -6464,6 +6900,39 @@ class Popup:
                     self._end()
             except (OSError, subprocess.TimeoutExpired) as e:
                 log("popup: %s" % e)
+
+    def _start(self, qml):
+        self.born = time.monotonic()
+        self._write()
+        qh_talk.clear_old(private_tmp(self.env))
+        self.proc = subprocess.Popen(
+            [qml, "popup", self.path] if desktop().name == "macos"
+            else [qml, os.path.join(os.path.dirname(os.path.abspath(
+                __file__)), "bubble.qml"), "--",
+                # the AI's screen; on another desktop than its own: any
+                "" if self.env else primary_output_name() or "",
+                str(self.size), str(banner_top(self.env)), self.path],
+            env=dict(self.env or os.environ, QML_XHR_ALLOW_FILE_READ="1",
+                     QT_QPA_PLATFORM="wayland", **qh_talk.QT_SAYS),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if self.heard else subprocess.DEVNULL,
+            restore_signals=not self.heard,  # no SIGPIPE
+            start_new_session=True)  # it may outlive the server
+        if self.heard:
+            threading.Thread(target=qh_talk.listen, daemon=True,
+                             args=(self.proc, self.heard, log)).start()
+
+    def gone(self):
+        """Is it down, and stays down? See beat()."""
+        return self.proc is None or self.lost is not None and \
+            time.monotonic() - self.lost > POPUP_RETRY_S + 1
+
+    def cannot(self):
+        """It is not up, and not only for a moment, after it had been up and
+        the monitors changed."""
+        return self.missing and (
+            self.lost is None or self.lost - self.born < POPUP_RETRY_S or
+            self.gone())
 
     def leave(self):
         """The server ends: what is on show stays for its last seconds and
@@ -6490,6 +6959,7 @@ class Popup:
 
     def _end(self):
         proc, self.proc, self.leaving = self.proc, None, False
+        self.lost = None
         if proc is None:
             return
         proc.terminate()
@@ -6559,7 +7029,19 @@ class Popup:
     def beat(self):
         with self.lock:
             if self.proc is not None and not self.leaving:
-                self.missing = self.proc.poll() is not None
+                self.missing, now = self.proc.poll() is not None, \
+                    time.monotonic()
+                if self.missing:
+                    self.lost = self.lost or now
+                elif now - self.born > 1:
+                    self.lost = None
+                # it ends with its screen (a monitor that lost its signal):
+                # up again. One that cannot be shown here: a try now and then
+                if self.missing and now - self.born > POPUP_RETRY_S:
+                    qml = self.command(self.env)
+                    if qml is not None:
+                        self._start(qml)
+                        self.missing = False
             self._refresh()
 
     def set_mode(self, mode, why=""):
@@ -6657,14 +7139,43 @@ done"""
 
 def popup_commands(state):
     """What shows `state` outside this process: the Noctalia popup, and the
-    green qwen-hands cursor while the AI drives (the user's own after)."""
+    green qwen-hands cursor while the AI drives (the user's own after). On
+    KDE the pointer stays in view as long as the AI drives."""
     commands = []
     if noctalia_popup():
         commands.append(["noctalia", "msg", "plugin", "jdan/timeline:timeline",
                          "all", "hands", state])
     if desktop().name == "niri" and shutil.which("qh-cursor"):
         commands.append(["qh-cursor", "on" if state == "busy" else "off"])
+    if desktop().name == "kde" and state != "stopped":  # idle comes after it
+        # KWin's "Hide Cursor" effect takes the pointer away at the first
+        # letter typed, until the mouse moves. Off while the AI drives, in the
+        # running KWin only; back when the user's settings have it on by then
+        call = "busctl --user call org.kde.KWin /Effects " \
+            "org.kde.kwin.Effects %s s hidecursor"
+        commands.append((call % "unloadEffect").split() if state == "busy" else
+                        ["sh", "-c", 'test "$(kreadconfig6 --file kwinrc '
+                         '--group Plugins --key hidecursorEnabled)" = true && '
+                         + call % "loadEffect"])
     return commands
+
+
+def keep_pointer_shown(ctx):
+    """KDE's text editors and terminals hide the pointer over their text at
+    each key, and when it rests there for 5 s; motion brings it back. Only
+    when it is hidden: then it is over that text, where one pixel changes
+    nothing. Over a menu it is in view, and motion would choose an entry."""
+    look = getattr(ctx.get("capture"), "pointer_shown", None)
+    pointer = ctx.get("pointer")
+    if look is None or pointer is None or pointer.x is None:
+        return
+    x, y = pointer.x, pointer.y
+    if look(x - 24, y - 24, 48, 48):
+        return
+    at = desktop().cursor()  # the user may have moved it: leave it there
+    if at and abs(at[0] - x) < 2 and abs(at[1] - y) < 2 and \
+            (pointer.x, pointer.y) == (x, y) and not ctx.get("stopped"):
+        pointer.nudge()
 
 
 def share_popup(up):
@@ -6889,6 +7400,14 @@ def _cue_idler(ctx):
         try:
             _popup.beat()
             now = time.monotonic()
+            if _cue["state"] == "busy" and desktop().name == "kde" and \
+                    not ctx.get("paused") and now > ctx.get("_nudge_at", 0):
+                try:
+                    keep_pointer_shown(ctx)
+                except (OSError, RuntimeError, ValueError, KeyError) as e:
+                    # a locked screen, or a helper from before: install.sh
+                    ctx["_nudge_at"] = now + 30
+                    log("cannot tell whether the pointer is hidden: %s" % e)
             if _cue["state"] == "busy" and _cue["running"] == 0 and (
                     _cue.get("over") or now - _cue["last"] > CUE_IDLE_S):
                 cue(ctx, "idle")
@@ -6901,6 +7420,7 @@ def _cue_idler(ctx):
 
 STOPPED_POPUP_S = 5  # how long the popup says "Stopped"
 DONE_POPUP_S = 3     # and "Done", after the last step
+POPUP_RETRY_S = 3    # a popup that ended by itself is started again after this
 SAME_TASK_S = 180    # a longer silence, and the steps are counted anew
 
 
@@ -7052,7 +7572,7 @@ def start_kwin_helper():
             log("capture/qh-kwin is not built (run install.sh): slow pictures")
             return None
         cap.grab(0, 0, 8, 8)
-        return CaptureAdapter(cap)
+        return CaptureAdapter(cap, desktop().origin)
     except Exception as e:
         log("no fast pictures from KWin (%s), using spectacle. Up to Plasma "
             "6.7 KWin only allows them after install.sh" % e)
@@ -7072,17 +7592,26 @@ class MacCamera:
 
 
 class CaptureAdapter:
-    """Gives the helper's raw RGB frames the PPM shape grim returns."""
+    """Gives the helper's raw RGB frames the PPM shape grim returns. `origin`
+    says where our screen starts, for a helper that counts from the corner of
+    all screens together."""
 
-    def __init__(self, cap):
-        self.cap = cap
+    def __init__(self, cap, origin=lambda: (0, 0)):
+        self.cap, self.origin = cap, origin
 
     def grab_ppm(self, x, y, w, h):
-        gw, gh, rgb = self.cap.grab(x, y, w, h)
+        ox, oy = self.origin()
+        gw, gh, rgb = self.cap.grab(x + ox, y + oy, w, h)
         return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
 
     def wait(self, x, y, w, h, timeout_ms):
-        return self.cap.wait(x, y, w, h, timeout_ms)
+        ox, oy = self.origin()
+        return self.cap.wait(x + ox, y + oy, w, h, timeout_ms)
+
+    def pointer_shown(self, x, y, w, h):
+        """KWin only: see keep_pointer_shown."""
+        ox, oy = self.origin()
+        return self.cap.pointer_shown(x + ox, y + oy, w, h)
 
 
 def make_context(fake_path):
@@ -7150,6 +7679,12 @@ if sys.platform == "darwin":
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
+# An acting call that comes so soon after a failed one was sent together with
+# it. No model reads an answer and writes the next call this fast.
+SENT_AHEAD_S = 0.5
+AHEAD_MOST_S = 5.0   # for all of them: a program that tries again gets through
+
+
 def handle(msg, ctx):
     """One JSON-RPC request/notification -> response dict, or None."""
     if not isinstance(msg, dict):
@@ -7176,7 +7711,8 @@ def handle(msg, ctx):
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "qwen-hands", "version": "0.1.0"},
             "instructions": qh_window.instructions(ctx, SERVER_INSTRUCTIONS + (
-                qh_talk.TALKS if talks() else qh_talk.STOPS)),
+                qh_talk.TALKS if talks() else
+                " The user stops you by %s." % how_to_stop())),
         }}
 
     if method == "notifications/initialized":
@@ -7240,33 +7776,46 @@ def handle(msg, ctx):
                 "and a mouse or touchpad), so the user could not stop you: refusing to act. "
                 "Tell the user to run ./install.sh --check in the qwen-hands "
                 "folder.")}
+
+        def fails():  # what was sent together with this call is not done
+            now = time.monotonic()
+            if not ahead:
+                ctx["_failed_first"] = now
+            ctx["_failed_at"] = now
+
+        def refuse(text):
+            fails()
+            return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(text)}
+        now = time.monotonic()
+        ahead = ctx.get("fake") is None and not aloud and name != "hook" and \
+            now - ctx.get("_failed_at", -SENT_AHEAD_S) < SENT_AHEAD_S and \
+            now - ctx.get("_failed_first", now) < AHEAD_MOST_S
+        if acting and ahead:
+            return refuse(
+                "Nothing was done: you sent this call together with one that "
+                "failed, so the screen is not what you planned for. Read the "
+                "answer to that one, then go on from there.")
         _spent.clear()
         qh_pause.called(ctx, name, params)
         remark = arguments.pop("say", None) if acting else None
         ctx.pop("_notes", None)
         ctx.pop("_words_app", None)
+        ctx.pop("_named", None)
+        ctx.pop("_not_for", None)
         if ctx.get("_guide"):  # the user may have clicked since
             ctx["_guide"].pending = None
         if ctx.get("_finder"):  # the AI has seen the screen since that click
             ctx["_finder"].last = None
         start = time.monotonic()
-        was = ctx["screen"].place()
-        ctx["screen"].refresh()
-        if was[0] and ctx["screen"].place() != was:
-            # the last picture's coordinates mean nothing on the new screen
-            ctx["map"].refresh_default()
-            for old in ("win_origins", "_elements", "_view", "_nav"):
-                ctx.pop(old, None)
-            if acting:
-                return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
-                    "the screens changed (now %dx%d), so nothing was done; "
-                    "look again first." % ctx["screen"].place()[:2])}
+        changed = screens_changed(ctx)
+        if changed and acting:
+            return refuse(changed)
         if acting and not take_turn(ctx):
-            return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
+            return refuse(
                 "another AI is using the mouse and keyboard, so nothing was "
                 "done. Its turn ends when its task does, or %g s after its "
                 "last action. Wait, then look again before you act; if it "
-                "goes on, tell the user." % CUE_IDLE_S)}
+                "goes on, tell the user." % CUE_IDLE_S)
         try:
             if acting:
                 qh_talk.acts(ctx, name)
@@ -7291,17 +7840,23 @@ def handle(msg, ctx):
         if name != "hook" and not aloud:
             result = qh_talk.told(ctx, result)
         write_timing(name, start, result)
+        if acting and ctx.get("stopped") and \
+                STOP_MESSAGE not in _text_of(result):  # too late for the tool
+            result["content"].insert(0, {"type": "text", "text": STOP_MESSAGE})
+        if ahead or acting and not aloud and result.get("isError") and \
+                not qh_pause.superseded(ctx):
+            fails()  # ahead: a look between two of them
         if acting and result.get("isError") and shown(ctx) and \
                 not ctx.get("stopped") and not ctx.get("_waits") and \
                 _popup.view.get("phase") != "fail":
             _popup.stuck(_text_of(result))
-        if acting and _popup.missing and not ctx.get("fake") and \
+        if acting and not ctx.get("fake") and _popup.cannot() and \
                 not ctx.get("told_no_popup"):
             ctx["told_no_popup"] = True
             result.setdefault("content", []).append({"type": "text", "text":
                 "No popup can be shown on this desktop. Tell the user now "
-                "that you are using their mouse and keyboard, and that moving "
-                "the mouse or pressing Esc twice stops you."})
+                "that you are using their mouse and keyboard, and that "
+                "%s stops you." % how_to_stop()})
         return {"jsonrpc": "2.0", "id": msg_id,
                 "result": say_why(ctx, result)}
 

@@ -14,7 +14,8 @@ Esc twice is the real stop, as ever. The AI need not do anything for a pause:
 its call takes longer, or comes back before its app would give up on it.
 
 Where no banner can be shown there is no Pauser in ctx: every function here
-then does nothing, and a movement stops the AI as before.
+then does nothing, and the hands only wait a moment for the user before each
+click and key (qwen_hands.wait_for_user).
 """
 
 import collections
@@ -200,6 +201,16 @@ def called(ctx, name, params):
         else None
     for key in ("_waits", "_left", "_opened"):
         ctx.pop(key, None)
+
+
+def superseded(ctx):
+    """Did the call that waited for the user end because another one had come
+    meanwhile? That one was not sent together with it."""
+    pauser = ctx.get("pauser")
+    more = bool(pauser and pauser.more)
+    if more:
+        pauser.more = False
+    return more
 
 
 def progress(ctx, text, call=None):

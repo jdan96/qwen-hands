@@ -479,6 +479,27 @@ class LinkTests(unittest.TestCase):
             self.assertIn(q.TASK_DONE, text_of(told))
             self.assertTrue(q._cue["over"])
 
+    def test_a_plan_that_opens_an_app_is_proven_as_well(self):
+        """The window's id is for the AI when it goes on, and nothing odd
+        that it has to check."""
+        opened = {"content": [{"type": "text", "text": "started: kcalc; its "
+                               "window is 7 'KCalc' (kcalc)."}]}
+        plan = {"actions": [
+            {"tool": "open_app", "args": {"command": "kcalc"}},
+            {"tool": "move", "args": {"x": 5, "y": 5}}],
+            "finish": {"when": "KCalc", "say": "It is open."}}
+        for proof in (True, False):
+            with mock.patch.dict(q._cue, running=0, over=False), \
+                    mock.patch.dict(q.TOOL_FUNCS,
+                                    open_app=lambda args, ctx: opened), \
+                    mock.patch.object(q, "proof_start"), \
+                    mock.patch.object(q, "settle"), \
+                    mock.patch.object(q, "proven", lambda *_: proof):
+                text = text_of(q.tool_run_actions(
+                    dict(plan, look_after=False), self.ctx))
+            self.assertEqual(q.TASK_DONE in text, proof, text)
+            self.assertEqual("its window is 7" in text, not proof, text)
+
     def test_a_desktop_that_has_ended_says_so(self):
         self.keeper.shutdown(socket.SHUT_RDWR)
         self.assertTrue(until(lambda: self.link.ended))
@@ -487,7 +508,8 @@ class LinkTests(unittest.TestCase):
 
     def test_the_first_words_fit_a_hidden_desktop(self):
         def first_words(ctx):
-            with mock.patch.dict(os.environ, QWEN_HANDS_PAUSE="0"):
+            with mock.patch.dict(os.environ, QWEN_HANDS_PAUSE="0"), \
+                    mock.patch.object(q, "STOP_AFTER_S", 0):
                 return q.handle({"jsonrpc": "2.0", "id": 1, "params": {},
                                  "method": "initialize"},
                                 ctx)["result"]["instructions"]

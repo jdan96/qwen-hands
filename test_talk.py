@@ -176,6 +176,32 @@ class AskTests(Case):
                           result["content"][0]["text"])
         self.assertIsNone(self.view.get("card"))
 
+    def test_a_monitor_that_is_off_for_a_moment_does_not_end_it(self):
+        """The banner ends with its screen, and beat() starts it again."""
+        popup = q._popup
+        ended, runs = mock.Mock(), mock.Mock()
+        ended.poll.return_value, runs.poll.return_value = 0, None
+        self.ask()
+        popup.proc = ended
+        with mock.patch.object(popup, "command", lambda env=None: "qml6"), \
+                mock.patch.object(q.subprocess, "Popen", return_value=runs), \
+                mock.patch.object(q, "primary_output_name", lambda: "A"), \
+                mock.patch.object(qh_talk, "listen", lambda *a: None):
+            popup.born = time.monotonic() - 60
+            popup.beat()
+        time.sleep(0.2)
+        self.assertEqual(self.view["card"]["text"], "Which one?")
+        self.user(pick=0)
+        self.assertEqual(self.answer()[0], "The user chose: “The first”.")
+
+    def test_one_that_stays_away_does(self):
+        self.ask()
+        q._popup.proc.poll.return_value = 1
+        q._popup.lost = time.monotonic() - q.POPUP_RETRY_S - 2
+        text, wrong = self.answer()
+        self.assertTrue(wrong)
+        self.assertIn("cannot be shown any more", text)
+
     def test_without_a_bubble_it_says_so(self):
         for ctx in ({}, self.ctx):
             if ctx:
@@ -534,8 +560,13 @@ class SmallThingsTests(unittest.TestCase):
                     self.assertNotIn("say", tools[name]["inputSchema"]
                                      ["properties"])
                 self.assertNotIn("ask()", text)
-                self.assertIn("stops you by moving the mouse", text)
+                self.assertIn("The user stops you by pressing Esc twice.",
+                              text)
         self.assertIn("ask", [t["name"] for t in q.TOOLS])  # it is a copy
+        for after, how in ((0, "moving the mouse or "),
+                           (2.0, "using the mouse for 2 s or ")):
+            with mock.patch.object(q, "STOP_AFTER_S", after):
+                self.assertEqual(q.how_to_stop(), how + "pressing Esc twice")
 
     def test_only_the_newest_card_of_several_servers_is_seen(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())

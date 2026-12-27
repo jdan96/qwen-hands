@@ -380,6 +380,9 @@ class WatcherTests(unittest.TestCase):
              "enter", "key", "-", "-", "key", "-", "-", "-"])
 
     def feed(self, words, active=True, busy=False):
+        patch = mock.patch.object(q, "STOP_AFTER_S", 2)  # as on a Mac
+        patch.start()
+        self.addCleanup(patch.stop)
         ctx = {"stopped": False}
         now = [100.0]
         latch = q.StopLatch(ctx, active=lambda: active, busy=lambda: busy,
@@ -395,13 +398,14 @@ class WatcherTests(unittest.TestCase):
                 q.watch_words(ctx, latch, pipe)
         return ctx
 
-    def test_a_push_of_the_mouse_or_two_escapes_stop(self):
-        self.assertTrue(self.feed(["move 50", "move 50"])["stopped"])
-        self.assertFalse(self.feed(["move 50", 1, "move 20"])["stopped"])
+    def test_two_seconds_of_mouse_or_two_escapes_stop(self):
+        self.assertTrue(self.feed(["move 100", 0.5] * 5)["stopped"])
+        self.assertFalse(self.feed(["move 100", 0.5] * 4)["stopped"])
+        self.assertFalse(self.feed(["move 20", 0.5] * 9)["stopped"])
         self.assertTrue(self.feed(["esc", 0.2, "esc"])["stopped"])
         self.assertFalse(self.feed(["esc", 0.9, "esc"])["stopped"])
-        self.assertTrue(self.feed(["input"], busy=True)["stopped"])
-        self.assertFalse(self.feed(["move 500", "esc", "esc"], active=False)["stopped"])
+        self.assertTrue(self.feed(["input", 0.5] * 5, busy=True)["stopped"])
+        self.assertFalse(self.feed(["move 500", 0.5] * 5 + ["esc", "esc"], active=False)["stopped"])
 
     def test_enter_after_the_quiet_time_allows_again(self):
         self.assertTrue(self.feed(["esc", "esc", 1, "enter"])["stopped"])

@@ -31,6 +31,8 @@ class SandboxTest(unittest.TestCase):
             return args["a"] + args["b"]
         if name == "fail":
             raise ValueError("nope")
+        if name == "windows":
+            return [{"id": 7}]
         if name == "grab":
             from PIL import Image
             buf = io.BytesIO()
@@ -40,8 +42,8 @@ class SandboxTest(unittest.TestCase):
 
     def run_code(self, code, **kw):
         kw.setdefault("timeout_s", 10)
-        return qh_sandbox.run(code, self.handler, ["add", "fail", "grab", "noop"],
-                              self.work, **kw)
+        return qh_sandbox.run(code, self.handler, ["add", "fail", "grab", "noop",
+                                                   "windows"], self.work, **kw)
 
     def test_api_call_and_output(self):
         r = self.run_code("print(api.add(a=2, b=3))")
@@ -53,6 +55,13 @@ class SandboxTest(unittest.TestCase):
         r = self.run_code("print(sum(api.add(a=i, b=1) for i in range(50)))")
         self.assertEqual(r["output"].strip(), str(sum(range(50)) + 50))
         self.assertEqual(r["calls"], 50)
+
+    def test_a_list_goes_through_json_loads(self):
+        """windows() was text once, and saved programs parse it."""
+        r = self.run_code("import json\nw = json.loads(api.windows())\n"
+                          "print(w[0]['id'], json.loads('[1]'), json.loads("
+                          "'{\"a\": 2}', object_hook=len))")
+        self.assertEqual(r["output"].strip(), "7 [1] 1")
 
     def test_handler_error_becomes_sandbox_error(self):
         r = self.run_code("try:\n api.fail()\nexcept SandboxError as e:\n print('caught', e)")

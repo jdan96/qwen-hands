@@ -347,8 +347,11 @@ class _FullScreenshot(Backend):
         # the picture has the screen's real pixels: more than x, y at a scale
         screens = [o["logical"] for o in self.outputs().values()] \
             if self.scaled else []
-        s = img.width / float(max(o["x"] + o["width"] for o in screens)) \
+        left = min((o["x"] for o in screens), default=0)
+        top = min((o["y"] for o in screens), default=0)
+        s = img.width / float(max(o["x"] + o["width"] for o in screens) - left) \
             if screens else 1
+        x, y = x - left, y - top
         return ppm_from_image(img.crop(tuple(
             int(round(v * s)) for v in (x, y, x + w, y + h))))
 
@@ -372,6 +375,9 @@ KWIN_WINDOWS_JS = """
 const out = {active: null, windows: [], screens: [],
              cursor: [workspace.cursorPos.x, workspace.cursorPos.y]};
 const list = workspace.stackingOrder || workspace.windowList();
+// newer ones: each screen can have its own virtual desktop
+const at = o => o && workspace.currentDesktopForScreen ?
+    workspace.currentDesktopForScreen(o) : workspace.currentDesktop;
 for (const w of list) {
     if (!w.caption && String(w.resourceClass) === "qml") {  // our popup
         // Plasma 6.7 and later: keep it out of the AI's pictures
@@ -379,25 +385,36 @@ for (const w of list) {
         continue;
     }
     if (!w.normalWindow && !w.dialog) continue;
-    const g = w.clientGeometry || w.frameGeometry;
+    const g = w.clientGeometry || w.frameGeometry, f = w.frameGeometry;
+    const on = Array.from(w.desktops || []);  // none: on all of them
     const id = String(w.internalId);
     if (w.active) out.active = id;
     out.windows.push({id: id, title: w.caption, pid: w.pid,
         app: String(w.desktopFileName || w.resourceClass),
         desktop: w.desktops && w.desktops.length ? w.desktops[0].x11DesktopNumber : null,
-        x: g.x, y: g.y, w: g.width, h: g.height});
+        x: g.x, y: g.y, w: g.width, h: g.height,
+        shown: !w.minimized && (!on.length || on.some(d =>
+            d.x11DesktopNumber === at(w.output).x11DesktopNumber)),
+        frame: [f.x, f.y, f.width, f.height]});
 }
 for (const s of workspace.screens || [])
     out.screens.push({name: s.name, x: s.geometry.x, y: s.geometry.y,
                       w: s.geometry.width, h: s.geometry.height});
+const has = workspace.activeWindow;
+out.desk = !!(has && has.desktopWindow);
+out.menu = !!(has && !has.desktopWindow && !has.normalWindow && !has.dialog);
 callDBus(QH_DEST, "/qh", "qh.Reply", "Reply", JSON.stringify(out));
 """
 
 KWIN_FOCUS_JS = """
 let found = false;
+const screen = (workspace.screens || []).find(s => s.name === %s);
 for (const w of workspace.windowList()) {
     if (String(w.internalId) === %s) {
         w.minimized = false;
+        // on another screen the AI could not see it
+        if (screen && w.output && w.output.name !== screen.name)
+            workspace.sendClientToScreen(w, screen);
         workspace.activeWindow = w;
         found = true;
     }
@@ -424,8 +441,18 @@ def load_client(helper):
 class KDE(_FullScreenshot):
     """KDE Plasma 6 on Wayland, through capture/qh-kwin: pictures from KWin's
     own screenshot service and windows from small KWin scripts. Without the
-    helper: spectacle for pictures (slow) and no windows."""
+    helper: spectacle for pictures (slow) and no windows.
+
+    The AI uses one screen. KWin counts from the corner of all screens
+    together; everything this class takes and gives counts from the corner of
+    the AI's screen, as niri does, so that screen is always the one at 0,0."""
     name = "kde"
+    _screen = None  # (name, x, y) of the AI's screen; read with each query
+    desk = False    # the focus is on the desktop itself, on a widget say
+    menu = False    # ...or on the start menu, a panel: also no window
+    _laid = None    # all screens and their places, as of the last query...
+    changed = False  # ...and other ones now: for qwen_hands.Screen, which
+    #                  takes it back when it has read them again
 
     def __init__(self, runner=run, helper=None):
         super().__init__(runner)
@@ -445,7 +472,8 @@ class KDE(_FullScreenshot):
     def capture(self, x, y, w, h):
         if self.helper() is not None:
             try:
-                gw, gh, rgb = self._helper.grab(x, y, w, h)
+                ox, oy = self.origin()
+                gw, gh, rgb = self._helper.grab(x + ox, y + oy, w, h)
                 return b"P6\n%d %d\n255\n" % (gw, gh) + bytes(rgb)
             except Exception:
                 self.scaled = True  # not allowed, or busy: spectacle
@@ -477,8 +505,36 @@ class KDE(_FullScreenshot):
             except Exception as e:
                 raise RuntimeError("KWin script failed: %s" % e)
 
+    @staticmethod
+    def _pick(screens):
+        """The AI's screen: QWEN_HANDS_SCREEN by name (as in `kscreen-doctor
+        -o`), else the one at 0,0, else the leftmost: with screens of
+        different heights side by side there may be none at 0,0."""
+        want = os.environ.get("QWEN_HANDS_SCREEN")
+        s = min(screens, default={"name": None, "x": 0, "y": 0}, key=lambda s: (
+            s["name"] != want, (s["x"], s["y"]) != (0, 0), s["x"], s["y"]))
+        return s["name"], int(s["x"]), int(s["y"])
+
     def _query(self):
-        return json.loads(self._script(KWIN_WINDOWS_JS))
+        """What KWin says, with every place counted from the AI's screen."""
+        data = json.loads(self._script(KWIN_WINDOWS_JS))
+        laid = sorted((s["name"] or "", s["x"], s["y"], s["w"], s["h"])
+                      for s in data["screens"])
+        self.changed = self.changed or self._laid not in (None, laid)
+        self._laid = laid
+        self._screen = _, ox, oy = self._pick(data["screens"])
+        self.desk, self.menu = bool(data.get("desk")), bool(data.get("menu"))
+        for box in data["windows"] + data["screens"]:
+            box["x"], box["y"] = box["x"] - ox, box["y"] - oy
+        if data.get("cursor"):
+            data["cursor"] = [data["cursor"][0] - ox, data["cursor"][1] - oy]
+        return data
+
+    def origin(self):
+        """Where KWin has the corner of the AI's screen."""
+        if self._screen is None:
+            self._query()
+        return self._screen[1:]
 
     @staticmethod
     def _num(uuid):
@@ -508,13 +564,19 @@ class KDE(_FullScreenshot):
                          w["id"] == data["active"], True, w["desktop"],
                          w["x"], w["y"], w["w"], w["h"])
             win["kde_id"] = w["id"]
+            if w.get("shown"):  # with its title bar: what it covers
+                x, y, *size = w["frame"]
+                win["covers"] = [x - self._screen[1], y - self._screen[2],
+                                 *size]
             found.append(win)
         return found
 
     def focus(self, wid):
         for w in self.windows():
             if w["id"] == wid:
-                if self._script(KWIN_FOCUS_JS % json.dumps(w["kde_id"])) == "ok":
+                if self._script(KWIN_FOCUS_JS % (
+                        json.dumps(self._screen[0]),
+                        json.dumps(w["kde_id"]))) == "ok":
                     return
         raise RuntimeError("no window %s" % wid)
 

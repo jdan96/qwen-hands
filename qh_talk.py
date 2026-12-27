@@ -47,7 +47,6 @@ NOT_READ = "Noted. The AI reads it with your next message in the chat."
 TALKS = " What only the user can decide you ask with ask(), on their screen. "\
     "When they take the mouse, the hands wait and go on by themselves; Esc "\
     "twice stops you."
-STOPS = " The user stops you by moving the mouse or pressing Esc twice."
 
 
 # --------------------------------------------------------------------------
@@ -479,8 +478,7 @@ class Talk:
                         return self._not_yet("You went on without the answer, "
                                              "so the question was taken away.",
                                              "asked")
-                    if self.popup.proc is None or \
-                            self.popup.proc.poll() is not None:
+                    if self.popup.gone():  # not only while a monitor is off
                         self._close()
                         return _error("the question cannot be shown any more:"
                                       " ask in the chat.")

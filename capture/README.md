@@ -103,6 +103,8 @@ small regions it stays around 1–2 ms.
 The same `grab` and `wait` commands through KWin's ScreenShot2 service, plus
 `script PATH`, which runs a KWin script and returns what it sends back
 (`data N\n` + N bytes); qh_desktop.py uses it for windows, focus and screens.
+`pointer X Y W H` answers `shown\n` or `hidden\n`: a program can hide the
+pointer over its own window, and KWin does not say so.
 KWin has no damage events here, so `wait` compares pictures every 30 ms.
 Build: `./build.sh kwin` (gcc, libsystemd). `install.sh` writes the .desktop
 file that lets it take pictures.

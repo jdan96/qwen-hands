@@ -44,17 +44,24 @@ class PopupOfADeadServerTests(unittest.TestCase):
         # stand-ins: never the real popup and cursor. A key cap is slow, so it
         # is still on its way when the server dies.
         for name, slow in (("noctalia", "case $5 in hands-key) sleep 0.4;; esac"),
-                           ("qh-cursor", "")):
+                           ("qh-cursor", ""), ("busctl", ""),
+                           ("kreadconfig6", "cat %s/effect; exit" % self.tmp)):
             path = os.path.join(self.tmp, name)
             with open(path, "w") as f:
                 f.write('#!/bin/sh\n%s\necho %s "$@" >>%s\n'
                         % (slow, name, self.log))
             os.chmod(path, 0o755)
+        self.effect("true")
         self.env = dict(os.environ, PATH=self.tmp + ":" + os.environ["PATH"],
                         XDG_RUNTIME_DIR=self.tmp, QWEN_HANDS_DESKTOP="niri",
                         QWEN_HANDS_POPUP="noctalia")
         for name in ("QWEN_HANDS_NO_CUE", "QWEN_HANDS_FAKE"):
             self.env.pop(name, None)
+
+    def effect(self, on):
+        """The user's setting for KWin's "Hide Cursor"."""
+        with open(os.path.join(self.tmp, "effect"), "w") as f:
+            f.write(on + "\n")
 
     def server(self, end=""):
         p = subprocess.Popen([sys.executable, "-c", ACTING % (HERE, end)],
@@ -75,6 +82,10 @@ class PopupOfADeadServerTests(unittest.TestCase):
                 words = line.split()
                 if words[0] == "qh-cursor":
                     cursor = words[1]
+                elif words[0] == "busctl":  # KWin's effect: it hides it
+                    self.assertEqual(words[-2:], ["s", "hidecursor"])
+                    cursor = {"unloadEffect": "on", "loadEffect": "off"}[
+                        words[-3]]
                 else:  # as in the plugin: a key cap means busy
                     popup = "busy" if words[5] == "hands-key" else words[6]
         return popup, cursor
@@ -87,6 +98,29 @@ class PopupOfADeadServerTests(unittest.TestCase):
         p = self.server()
         p.send_signal(signal.SIGKILL)
         self.wait_shown(("idle", "off"))
+
+    def test_kwin_hides_the_pointer_again_after_a_dead_server(self):
+        """It hides it at the first letter typed; not while the AI drives."""
+        self.env["QWEN_HANDS_DESKTOP"] = "kde"
+        self.env.pop("WAYLAND_DISPLAY", None)  # no banner
+        p = self.server()
+        self.wait_shown((None, "on"), 1)
+        p.send_signal(signal.SIGKILL)
+        self.wait_shown((None, "off"))
+
+    def test_the_effect_stays_off_when_the_user_turned_it_off(self):
+        self.env["QWEN_HANDS_DESKTOP"] = "kde"
+        self.env.pop("WAYLAND_DISPLAY", None)
+        p = self.server()
+        self.effect("false")
+        p.send_signal(signal.SIGKILL)
+        self.wait_shown((None, "on"))
+
+    def test_a_stop_does_not_hide_the_pointer_of_another_server(self):
+        with mock.patch.object(q, "desktop") as desk, \
+                mock.patch.object(q, "noctalia_popup", return_value=False):
+            desk.return_value.name = "kde"
+            self.assertEqual(q.popup_commands("stopped"), [])
 
     def test_left_without_the_exit_steps(self):
         p = self.server("import os; os._exit(0)")
@@ -120,6 +154,39 @@ class PopupOfADeadServerTests(unittest.TestCase):
         first.stdin.flush()
         first.stdout.readline()
         self.wait_shown(("busy", "on"), 1)
+
+
+class HiddenPointerTests(unittest.TestCase):
+    """KDE's text editors hide the pointer over their text; one pixel of
+    motion shows it again. Never when it is in view or the user has it."""
+
+    def nudges(self, shown=False, at=(50, 60), **more):
+        pointer = mock.Mock(x=50, y=60)
+        camera = mock.Mock()
+        camera.pointer_shown.return_value = shown
+        with mock.patch.object(q, "desktop") as desk:
+            desk.return_value.cursor.return_value = at
+            q.keep_pointer_shown(dict({"pointer": pointer, "capture": camera},
+                                      **more))
+        return pointer.nudge.call_count
+
+    def test_only_when_it_is_hidden_where_the_ai_left_it(self):
+        self.assertEqual(self.nudges(), 1)
+        self.assertEqual(self.nudges(shown=True), 0)      # over a menu, say
+        self.assertEqual(self.nudges(at=(300, 60)), 0)    # the user moved it
+        self.assertEqual(self.nudges(stopped=True), 0)
+        self.assertEqual(self.nudges(capture=None), 0)
+        self.assertEqual(self.nudges(capture=object()), 0)  # not KWin
+
+    def test_a_nudge_ends_where_it_began(self):
+        pointer = q.Pointer({"fake": None, "screen": mock.Mock(x=0, y=0)})
+        pointer.evdev, pointer.ui = mock.MagicMock(), mock.Mock()
+        for x in (0, 7):
+            pointer.x, pointer.y = x, 9
+            pointer.ui.reset_mock()
+            pointer.nudge()
+            xs = [c.args[2] for c in pointer.ui.write.call_args_list[::2]]
+            self.assertEqual((abs(xs[0] - x), xs[1], pointer.x), (1, x, x))
 
 
 def text_of(result):

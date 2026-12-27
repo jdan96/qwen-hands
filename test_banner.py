@@ -203,6 +203,39 @@ class LifeTests(Case):
         self.popup.beat()
         self.assertFalse(self.popup.missing)
 
+    def test_it_comes_back_after_its_screen_went_away(self):
+        self.popup.show(True)
+        self.popup.key("a", ["press", "A"])
+        self.proc.poll.return_value = 0
+        self.popup.beat()  # it died at once: it cannot be shown, no hurry
+        self.assertTrue(self.popup.missing)
+        self.assertEqual(q.subprocess.Popen.call_count, 1)
+        self.popup.born -= q.POPUP_RETRY_S + 1
+        self.popup.beat()
+        self.assertFalse(self.popup.missing)
+        self.assertEqual(q.subprocess.Popen.call_count, 2)
+        self.assertEqual(self.state()[1]["steps"], [["press", "A"]])
+
+    def test_a_moment_without_it_is_not_never(self):
+        """The AI tells the user that no popup can be shown: not while the
+        monitors change and it is about to come back."""
+        self.popup.show(True)
+        self.assertFalse(self.popup.cannot())
+        self.proc.poll.return_value = 0
+        self.popup.beat()
+        self.assertTrue(self.popup.cannot())  # it died at once
+        self.popup.lost = None
+        self.popup.born -= 60
+        with mock.patch.object(self.popup, "command", return_value=None):
+            self.popup.beat()
+            self.assertTrue(self.popup.missing)
+            self.assertFalse(self.popup.cannot())
+            self.popup.lost -= q.POPUP_RETRY_S + 2
+            self.assertTrue(self.popup.cannot())
+        self.popup.missing = True  # there is no program for it
+        self.popup.proc = self.popup.lost = None
+        self.assertTrue(self.popup.cannot())
+
     def lines(self):
         with open(self.popup.path, encoding="utf-8") as f:
             return f.read().split("\n")

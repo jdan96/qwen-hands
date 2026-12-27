@@ -24,14 +24,14 @@ Close anything private first: the test takes pictures of the screen and types.
 6. **Elements.** In Safari or Finder: *list the elements and click one by its
    name*. Then the same in Chrome or an Electron app.
 7. **Stop by mouse.** Ask for `drag` at speed `slow` across a TextEdit
-   document, and move the mouse while it runs. It must stop at once, with the
+   document, and keep moving the mouse while it runs. It must stop after two seconds, with the
    button released (move the pointer: nothing may be dragged along).
 8. **Stop by Esc.** Ask it to type a long text at speed `slow` and press Esc
    twice. The next action must be refused.
 9. **Allow again.** Press Enter right away: still refused. Wait 4 seconds,
    press Enter: it works again.
 10. **run_code.** Ask it to move the pointer in a circle with `run_code`, and
-    move the mouse halfway: the program must end.
+    keep moving the mouse from halfway: the program must end after two seconds.
 11. **Killed server.** During a slow drag, run
     `pkill -9 -f qwen_hands.py` in another window. The button must be
     released and the popup must go away within 5 seconds.

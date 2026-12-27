@@ -267,6 +267,7 @@ class Hands:
             pass_fds=(heard,), env=dict(os.environ, **(env or {})))
         os.close(heard)
         self.answers, self.notes, self.count = {}, [], 0
+        self.thinks = 0.0
         self.come = threading.Condition()
         threading.Thread(target=self._read, daemon=True).start()
         self.ask("initialize", {"protocolVersion": "2025-11-25",
@@ -308,7 +309,10 @@ class Hands:
         return self.wait(self.begin(method, params), seconds)[1]["result"]
 
     def start(self, tool, **args):
-        """Begin a call; wait(number) has its answer."""
+        """Begin a call; wait(number) has its answer. After an error it takes
+        a moment: a model has to read that, and the server takes a call that
+        comes at once for one that was sent together with the failed one."""
+        time.sleep(max(0.0, self.thinks - time.monotonic()))
         return self.begin("tools/call", {"name": tool, "arguments": args})
 
     def call(self, tool, seconds=30.0, **args):
@@ -318,6 +322,8 @@ class Hands:
     def told(self, number, seconds=30.0):
         result = self.wait(number, seconds)[1]["result"]
         parts = result.get("content", [])
+        if result.get("isError"):
+            self.thinks = time.monotonic() + 0.6
         return "\n".join(p.get("text", "") for p in parts), \
             bool(result.get("isError")), \
             sum(p.get("type") == "image" for p in parts)

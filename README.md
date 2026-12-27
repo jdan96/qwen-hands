@@ -23,7 +23,7 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 - **Your real desktop.** Your apps, windows and browser, on Wayland or macOS. No virtual machine and no browser plugin.
 - **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry a whole plan, so the model spends fewer turns.
 - **It clicks by name.** The model can say `click "Continue"` for a button it hasn't seen yet. qwen-hands waits until that button is there, reads the screen and clicks it. On a test desktop, one call books a trip across several pages: 19 steps in about 10 seconds.
-- **You stay in charge.** Move the mouse and it lets go at once, then goes on when you are done. Press Esc twice and it stops. Only one AI can act at a time.
+- **You stay in charge.** Move the mouse and it lets go at once, then goes on when you are done. Press Esc twice and it stops. A drag is called off with Esc, and only one AI can act at a time.
 - **You talk to it on the screen.** It asks there when only you can decide, and says there what it found. Press Ctrl twice to tell it something while it works.
 
 ## Quick start
@@ -56,7 +56,7 @@ If that works, give it something to do:
 
 > Open a text editor and write a haiku about my desktop.
 
-Your AI app may ask before it uses a tool. Where there is no banner (see [Desktops](#desktops)) and on a Mac, answer with the keyboard: a movement of the mouse stops the AI there.
+Your AI app may ask before it uses a tool. You can click that while qwen-hands works: moving the mouse only makes it wait. On a Mac, answer with the keyboard: two seconds of moving the mouse stop the AI there.
 
 Something not working? `./install.sh --check` tells you what is missing and how to fix it.
 
@@ -77,7 +77,11 @@ Your own mouse and keyboard keep working the whole time. A small banner shows wh
 
 When the task is done the banner stays 3 more seconds with the number of steps and the time. It does not show while the AI only looks at the screen.
 
-The model doesn't have to do anything for a pause: its call takes a little longer. `QWEN_HANDS_PAUSE=0` brings back the old rule, where a movement stops it. That is also what happens on a Mac, on GNOME, on X11 and without `layer-shell-qt`: there any movement, key, click or scroll during an action is a stop. (On a Mac the banner shows the last key or click.)
+The model doesn't have to do anything for a pause: its call takes a little longer.
+
+On GNOME, on X11, on a Mac and without `layer-shell-qt` there is no such pause. There it waits only a moment before each click or key: up to 3 seconds while you use the mouse, up to 15 while you type. Then it puts the pointer back where it was aiming. On a Mac, two seconds of moving the mouse stop it too, because a password field hides Esc from it. (The banner there shows the last key or click.)
+
+Would you rather have your mouse stop it? `QWEN_HANDS_PAUSE=0` does that at the first push. Add `QWEN_HANDS_STOP_AFTER=2`, and only two seconds of using it do.
 
 ## It talks to you on the screen
 
@@ -151,12 +155,12 @@ Good to know:
 | Desktop | State |
 |---|---|
 | niri | Works. I use it every day |
-| KDE Plasma 6 | New. Pictures, windows, the banner and its questions work in a test session; mouse and typing haven't been tried on a real one yet. Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
+| KDE Plasma 6 | New. Pictures, windows, the banner and its questions work in a test session; mouse, typing and two monitors work on the one real desktop tried (Plasma 6.8). Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
 | Sway | Pictures, windows, elements, the banner and its questions work in a test session |
 | Hyprland, X11 | Written, not tried on a real one yet |
 | macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac with macOS 27, the only one tried. A second display and other Spaces haven't been tried |
 
-It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE it can only type characters that are on your keyboard layout, so no emoji there.
+It works with one screen: the one at the top left of your layout, or the main display on a Mac. On KDE you can choose another with `QWEN_HANDS_SCREEN=DP-1` (names: `kscreen-doctor -o`); a window the AI opens or focuses on another screen is moved to that one. Widgets on the KDE desktop can be clicked by their words, also while a window beside them has the focus. On KDE it can only type characters that are on your keyboard layout, so no emoji there. KWin's "Hide Cursor" effect is off while the AI drives, and a pointer that KWrite, Kate or Konsole hides over its text is brought back within half a second, so you can see where the AI is; your settings stay as they are.
 
 ## Talk to it
 
@@ -200,7 +204,7 @@ macOS gives permissions to the app the server runs in, so to your terminal, and 
 - `super` is Command and `alt` is Option, so copy is `super+c`. `open_app` takes an app's name, such as `Safari`.
 - Coordinates are points; zoomed pictures use all the pixels of a Retina display.
 - A menu bar icon shows that the screen is recorded, until 30 s after the last picture.
-- While a password field has the focus, or your terminal's Secure Keyboard Entry is on, macOS hides the keyboard from the stop watcher. Moving the mouse still stops the AI, but Esc doesn't, and Enter can't allow it again.
+- While a password field has the focus, or your terminal's Secure Keyboard Entry is on, macOS hides the keyboard from the stop watcher. Two seconds of mouse movement still stop the AI there, but Esc doesn't, and Enter can't allow it again.
 - Clicking by name and `replay` need Tesseract (`brew install tesseract`). Neither has been tried on a Mac yet.
 - `run_code` uses Apple's `sandbox-exec`, and the program can't start other programs.
 - [docs/mac-live-test.md](docs/mac-live-test.md) is a five-minute test of the rest.
@@ -253,7 +257,8 @@ For AI apps that take JSON settings:
 <summary><b>When something is wrong</b></summary>
 
 - **"The stop watcher is not running":** log out and back in. The `input` group only counts from your next login. On a Mac: allow your terminal under Input Monitoring, then quit it and open it again.
-- **Every call says you took over:** you stopped it earlier, maybe without meaning to: on a Mac, or without the banner, moving the mouse to click "Allow" in your AI app counts. Wait three seconds, press Enter in the AI app and ask again.
+- **Every call says you took over:** you stopped it earlier, maybe without meaning to: Esc twice also counts in another app while a task runs, and on a Mac so do two seconds of moving the mouse. Wait three seconds, press Enter in the AI app and ask again.
+- **A saved program fails at `api.elements()`:** that gives a list now, not a text to search in. Ask the model to change the program. `json.loads(api.windows())` works as before, though `api.windows()` is a list now too.
 - **The model says it got no picture:** the model and the app both have to handle pictures. A local model needs its vision part (the `mmproj` file in llama.cpp).
 - **KDE doesn't give pictures or windows:** run `./install.sh` again, then log out and in.
 - **You moved the folder:** run `./install.sh` again and connect your AI app again.
@@ -273,8 +278,11 @@ Environment variables for the server:
 | `QWEN_HANDS_SPEED` | `instant`, `fast` (default), `normal` or `slow` |
 | `QWEN_HANDS_MAX_SIDE` | Longest side of a picture in pixels, 1280 by default |
 | `QWEN_HANDS_CUE_IDLE` | Seconds without an action until the banner says "Idle" and leaves, 30 by default |
-| `QWEN_HANDS_NO_CUE=1` | No banner, so no pause and no questions on the screen either |
+| `QWEN_HANDS_SCREEN` | On KDE: which screen the AI uses, such as `DP-1` (names: `kscreen-doctor -o`) |
+| `QWEN_HANDS_NO_CUE=1` | No banner, so no pause and no questions on the screen either: the AI only waits a moment while you use the mouse or type |
 | `QWEN_HANDS_PAUSE=0` | Moving the mouse stops the AI for good, as it used to |
+| `QWEN_HANDS_STOP_AFTER` | Only where there is no pause: seconds of using your mouse or keyboard after which the AI stops, besides Esc twice. `0`: the first push stops it. `off`: it only waits a moment. The default is `off`, `2` on a Mac, and `0` with `QWEN_HANDS_PAUSE=0` |
+| `QWEN_HANDS_LOOP=1` | Before a longer way the pointer makes a small loop, so you can see where it is and follow it. Each one takes about half a second. There is none at speed `instant` |
 | `QWEN_HANDS_SOUND=0` | No sound with a question |
 | `QWEN_HANDS_SHOW=1` | For demos: outlines what is clicked next and moves the pointer slowly enough to follow |
 | `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |
