@@ -728,6 +728,18 @@ class InsideTests(unittest.TestCase):
         self.assertIn("no hidden desktop", self.cli("list")[1])
         self.assertEqual(self.windows(), [])
 
+    def test_those_who_come_at_once_meet_in_one_desktop(self):
+        """As when a terminal opens all its tabs again."""
+        crowd = [subprocess.Popen(
+            [sys.executable, qh_hidden.__file__, "sleep", "4"],
+            env=dict(self.env, QWEN_HANDS_HIDDEN_NAME="one"))
+            for _ in range(5)]
+        time.sleep(3)
+        told = self.cli("list")[1]
+        for p in crowd:
+            p.wait(20)
+        self.assertEqual(told.count("1600x1000"), 1, told)
+
     def test_nothing_outlives_the_keeper(self):
         self.serve()
         self.call("open_app", command="%s %s %s" % (sys.executable, self.note,

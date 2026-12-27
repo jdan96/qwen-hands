@@ -35,6 +35,8 @@ Settings (environment):
   QWEN_HANDS_HIDDEN_FILM=FOLDER keeps every picture
 """
 
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -282,8 +284,8 @@ class Keeper:
       {"do": "open"|"show"|"close"|"list", ...}
     """
 
-    def __init__(self, folder, about):
-        self.folder, self.about = folder, about
+    def __init__(self, folder, about, door):
+        self.folder, self.about, self.door = folder, about, door
         self.log = open(os.path.join(folder, "log"), "ab", buffering=0)
         self.select = selectors.DefaultSelector()
         self.env = {}           # what makes a program run in here
@@ -379,9 +381,6 @@ class Keeper:
 
     def start(self, guest):
         env, about, folder = os.environ, self.about, self.folder
-        self.door = socket.socket(socket.AF_UNIX)
-        self.door.bind(os.path.join(folder, "desk"))
-        self.door.listen(16)  # who comes now waits until all of it is there
         self.watch(self.door, self.come_in)
         sway, ipc, screen = self.start_sway()
         bus = "unix:path=%s/bus" % folder
@@ -963,6 +962,18 @@ def find(name, found=None):
     return right[0][0] if len(right) == 1 else None
 
 
+@contextlib.contextmanager
+def one_by_one():
+    """Who looks for a desktop, and starts it when there is none, does both in
+    here: of several at once the first starts it, and the others find it."""
+    place = os.open(runtime(), os.O_RDONLY)
+    try:
+        fcntl.flock(place, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(place)
+
+
 def start(about):
     """A new desktop: the connection to its keeper."""
     for name in ("sway", "dbus-daemon"):
@@ -972,20 +983,25 @@ def start(about):
         sys.exit("qwen-hands hidden desktop: run hidden/build.sh first")
     folder = os.path.join(runtime(), PREFIX + os.urandom(6).hex())
     os.mkdir(folder, 0o700)
+    desk = os.path.join(folder, "desk")
+    door = socket.socket(socket.AF_UNIX)
+    door.bind(desk + "~")
+    door.listen(16)  # who comes now waits until all of it is there
+    os.rename(desk + "~", desk)  # one that refuses is a dead keeper's
     ours, its = socket.socketpair()
     child = os.fork()
     if not child:
         try:
-            ours.close()
-            keep(folder, about, its)
+            keep(folder, about, its, door)
         finally:
             os._exit(1)
     its.close()
+    door.close()
     os.waitpid(child, 0)
     return ours
 
 
-def keep(folder, about, guest):
+def keep(folder, about, guest, door):
     """The keeper, in the new process: nothing of the old one stays, and it is
     nobody's child: whoever ends with all its children does not take it along,
     and Ctrl+C is not for it."""
@@ -997,13 +1013,14 @@ def keep(folder, about, guest):
                   os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     for fd, to in ((os.open(os.devnull, os.O_RDONLY), 0), (out, 1), (out, 2)):
         os.dup2(fd, to)
-    os.closerange(3, guest.fileno())
-    os.closerange(guest.fileno() + 1, 1 << 20)
+    ours = [2] + sorted((guest.fileno(), door.fileno())) + [1 << 20]
+    for before, after in zip(ours, ours[1:]):
+        os.closerange(before + 1, after)
     for name in OUTSIDE:
         os.environ.pop(name, None)
     os.environ["XDG_RUNTIME_DIR"] = folder
     try:
-        Keeper(folder, about).run(guest)
+        Keeper(folder, about, door).run(guest)
     except Exception:
         sys.excepthook(*sys.exc_info())
         os._exit(1)
@@ -1015,7 +1032,11 @@ def enter(argv):
     about = dict(settings(), outside={})
     if about["view"] or about["sound"]:
         about["outside"] = outside()
-    desk = (about["name"] and find(about["name"])) or start(about)
+    if about["name"]:
+        with one_by_one():
+            desk = find(about["name"]) or start(about)
+    else:
+        desk = start(about)
     try:
         answer, lines = ask(desk, {
             "as": "command" if argv else "server", "pid": os.getpid(),
@@ -1063,18 +1084,20 @@ def cli_open(argv):
         sys.exit("open: which program?")
     if not which(argv[0]):
         sys.exit("open: there is no program %s" % argv[0])
-    there = about["name"] and find(about["name"])
-    if not about["name"]:
-        taken = set()
-        for sock, other in desks():
-            taken.add(other["name"])
-            sock.close()
-        name = os.path.splitext(os.path.basename(argv[0]))[0]
-        about["name"], n = name, 1
-        while about["name"] in taken:
-            n += 1
-            about["name"] = "%s-%d" % (name, n)
-    answer, _ = ask(there or start(about), {
+    with one_by_one():
+        there = about["name"] and find(about["name"])
+        if not about["name"]:
+            taken = set()
+            for sock, other in desks():
+                taken.add(other["name"])
+                sock.close()
+            name = os.path.splitext(os.path.basename(argv[0]))[0]
+            about["name"], n = name, 1
+            while about["name"] in taken:
+                n += 1
+                about["name"] = "%s-%d" % (name, n)
+        there = there or start(about)
+    answer, _ = ask(there, {
         "do": "open", "argv": argv, "cwd": os.getcwd(),
         "env": {k: v for k, v in os.environ.items() if k not in OUTSIDE},
         "outside": about["outside"], "view": about["view"]})
