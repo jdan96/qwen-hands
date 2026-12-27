@@ -1,0 +1,508 @@
+"""Tests for the pause: what counts as the user taking the mouse, when the hands
+go on, and what is left of a step that was cut short. The last class runs some
+of gym/pause.py, with real windows on the hidden desktop."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+
+import qh_hidden
+import qh_pause
+import qh_talk
+import qwen_hands as q
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ORDERS = {"id": 1, "title": "Orders", "app_id": "shop", "pid": 10}
+MAIL = {"id": 2, "title": "Mail", "app_id": "mail", "pid": 20}
+
+
+def until(what, seconds=5.0):
+    end = time.monotonic() + seconds
+    while not what() and time.monotonic() < end:
+        time.sleep(0.005)
+    return what()
+
+
+class Case(unittest.TestCase):
+    """The rules with a stand-in for the desktop: two windows, the hands work
+    in Orders. A user is still after 0.2 s here, not 1.5."""
+
+    def setUp(self):
+        self.modes, self.front, self.there = [], ORDERS, [ORDERS, MAIL]
+        self.sent, self.focused = [], []
+        popup = q.Popup()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        popup.path = os.path.join(folder, "state")
+        popup.proc = mock.Mock()
+        popup.proc.poll.return_value = None
+        popup.set_mode = lambda mode, why="": self.modes.append((mode, why))
+        self.picture = np.zeros((1000, 1600, 3), np.uint8)
+        cue = {"state": "busy", "last": 0.0, "running": 1, "over": False,
+               "thread": object(), "lock": threading.Lock()}
+
+        def niri(*words):
+            self.focused.append(words[-1])
+            self.front = next(w for w in self.there
+                              if str(w["id"]) == words[-1])
+        for name, value in dict(
+                _popup=popup, _cue=cue, log=lambda text: None,
+                focused_window=lambda ctx, fresh=False: self.front,
+                _windows_snapshot=lambda ctx: (
+                    [w["id"] for w in self.there], None, self.there),
+                screen_picture=lambda ctx, rect=None: (
+                    self.picture.copy(), 1.0),
+                settle_mask=lambda: (60, 0, 250), real_niri=niri,
+                note_focus=lambda ctx: None,
+                front_rect=lambda ctx: (100, 100, 800, 600),
+                cue_stopped=lambda ctx: None,
+                private_tmp=lambda: folder).items():
+            p = mock.patch.object(q, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        for name, value in dict(REST_S=0.2, SAY_S=0.08, HOLD_S=0.05,
+                                AT_ONCE_S=0.0, ACCEPTED_S=0.02).items():
+            p = mock.patch.object(qh_pause, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        pointer = types.SimpleNamespace(
+            x=300, y=300, move=lambda x, y: self.sent.append((x, y)))
+        self.ctx = {"fake": None, "pointer": pointer, "client": "claude-code",
+                    "screen": types.SimpleNamespace(width=1600, height=1000),
+                    "send": lambda m: self.sent.append(m), "_seen_focus":
+                    (1, "Orders"), "map": types.SimpleNamespace(
+                        check=lambda x, y: (x, y))}
+        self.latch = q.StopLatch(self.ctx, may_allow=lambda: True)
+        self.pauser = qh_pause.Pauser(self.ctx, q, self.latch)
+        self.ctx["pauser"] = self.pauser
+        self.addCleanup(self.over)
+
+    def over(self):
+        """No thread of this test goes on in the next one."""
+        self.ctx["stopped"] = True
+        self.goes_on()
+
+    def key(self, code, down=True):
+        self.pauser.code = code
+        if not down:
+            self.pauser.on_release(0)
+        elif code < 0x100:
+            self.pauser.on_key({1: "esc", 28: "enter"}.get(code, "other"))
+        else:
+            self.pauser.on_input()
+
+    def tap(self, *codes):
+        for code in codes:
+            self.key(code)
+            self.key(code, False)
+
+    def goes_on(self, seconds=5.0):
+        return until(lambda: not self.pauser.paused, seconds)
+
+    def mode(self):
+        return self.modes[-1][0] if self.modes else None
+
+    def step(self, do=None, name="click", args=None):
+        """One step of the hands through the pauser: its result."""
+        do = do or (lambda args, ctx: {"content": [{"type": "text",
+                                                    "text": "done."}]})
+        self.ctx["_call_at"] = time.monotonic()
+        return self.pauser.run(name, do, dict(
+            {"look_after": False}, **(args or {"text": "Save"})))
+
+    def saw(self, change=None):
+        """The pauser has its picture of the window by now."""
+        self.assertTrue(until(lambda: self.pauser.before is not None))
+
+
+class TakingTheMouseTests(Case):
+    def test_a_movement_is_a_pause_and_not_a_stop(self):
+        self.pauser.waits(1)
+        self.pauser.on_move(90)
+        self.assertTrue(self.ctx["paused"])
+        with self.assertRaises(q.Paused):
+            self.pauser.gate()
+        self.assertTrue(self.goes_on())
+        self.pauser.gate()
+        self.assertNotIn("stopped", self.ctx)
+        self.assertEqual([m for m, _ in self.modes],
+                         ["paused", "going", "acting"])
+
+    def test_a_nudge_holds_still_but_is_no_pause(self):
+        self.pauser.on_move(30)
+        start = time.monotonic()
+        self.pauser.gate()
+        self.assertGreaterEqual(time.monotonic() - start, 0.04)
+        self.assertFalse(self.pauser.paused)
+        self.assertEqual(self.sent, [])
+        qh_pause.aim(self.ctx)  # the pointer goes back before a press
+        self.assertEqual(self.sent, [(300, 300)])
+
+    def test_the_mouse_means_nothing_between_two_tasks(self):
+        q._cue.update(state="idle", running=0)
+        for what in (lambda: self.pauser.on_move(500), lambda: self.tap(30),
+                     lambda: self.tap(0x110), lambda: self.tap(1, 1)):
+            what()
+            self.assertFalse(self.pauser.paused)
+            self.assertNotIn("stopped", self.ctx)
+
+    def test_without_a_banner_it_stops_as_before(self):
+        q._popup.missing = True
+        with mock.patch.object(q, "ai_active", lambda: True):
+            latch = q.StopLatch(self.ctx, active=lambda: True)
+            self.pauser.latch = latch
+            self.pauser.on_move(90)
+        self.assertTrue(self.ctx["stopped"])
+        self.assertFalse(self.pauser.paused)
+
+    def test_escape_twice_is_the_real_stop_also_in_a_pause(self):
+        self.pauser.on_move(90)
+        self.tap(1, 1)
+        self.assertTrue(self.ctx["stopped"])
+        self.pauser.gate()  # may_act says why, not this
+
+    def test_volume_keys_are_no_sign_of_anything(self):
+        self.tap(113, 114, 115)
+        self.assertFalse(self.pauser.paused)
+
+    def test_a_held_key_keeps_it_paused(self):
+        self.key(0x110)
+        time.sleep(0.35)
+        self.assertTrue(self.pauser.paused)
+        self.key(0x110, False)
+        self.assertTrue(self.goes_on())
+
+    def test_a_key_whose_release_was_lost_does_not_hold_for_ever(self):
+        with mock.patch.object(qh_pause, "LOST_KEY_S", 0.2):
+            self.key(0x110)
+            self.assertTrue(self.goes_on())
+
+    def test_who_takes_it_again_at_once_gets_longer(self):
+        with mock.patch.object(qh_pause, "AT_ONCE_S", 9):
+            rests = []
+            for _ in range(6):
+                self.pauser.went_on = time.monotonic()
+                self.pauser.on_move(90)
+                rests.append(self.pauser.rest)
+                self.pauser.go()
+                self.assertTrue(self.goes_on())
+        self.assertEqual(rests[:3], [0.4, 0.8, 1.6])
+        self.assertEqual(rests[-1], qh_pause.REST_MAX_S)
+
+
+class WhenItGoesOnTests(Case):
+    def typed(self):
+        self.pauser.waits(1)
+        self.tap(30)
+        self.assertTrue(until(lambda: self.mode() == "offer"))
+
+    def test_after_typing_only_when_they_say_so(self):
+        self.typed()
+        time.sleep(0.4)
+        self.assertTrue(self.pauser.paused)
+        self.assertEqual(self.modes[-1], ("offer", "you typed something"))
+        self.pauser.go()
+        self.assertTrue(self.goes_on())
+
+    def test_control_twice_says_so_too(self):
+        self.typed()
+        self.tap(29, 29)
+        self.assertTrue(self.goes_on())
+
+    def test_copying_twice_does_not(self):
+        self.typed()
+        for _ in range(2):
+            self.key(29)
+            self.tap(46)
+            self.key(29, False)
+        time.sleep(0.3)
+        self.assertTrue(self.pauser.paused)
+
+    def test_in_another_window_it_waits_until_they_are_back(self):
+        self.pauser.waits(1)
+        self.pauser.on_move(90)
+        self.saw()
+        self.front = MAIL
+        self.tap(0x110)
+        self.assertTrue(until(lambda: self.mode() == "offer"))
+        self.assertEqual(self.modes[-1][1], "you are in Mail")
+        time.sleep(0.4)
+        self.assertTrue(self.pauser.paused)
+        self.front = ORDERS
+        self.tap(0x110)
+        self.assertTrue(self.goes_on())
+
+    def test_a_click_into_the_bubble_is_not_one_into_a_window(self):
+        self.pauser.on_move(90)
+        self.saw()
+        self.tap(0x110)
+        self.pauser.on_bubble()
+        self.assertTrue(self.goes_on())
+        self.assertEqual(self.pauser.did, {})
+
+    def test_enter_in_the_chat_ends_a_waiting_call(self):
+        self.pauser.on_move(90)
+        got = []
+        t = threading.Thread(target=lambda: got.append(self.pauser.wait()))
+        t.start()
+        until(lambda: self.pauser.waiting)
+        self.tap(28)
+        t.join(5)
+        self.assertIn("in the chat", got[0]["content"][0]["text"])
+        self.assertEqual(self.ctx["_waits"], "paused")
+
+    def test_another_call_ends_a_waiting_one(self):
+        self.key(0x110)  # held down
+        got = []
+        t = threading.Thread(target=lambda: got.append(self.pauser.wait()))
+        t.start()
+        until(lambda: self.pauser.waiting)
+        self.pauser.another()
+        t.join(5)
+        self.assertIn("Another call", got[0]["content"][0]["text"])
+
+    def test_a_user_who_does_not_come_back(self):
+        """The call returns in time, the next one waits again, and in the end
+        the AI is told to end its turn."""
+        self.key(0x110)
+        with mock.patch.object(qh_pause, "PATIENCE_S", (("", 0.1),)), \
+                mock.patch.object(qh_pause, "LEAST_WAIT_S", 0.1):
+            texts = []
+            for call in range(3):
+                self.ctx["_call_at"] = time.monotonic()
+                texts.append(self.pauser.wait()["content"][0]["text"])
+        self.assertIn("the next call waits for them", texts[0])
+        self.assertIn("the next call waits for them", texts[1])
+        self.assertIn("End your turn now", texts[2])
+
+    def test_no_app_is_kept_longer_than_it_waits(self):
+        for name, seconds in (("claude-code", 1500), ("qwen-code", 500),
+                              ("gemini-cli", 500), ("codex", 50), ("", 50)):
+            self.ctx["client"] = name
+            self.assertEqual(self.pauser.patience(), seconds)
+
+    def test_a_sign_of_life_while_it_waits(self):
+        self.ctx.update(_token="t", _call_at=time.monotonic() - 3)
+        qh_pause.progress(self.ctx, "waiting")
+        (note,) = self.sent
+        self.assertEqual(note["params"]["progressToken"], "t")
+        self.assertGreaterEqual(note["params"]["progress"], 3)
+
+
+class StepTests(Case):
+    """What happens to the step that was cut short."""
+
+    def cut(self, first, then=None):
+        """A step whose first try is cut short by a movement."""
+        tries = []
+
+        def do(args, ctx):
+            tries.append(args)
+            if len(tries) == 1:
+                first(ctx)
+                self.pauser.gate()
+            return {"content": [{"type": "text", "text": "done."}]}
+        return do, tries
+
+    def test_it_is_done_again_after_a_movement(self):
+        do, tries = self.cut(lambda ctx: self.pauser.on_move(90))
+        result = self.step(do)
+        self.assertEqual(result["content"][0]["text"], "done.")
+        self.assertEqual(len(tries), 2)
+        self.assertIn((300, 300), self.sent)  # what it was over is under it
+
+    def test_a_program_that_is_not_paused_runs_once(self):
+        do, tries = self.cut(lambda ctx: None)
+        self.step(do)
+        self.assertEqual(len(tries), 1)
+
+    def click_there(self, ctx):
+        self.pauser.on_move(90)
+        self.saw()
+        self.tap(0x110)
+        until(lambda: self.pauser.did)
+
+    def test_a_click_that_changed_nothing(self):
+        do, tries = self.cut(self.click_there)
+        self.assertNotIn("isError", self.step(do))
+        self.assertEqual(len(tries), 2)
+
+    def test_a_click_that_changed_the_page_is_told(self):
+        def change(ctx):
+            self.click_there(ctx)
+            self.picture = np.full((1000, 1600, 3), 200, np.uint8)
+        do, tries = self.cut(change)
+        with mock.patch.object(q, "finder", lambda ctx: types.SimpleNamespace(
+                reader=types.SimpleNamespace(read=lambda *a: []),
+                forget=lambda: None, read_from=None, views=[])):
+            result = self.step(do)
+        self.assertTrue(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertIn("they clicked", text)
+        self.assertIn("what is in the window changed", text)
+        self.assertEqual(len(tries), 1)
+        self.assertNotIn("_left", self.ctx)  # nothing of it was done
+
+    def test_the_hands_bring_their_window_back(self):
+        def leave(ctx):
+            self.pauser.on_move(90)
+            self.saw()
+            self.front = MAIL  # the desktop gives it the focus: no click
+        do, tries = self.cut(leave)
+        self.assertNotIn("isError", self.step(do))
+        self.assertEqual(self.focused, ["1"])
+        self.assertEqual(len(tries), 2)
+
+    def test_a_window_that_was_closed_is_told(self):
+        def close(ctx):
+            self.pauser.on_move(90)
+            self.saw()
+            self.front = MAIL
+            self.tap(0x110)
+            until(lambda: self.pauser.did)
+            self.there = [MAIL]
+            self.pauser.go()
+        do, tries = self.cut(close)
+        result = self.step(do)
+        self.assertTrue(result["isError"])
+        self.assertIn("is closed", result["content"][0]["text"])
+        self.assertEqual(len(tries), 1)
+
+    def test_blind_typing_does_not_go_on_after_a_click(self):
+        """Nobody knows where the keyboard is in the window now."""
+        do, tries = self.cut(self.click_there)
+        result = self.step(do, "press", {"keys": "return"})
+        self.assertIn("the keyboard may be somewhere else",
+                      result["content"][0]["text"])
+        self.assertEqual(len(tries), 1)
+
+
+class LeftOverTests(unittest.TestCase):
+    def test_a_click_that_went_out_is_not_done_again(self):
+        args = {"points": [[1, 1], [2, 2], [3, 3]]}
+        self.assertEqual(qh_pause.left_of("click", args, (1, 1, 3, 1), False),
+                         {"points": [[3, 3]]})
+        self.assertIsNone(qh_pause.left_of("click", args, (2, 1, 3, 1), False))
+        self.assertEqual(qh_pause.left_of("click", args, None, False), args)
+
+    def test_half_a_double_click_starts_anew(self):
+        args = {"text": "Mail", "count": 2}
+        self.assertEqual(qh_pause.left_of("click", args, (0, 1, 1, 2), False),
+                         args)
+
+    def test_many_clicks_are_counted(self):
+        args = {"text": "+", "count": 9}
+        left = qh_pause.left_of("click", args, (0, 4, 1, 9), False)
+        self.assertEqual(left, dict(args, _clicked=4))
+        again = qh_pause.left_of("click", left, (0, 9, 1, 9), False)
+        self.assertIsNone(again)
+
+    def test_the_rest_of_a_text(self):
+        sent = types.SimpleNamespace(typed=5)
+        self.assertEqual(qh_pause.left_of(
+            "type_text", {"text": "hello world"}, sent, False),
+            {"text": " world"})
+        self.assertIsNone(qh_pause.left_of(
+            "type_text", {"text": "hello"}, sent, False))
+        # a field is emptied first, so it gets all of it again
+        args = {"text": "hello world", "field": "Name"}
+        self.assertEqual(qh_pause.left_of("type_text", args, sent, False),
+                         args)
+        # it had gone wrong: some may be elsewhere, the AI decides
+        self.assertIsNone(qh_pause.left_of(
+            "type_text", {"text": "hello world"}, sent, True))
+
+    def test_a_program_that_was_started_is_not_started_again(self):
+        self.assertIsNone(qh_pause.left_of("open_app", {}, True, False))
+        self.assertEqual(qh_pause.left_of("open_app", {"a": 1}, None, False),
+                         {"a": 1})
+
+    def test_places_of_an_older_picture(self):
+        ctx = {"map": types.SimpleNamespace(check=lambda x, y: (2 * x, 2 * y)),
+               "marks": [{"pic_x": 5, "pic_y": 6}]}
+        for name, args, want in (
+                ("click", {"points": [[1, 2], [3, 4]]}, [(2, 4), (6, 8)]),
+                ("click", {"mark": 1}, [(10, 12)]),
+                ("click", {"text": "Save"}, []),
+                ("drag", {"x1": 1, "y1": 2, "x2": 3, "y2": 4},
+                 [(2, 4), (6, 8)]),
+                ("scroll", {"x": 1, "y": 1}, [(2, 2)]),
+                ("scroll", {}, [])):
+            self.assertEqual(qh_pause.places(name, args, ctx), want)
+
+    def test_how_long_it_was(self):
+        self.assertEqual(qh_pause.span(99.4), "99 s")
+        self.assertEqual(qh_pause.span(1500), "25 minutes")
+
+
+class WatcherTests(unittest.TestCase):
+    def test_no_pauser_without_a_banner(self):
+        """Then a movement stops the AI, as before."""
+        for change in ({"QWEN_HANDS_PAUSE": "0"}, {"QWEN_HANDS_NO_CUE": "1"}):
+            ctx = {"fake": None}
+            with mock.patch.dict(os.environ, change):
+                self.assertIsInstance(q.new_latch(ctx), q.StopLatch)
+            self.assertNotIn("pauser", ctx)
+
+    def test_every_helper_does_nothing_without_one(self):
+        ctx = {"pointer": None}
+        qh_pause.gate(ctx)
+        qh_pause.aim(ctx)
+        qh_pause.seen(ctx)
+        self.assertFalse(qh_pause.cut_short(ctx))
+        self.assertFalse(qh_pause.noted_later(ctx))
+        self.assertIsNone(qh_pause.ready(ctx, "click", {}))
+        self.assertIsNone(qh_pause.away(ctx))
+        self.assertEqual(qh_pause.steady(ctx, lambda: 5), 5)
+        self.assertEqual(qh_pause.undisturbed(ctx, lambda: 6), 6)
+        self.assertEqual(qh_pause.again(ctx, {}, lambda: "no"), "no")
+        self.assertEqual(qh_pause.clock(ctx)(), 0.0)
+        self.assertEqual(qh_pause.resumable("click", lambda a, c: a)(7, ctx), 7)
+
+
+def lab_cases(test, file, *names):
+    """Runs some cases of gym/FILE and fails with what they say."""
+    folder = test.enterContext(tempfile.TemporaryDirectory(
+        dir=os.environ.get("XDG_RUNTIME_DIR")))
+    p = subprocess.run(
+        [sys.executable, os.path.join(HERE, "gym", file)] +
+        ["^%s$" % n for n in names], capture_output=True, text=True,
+        timeout=170, env=dict(os.environ, LAB_OUT=folder))
+    rows = [json.loads(line) for line in p.stdout.splitlines()
+            if line.startswith("{")]
+    test.assertEqual({r["case"] for r in rows}, set(names), p.stderr[-2000:])
+    for r in rows:
+        with test.subTest(r["case"]):
+            test.assertEqual(r["result"], "ok", r["more"])
+
+
+def lab_missing():
+    return not (shutil.which("sway") and shutil.which("dbus-run-session") and
+                shutil.which("grim") and shutil.which("qml6") and
+                os.access(qh_hidden.SEAT, os.X_OK) and os.path.isdir(
+                    "/usr/lib/qt6/qml/org/kde/layershell"))
+
+
+@unittest.skipIf(lab_missing(), "needs sway, grim, qml6, layer-shell-qt and "
+                 "hidden/build.sh")
+class DesktopTests(unittest.TestCase):
+    """With real windows. All cases: python3 gym/pause.py"""
+
+    def test_with_real_windows(self):
+        lab_cases(self, "pause.py", "moved_while_typing_into_a_field",
+                  "several_pauses", "clicked_and_the_page_changed",
+                  "left_during_blind_typing", "stopped_during_a_pause",
+                  "never_comes_back")
+
+
+if __name__ == "__main__":
+    unittest.main()

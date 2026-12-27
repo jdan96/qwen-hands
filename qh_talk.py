@@ -679,7 +679,7 @@ def plain(text):
     if not isinstance(text, str):
         return ""
     text = "".join(c for c in text if c == "\n" or c.isprintable())
-    text = re.sub(r"(?m)^\s*```.*\n?", "", text)
+    text = re.sub(r"(?m)^[ \t]*```.*\n?", "", text)
     text = re.sub(r"\[([^\]\n]+)\]\([^)\s]+\)", r"\1", text)
     text = re.sub(r"(?m)^#{1,6}\s+", "", text)
     text = re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", text)
