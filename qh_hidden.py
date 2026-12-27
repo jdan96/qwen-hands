@@ -51,6 +51,8 @@ import threading
 import time
 import traceback
 
+import qh_window
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEAT = os.path.join(HERE, "hidden", "qh-seat")
 OUTSIDE = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK",
@@ -344,19 +346,17 @@ class Keeper:
 
     def ask_sway(self, kind, text=""):
         """None when it does not answer: it may be busy, or has ended."""
-        import qh_window
         try:
             with contextlib.closing(qh_window.Ipc(self.env["SWAYSOCK"])) as s:
-                if kind == s.COMMAND:
-                    s.do(text)
-                    return True
                 return s.ask(kind, text)
         except (OSError, ValueError) as e:
             self.log.write(("keeper, sway: %r\n" % e).encode())
             return None
 
+    def tell_sway(self, command):
+        self.ask_sway(0, command)
+
     def start(self):
-        import qh_window
         env, about, folder = os.environ, self.about, self.folder
         sway, ipc, screen = self.start_sway()
         self.env = {
@@ -371,8 +371,8 @@ class Keeper:
             "QWEN_HANDS_DESK": os.path.join(folder, "desk")}
         # only sway knows which number its X display got; Xwayland itself
         # starts with the first program that needs it
-        self.ask_sway(qh_window.Ipc.COMMAND, "exec echo $DISPLAY > %s/x-new "
-                      "&& mv %s/x-new %s/x-display" % (folder, folder, folder))
+        self.tell_sway("exec echo $DISPLAY > %s/x-new && mv %s/x-new "
+                       "%s/x-display" % (folder, folder, folder))
         name = self.wait_for("x-display", sway)
         with open(os.path.join(folder, name), encoding="utf-8") as f:
             shown = f.read().strip()
@@ -391,7 +391,7 @@ class Keeper:
                 self.helper(registry)
                 break
         if about["film"]:
-            self.helper(sys.executable, os.path.join(HERE, "qh_view.py"),
+            self.helper(sys.executable, os.path.join(HERE, "qh_film.py"),
                         about["film"])
         self.events = qh_window.Ipc(self.env["SWAYSOCK"], 30)
         self.events.ask(qh_window.Ipc.SUBSCRIBE, '["window", "shutdown"]')
@@ -599,7 +599,8 @@ class Keeper:
         time does not keep us busy."""
         if not self.stale or now - self.seen_at < 0.25 and self.windows:
             return
-        tree, self.seen_at, found = self.ask_sway(4), now, []
+        tree, self.seen_at, found = \
+            self.ask_sway(qh_window.Ipc.TREE), now, []
         if tree is None:
             return
         self.stale = False
@@ -645,7 +646,6 @@ class Keeper:
             now - self.closing > ASKS_S
 
     def mind_the_window(self, now):
-        import qh_window
         outside = self.about["outside"]
         want = self.wanted and outside.get("WAYLAND_DISPLAY") and (
             now - self.empty < EMPTY_S if self.view and not self.windows else
@@ -702,8 +702,8 @@ class Keeper:
                 self.about["size"] = "%dx%d" % (
                     max(320, int(more[0])), max(200, int(more[1]))) + \
                     "".join(self.about["size"].partition("@")[1:])
-                self.ask_sway(0, "output HEADLESS-1 mode " +
-                              self.about["size"])
+                self.tell_sway("output HEADLESS-1 mode " +
+                               self.about["size"])
                 self.tell_hands({"size": self.about["size"]})
 
     def at_work(self):
@@ -777,7 +777,7 @@ class Keeper:
         asks the user something: that one is not to be closed."""
         self.closing = time.monotonic()
         for win in self.windows:
-            self.ask_sway(0, "[con_id=%d] kill" % win["id"])
+            self.tell_sway("[con_id=%d] kill" % win["id"])
 
     def mind_the_end(self, now):
         needed = self.needed(now)
@@ -834,10 +834,11 @@ class Keeper:
 def settings(env=os.environ):
     def on(name):
         return env.get("QWEN_HANDS_HIDDEN_" + name) == "1"
+    film = env.get("QWEN_HANDS_HIDDEN_FILM")
     return {"name": env.get("QWEN_HANDS_HIDDEN_NAME") or "",
             "size": env.get("QWEN_HANDS_HIDDEN_SIZE") or "1600x1000",
             "workspace": env.get("QWEN_HANDS_HIDDEN_WORKSPACE", "hands"),
-            "film": env.get("QWEN_HANDS_HIDDEN_FILM") or "",
+            "film": os.path.abspath(film) if film else "",
             "renderer": env.get("WLR_RENDERER") or "",
             "x11": on("X"), "sound": on("SOUND"), "view": on("VIEW"),
             "resize": on("RESIZE")}

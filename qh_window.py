@@ -113,7 +113,7 @@ class Place:
 
 class Ipc:
     """The messages of swaymsg, without a process for each."""
-    COMMAND, SUBSCRIBE, TREE = 0, 2, 4
+    COMMAND, SUBSCRIBE, OUTPUTS, TREE = 0, 2, 3, 4
 
     def __init__(self, path, timeout=3):
         self.sock = socket.socket(socket.AF_UNIX)
