@@ -211,6 +211,7 @@ class Talk:
         self.count += 1
         self.card = dict(more, id=self.count, kind=kind, text=text)
         self.popup._change(card=self.card)
+        on_top(self.q.private_tmp(), True)
         if kind != "tell":
             threading.Thread(target=self._give_way, args=(self.count,),
                              daemon=True).start()
@@ -220,6 +221,7 @@ class Talk:
         if self.card:
             self.card, self.closing = None, self.pauser.clock()
             self.popup._change(card=None)
+            on_top(self.q.private_tmp(), False)
         self.typing = False
 
     def clear(self):
@@ -329,6 +331,8 @@ class Talk:
     @locked
     def twice(self):
         """Ctrl was tapped twice."""
+        if self.card and self.hidden:
+            return  # it is for the one that can be seen
         if self.card:
             self._keyboard(True)
         elif self.can_reply():
@@ -512,13 +516,16 @@ class Talk:
 
     def _give_way(self, number):
         """Two AIs may work by turns: while the other one acts, this card is
-        not in its way (it would read it, or click on it)."""
-        while self.card and self.card["id"] == number:
+        not in its way (it would read it, or click on it). Nor does it lie
+        under a newer one of the other's."""
+        while True:
             time.sleep(0.4)
-            other = another_acts(self.q._turn)
             with self.come:
-                if self.card and self.card["id"] == number and \
-                        other != self.hidden:
+                if not self.card or self.card["id"] != number:
+                    return
+                other = another_acts(self.q._turn) or not on_top(
+                    self.q.private_tmp())
+                if other != self.hidden:
                     self.hidden = other
                     self.popup._change(hide=other)
 
@@ -691,6 +698,32 @@ def plain(text):
 
 def read_s(text):
     return min(12.0, READ_S[0] + READ_S[1] * len(text))
+
+
+def on_top(folder, wanted=None):
+    """Of the cards of several servers only the newest is seen: its server's
+    number is in this file. True: this one is the newest now; False: it has
+    gone; None: is it this one? (It is, when the other has gone.)"""
+    path = os.path.join(folder, "qwen-hands-top")
+    try:
+        with open(path) as f:
+            newest = int(f.read())
+        if newest != os.getpid():
+            os.kill(newest, 0)
+    except (OSError, ValueError):
+        newest = None
+    try:
+        if wanted is False:
+            if newest == os.getpid():
+                os.unlink(path)
+        elif wanted or newest is None:
+            with open(path + ".%d" % os.getpid(), "w") as f:
+                f.write("%d" % os.getpid())
+            os.replace(f.name, path)
+            newest = os.getpid()
+    except OSError:
+        return True
+    return newest == os.getpid()
 
 
 def another_acts(turn):

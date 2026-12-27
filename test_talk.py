@@ -95,6 +95,15 @@ class AskTests(Case):
         self.heard({"pick": 0, "card": old})
         self.assertIsNotNone(self.view["card"])
 
+    def test_a_card_that_is_not_seen_does_not_get_the_keyboard(self):
+        self.ask()
+        self.talk.hidden = True  # another AI is at work
+        self.tap(29, 29)
+        self.assertNotIn("keys", self.view)
+        self.talk.hidden = False
+        self.tap(29, 29)
+        self.assertGreater(self.view["keys"], 0)
+
     def test_nothing_that_cannot_be_asked(self):
         for args in ({}, {"question": " "}, {"question": "A?", "choices": "B"},
                      {"question": "A?", "choices": ["B", 3]},
@@ -435,6 +444,24 @@ class SmallThingsTests(unittest.TestCase):
         self.assertTrue(qh_talk.another_acts(turn))
         other.communicate()
         self.assertFalse(qh_talk.another_acts(turn))
+
+    def test_only_the_newest_card_of_several_servers_is_seen(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(folder, "qwen-hands-top")
+        self.assertTrue(qh_talk.on_top(folder, True))
+        other = subprocess.Popen([sys.executable, "-c",
+                                  "import time; time.sleep(60)"])
+        self.addCleanup(other.kill)
+        with open(path, "w") as f:
+            f.write("%d" % other.pid)
+        self.assertFalse(qh_talk.on_top(folder))
+        qh_talk.on_top(folder, False)  # ours goes, theirs stays the newest
+        self.assertTrue(os.path.exists(path))
+        other.kill()
+        other.wait()
+        self.assertTrue(qh_talk.on_top(folder))  # that server has ended
+        qh_talk.on_top(folder, False)
+        self.assertEqual(os.listdir(folder), [])
 
     def test_the_card_of_a_dead_server_makes_room(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())

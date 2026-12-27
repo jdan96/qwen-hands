@@ -419,6 +419,43 @@ def the_hands_do_not_answer_themselves(s):
 the_hands_do_not_answer_themselves.hands = {"env": {"LAB_PATIENCE": "4"}}
 
 
+@case
+def two_ais_at_once(s):
+    """Another server asks as well: only the newer card is seen, the older one
+    comes back after it. While the other one acts, neither is in its way."""
+    ask(s)
+    s.told(8)
+    s.hands.call("hook", event="interrupt")  # its turn is over...
+    s.number = s.hands.start("ask", question="Which one now?", choices=["A"])
+    s.told(8)
+    s.hands.call("hook", event="stop", session="x")  # ...and the mouse free
+    time.sleep(0.6)
+    folder = s.folder + "/other"
+    os.makedirs(folder)
+    other = lab.Hands(folder, env={"LAB_PATIENCE": "4"})
+    try:
+        said, wrong, _ = other.call("click", text="Save")
+        assert not wrong, said
+        same(s.a.holds()["saved"], 1, "saved")
+        number = other.start("ask", question="Mine?", choices=["B", "C"])
+        time.sleep(1.5)
+        lab.shot(s.folder + "/two.png")
+        other.user.click(*row(2))
+        same(other.told(number, 4)[0], "The user chose: “C”.", "answer")
+        same(s.heard("pick"), [], "picked in the older one")
+        other.call("hook", event="stop")
+        time.sleep(1.5)
+        lab.shot(s.folder + "/back.png")
+        s.user.click(*row(1))
+        lab.until(lambda: s.heard("pick"), 2)
+        same(s.heard("pick"), [0], "picked in the older one, then")
+    finally:
+        other.close()
+
+
+two_ais_at_once.hands = {"env": {"LAB_PATIENCE": "3"}}
+
+
 # -- the user tells the AI something ---------------------------------------------
 
 def tell(s, words):

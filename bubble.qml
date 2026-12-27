@@ -84,7 +84,7 @@ QtObject {
     property Timer bye: Timer { interval: 220; onTriggered: Qt.quit() }
 
     property Window top: Window {
-        visible: !app.hide
+        visible: true              // always: with its last window Qt would end
         color: "transparent"
         width: 500 * app.size; height: Math.max(60, sheet.visible ? card.height + 24 : 0) * app.size
         flags: Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
@@ -94,7 +94,7 @@ QtObject {
         LayerShell.Window.margins.top: app.under
         LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
         LayerShell.Window.exclusionZone: -1
-        Banner { id: banner; scale: app.size; transformOrigin: Item.TopLeft; knob: mode === "offer" ? 70 : 0; card: sheet.visible ? card.shown : 0 }
+        Banner { id: banner; visible: !app.hide; scale: app.size; transformOrigin: Item.TopLeft; knob: mode === "offer" ? 70 : 0; card: sheet.visible ? card.shown : 0 }
     }
     property Window knob: Window {   // "Go on", over the right end of the banner
         visible: banner.mode === "offer" && !banner.away && !app.open && !app.hide
