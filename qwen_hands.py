@@ -6432,7 +6432,7 @@ class Popup:
         """The server ends: what is on show stays for its last seconds and
         ends by itself."""
         with self.lock:
-            if self.view.get("alone") and self.proc is not None:
+            if qh_talk.outlives(self):
                 qh_talk.leave_card(self, private_tmp())
             elif not self.leaving or not self.view.get("stay"):
                 self._end()

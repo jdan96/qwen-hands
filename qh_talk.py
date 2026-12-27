@@ -42,6 +42,7 @@ FOR_US_S = 0.12        # a click comes from the mouse and from the bubble
 GONE_S = 0.4           # longest wait for a card to leave the screen
 WAKE_S = 1.5           # so long qh_reply.py looks for the server
 REPLY_S = 6.0          # a short answer stays so long when they can reply
+NOT_READ = "Noted. The AI reads it with your next message in the chat."
 
 
 # --------------------------------------------------------------------------
@@ -210,6 +211,9 @@ class Talk:
         self.count += 1
         self.card = dict(more, id=self.count, kind=kind, text=text)
         self.popup._change(card=self.card)
+        if kind != "tell":
+            threading.Thread(target=self._give_way, args=(self.count,),
+                             daemon=True).start()
 
     def _close(self):
         """The card goes, and the keyboard is the window's again."""
@@ -227,10 +231,15 @@ class Talk:
             time.sleep(0.002)
         self.closing = None
 
-    def _on_again(self):
-        """The AI reads now what the user wrote, and goes on."""
-        self.q._cue.update(over=False, last=time.monotonic())
+    def _on_again(self, read=True):
+        """The AI reads now what the user wrote, and goes on. Not `read`: with
+        its next call, and if its turn is over the user has to say so."""
+        busy = self.q._cue["state"] == "busy"
         self.popup._change(alone=False, hide=False)
+        if not read and not busy:
+            self.popup.show(False, self.stay(0))
+            return
+        self.q._cue.update(over=False, last=time.monotonic())
         self.q.cue(self.ctx, "busy")
         if not self.q._cue["running"]:
             self.popup.set_mode("waiting")
@@ -275,14 +284,13 @@ class Talk:
                 what["text"]
         else:
             return
-        if self.asking is not None:
-            self.got = got
-        else:  # that call had to come back before the answer did
-            self._write("To your question “%s”: %s" % (self.card["text"],
-                                                       got[1]))
+        self.got = got
+        # that call may have had to come back before the answer did
+        read = self.asking is not None or self._write(
+            "To your question “%s”: %s" % (self.card["text"], got[1]))
         self._close()
         self.pauser.go()
-        self._on_again()
+        self._on_again(read)
 
     def _tell(self, what):
         if what.get("text"):
@@ -410,7 +418,8 @@ class Talk:
                             "NO ANSWER YET. The question stays on the screen "
                             "until you act again. The same ask() again goes on"
                             " waiting; or end your turn and say what you are "
-                            "waiting for: the answer comes to you.", "asked")
+                            "waiting for: the answer comes with your next call"
+                            " at the latest.", "asked")
                     if now > tell:
                         tell = now + 10
                         qh_pause.progress(ctx, "waiting for the user's answer",
@@ -444,7 +453,7 @@ class Talk:
                           self.card["kind"] == "ask" and name != "ask"):
             self._close()
         self.hidden = False
-        self.popup._change(alone=False, hide=False)
+        self.popup._change(alone=False, hide=False, reply=False)
         self._shut_way()
 
     @locked
@@ -477,8 +486,6 @@ class Talk:
                 "n": self.count, "text": text, "keep": True})
         else:
             self._show("answer", text, note=self._sum(), reply=False)
-            threading.Thread(target=self._give_way, args=(self.count,),
-                             daemon=True).start()
         self.q._cue["over"] = True
         if self.q._cue["state"] != "busy":
             self.popup.show(False, self.stay(self.q.DONE_POPUP_S))
@@ -495,6 +502,11 @@ class Talk:
         if self.card:
             return None
         words = self.last_words
+        if self.unread:
+            words = NOT_READ
+            self.count += 1
+            self.popup._change(reply=False, say={
+                "n": self.count, "text": words, "keep": True})
         return max(seconds, REPLY_S if self.way else 0, read_s(words)) \
             if words else seconds
 
@@ -631,6 +643,13 @@ def listen(proc, heard, log):
                     heard(json.loads(line[3:]))
                 except Exception as e:
                     log("bubble: %r" % e)
+
+
+def outlives(popup):
+    """Does what stands there stay when the server ends? An answer does; a
+    question would have nobody to hear the reply."""
+    return popup.proc is not None and bool(popup.view.get("alone")) and \
+        (popup.view.get("card") or {}).get("kind") == "answer"
 
 
 def leave_card(popup, folder):

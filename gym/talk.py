@@ -343,6 +343,38 @@ the_turn_ends_before_the_answer.hands = {"env": {"LAB_PATIENCE": "4"}}
 
 
 @case
+def nobody_reads_the_answer(s):
+    """The turn is over and this app has no way into its chat: it says so."""
+    ask(s)
+    s.told(8)
+    s.hands.call("hook", event="stop")  # no session: no way
+    time.sleep(1.0)
+    s.user.click(*row(2))
+    time.sleep(0.6)
+    lab.shot(s.folder + "/noted.png")
+    assert lab.until(lambda: not lab.bubbles(), 8), "it did not leave"
+    said, _, _ = s.hands.call("windows")
+    assert "“The first one”" in said, said
+
+
+nobody_reads_the_answer.hands = {"env": {"LAB_PATIENCE": "4"}}
+
+
+@case
+def the_server_ends_and_the_question_goes(s):
+    ask(s)
+    s.told(8)
+    time.sleep(3.5)  # the task is over for the banner
+    assert lab.bubbles(), "the question has gone too early"
+    s.hands.it.stdin.close()
+    assert lab.until(lambda: not lab.bubbles(), 4), "it did not close"
+
+
+the_server_ends_and_the_question_goes.hands = {
+    "env": {"LAB_PATIENCE": "4", "QWEN_HANDS_CUE_IDLE": "2"}}
+
+
+@case
 def the_turn_ends_while_the_call_waits(s):
     """As Claude Code does after two minutes: its closing words must not
     replace the question."""
