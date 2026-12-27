@@ -56,6 +56,16 @@ def back_key():
             "scroll_lock": "Scroll Lock"}.get(name.lower(), name)
 
 
+def busiest(hands):
+    """Of several AIs in one desktop: the one that acts, else the one that
+    thinks, else the last one that did something."""
+    def rank(guest):
+        mode = (guest.get("banner") or {"mode": None})["mode"]
+        return {None: 0, "done": 1, "idle": 1, "stopped": 1, "waiting": 2}.get(
+            mode, 3), guest.get("news", 0)
+    return max(hands, key=rank, default={})
+
+
 def words(banner=None, theirs=False, ai=True, asks=False):
     """(colour, share done or -1, quiet words, clear words, hint, button).
     `banner` is what the server's popup would show (Popup in qwen_hands.py;

@@ -86,6 +86,35 @@ class WordsTests(unittest.TestCase):
             "total": (3, 75)}}), "3 steps in 1 min 15 s")
 
 
+    def test_two_ais_in_one_desktop(self):
+        """What one of them has done does not hide what the other one does."""
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        keeper = qh_hidden.Keeper(folder, {
+            "outside": {"WAYLAND_DISPLAY": "w"}, "view": True, "name": "x",
+            "size": "9x9"}, None)
+        self.addCleanup(keeper.log.close)
+        keeper.view = view = mock.Mock()
+        keeper.windows = [{"title": "Note", "app": "note", "focused": True}]
+        one, two = (keeper.guests.setdefault(n, {"as": "hands", "data": b""})
+                    for n in "ab")
+
+        def line(**banners):
+            for name, (mode, *step) in banners.items():
+                about = {"one": one, "two": two}[name]
+                keeper.hear(None, about, {"banner": {
+                    "mode": mode, "view": {"steps": [step] if step else [],
+                                           "total": [3, 2.0]}}})
+            keeper.mind_the_window(time.monotonic())
+            return view.line.call_args[0][3]
+        self.assertEqual(line(one=("done",)), "3 steps in 2.0 s")
+        self.assertEqual(line(two=("acting", "click", "Save")), "Save")
+        self.assertEqual(line(one=("waiting",)), "Save")
+        self.assertEqual(line(one=("acting", "click", "Open")), "Open")
+        # they say it again and again: only news counts
+        self.assertEqual(line(two=("acting", "click", "Save")), "Open")
+        self.assertEqual(line(one=("done",)), "Save")
+
+
 # --------------------------------------------------------------------------
 # a row of its own on niri
 # --------------------------------------------------------------------------

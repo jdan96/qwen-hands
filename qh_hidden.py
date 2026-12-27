@@ -578,7 +578,9 @@ class Keeper:
                 self.meet(what)
                 self.answer(guest, {"env": self.env})
             self.closing = None  # somebody works in here again
-        elif "banner" in what:
+        elif "banner" in what:  # twice a second, also when nothing is new
+            if what["banner"] != about.get("banner"):
+                about["news"] = time.monotonic()
             about["banner"] = what["banner"]
         elif "free" in what:
             about["free"] = True
@@ -714,12 +716,10 @@ class Keeper:
             self.shut_window()
         if self.view:
             hands = [g for g in self.guests.values() if g["as"] == "hands"]
-            at_work = max(hands, key=lambda g: bool(g.get("banner")),
-                          default={})
             self.view.name(self.called() + " - qwen-hands")
             self.view.line(*qh_window.words(
-                at_work.get("banner"), self.theirs, bool(hands),
-                self.asks(now)))
+                qh_window.busiest(hands).get("banner"), self.theirs,
+                bool(hands), self.asks(now)))
 
     def shut_window(self):
         view, self.view, self.focused = self.view, None, False
