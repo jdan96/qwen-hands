@@ -44,21 +44,79 @@ class SeatTests(unittest.TestCase):
             self.assertFalse(q.caps_lock_on())
 
 
-@unittest.skipUnless(shutil.which("sway") and shutil.which("dbus-run-session")
+class SettingsTests(unittest.TestCase):
+    def test_the_size_of_a_screen(self):
+        self.assertEqual(qh_hidden.size_of("1920x1080"), (1920, 1080))
+        self.assertEqual(qh_hidden.size_of("2560X1440@120Hz"), (2560, 1440))
+
+    def test_all_is_off_until_it_is_asked_for(self):
+        got = qh_hidden.settings({})
+        self.assertFalse(any(got[k] for k in ("sound", "view", "x11", "film",
+                                              "resize", "name")))
+        self.assertEqual((got["size"], got["workspace"]),
+                         ("1600x1000", "hands"))
+        got = qh_hidden.settings({"QWEN_HANDS_HIDDEN_WORKSPACE": "",
+                                  "QWEN_HANDS_HIDDEN_SOUND": "1"})
+        self.assertEqual((got["sound"], got["workspace"]), (True, ""))
+
+    def test_programs_are_found_as_a_shell_finds_them(self):
+        self.assertEqual(qh_hidden.which("sh"), shutil.which("sh"))
+        for name in ("no-such-program", "/", "./no-such-program"):
+            self.assertIsNone(qh_hidden.which(name))
+
+
+@unittest.skipUnless(shutil.which("sway") and shutil.which("dbus-daemon")
                      and os.access(qh_hidden.SEAT, os.X_OK),
                      "needs sway and hidden/build.sh")
 class DesktopTests(unittest.TestCase):
+    def run_in_there(self, *command, **more):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("QWEN_HANDS_HIDDEN")}
+        # what the user has does not count: no window opens there
+        env.update(NIRI_SOCKET="/users/niri", DISPLAY=":7",
+                   WAYLAND_DISPLAY="users-own",
+                   DBUS_SESSION_BUS_ADDRESS="unix:path=/users/bus")
+        env.pop("PULSE_SERVER", None)
+        return subprocess.run(
+            [sys.executable, qh_hidden.__file__] + list(command),
+            env=dict(env, **more), capture_output=True, text=True, timeout=30)
+
+    def test_a_command_gives_its_answer_and_its_exit_code(self):
+        out = self.run_in_there("--", "sh", "-c", "echo hello; exit 7")
+        self.assertEqual((out.returncode, out.stdout), (7, "hello\n"))
+        out = self.run_in_there("no-such-program")
+        self.assertEqual(out.returncode, 127)
+        self.assertIn("no-such-program", out.stderr)
+
+    def test_sound_is_a_choice(self):
+        show = "echo $PULSE_SERVER $PIPEWIRE_RUNTIME_DIR"
+        self.assertEqual(self.run_in_there("sh", "-c", show).stdout, "\n")
+        home = os.environ.get("XDG_RUNTIME_DIR")
+        if home:
+            out = self.run_in_there("sh", "-c", show,
+                                    QWEN_HANDS_HIDDEN_SOUND="1")
+            self.assertEqual(out.stdout, "unix:%s/pulse/native %s\n" % (
+                home, os.environ.get("PIPEWIRE_RUNTIME_DIR") or home))
+
+    def test_a_desktop_that_does_not_start_says_why(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sway = os.path.join(folder, "sway")
+            with open(sway, "w") as f:
+                f.write("#!/bin/sh\necho no graphics here >&2\nexit 1\n")
+            os.chmod(sway, 0o755)
+            out = self.run_in_there("true", PATH=folder + ":" +
+                                    os.environ["PATH"])
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no graphics here", out.stderr)
+
     def test_nothing_of_the_users_desktop_is_in_there(self):
         show = ("import os; print({k: os.environ.get(k) for k in "
                 "('WAYLAND_DISPLAY', 'NIRI_SOCKET', 'DISPLAY', "
                 "'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')})")
-        env = dict(os.environ, NIRI_SOCKET="/users/niri", DISPLAY=":7",
-                   DBUS_SESSION_BUS_ADDRESS="unix:path=/users/bus")
-        out = subprocess.run(
-            [sys.executable, qh_hidden.__file__, sys.executable, "-c", show],
-            env=env, capture_output=True, text=True, timeout=30)
+        out = self.run_in_there(sys.executable, "-c", show)
         self.assertEqual(out.returncode, 0, out.stderr)
         got = eval(out.stdout.strip().splitlines()[-1])
+        self.assertNotEqual(got["WAYLAND_DISPLAY"], "users-own")
         self.assertIsNone(got["NIRI_SOCKET"])
         self.assertNotEqual(got["DISPLAY"], ":7")
         self.assertNotIn("/users/", got["DBUS_SESSION_BUS_ADDRESS"])

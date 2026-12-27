@@ -466,7 +466,8 @@ class Link:
             end = now + next(s for key, s in PATIENCE_S if key in who)
             mine = ctx.get("current")
             while time.monotonic() < end and not self.free.wait(0.1):
-                if ctx.get("client_gone") or ctx.get("gave_up") == mine:
+                if ctx.get("client_gone") or \
+                        "gave_up" in ctx and ctx["gave_up"] == mine:
                     break
                 if self.another():
                     return False  # nobody waits for this one any more

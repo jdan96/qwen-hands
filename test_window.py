@@ -1,0 +1,630 @@
+"""The window that shows a hidden desktop, and who has the mouse in there. Your
+own desktop is never touched: in InsideTests a hidden desktop plays it, with a
+second mouse and keyboard for its user."""
+
+import json
+import os
+import queue
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import qh_hidden
+import qh_window
+import qwen_hands as q
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+INSIDE = "QWEN_HANDS_TEST_INSIDE"
+ESC, RIGHT_CTRL, KEY_A, KEY_B = 1, 97, 30, 48
+
+
+def until(what, seconds=10):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        got = what()
+        if got:
+            return got
+        time.sleep(0.02)
+    return None
+
+
+def text_of(result):
+    return " ".join(c.get("text", "") for c in result["content"])
+
+
+# --------------------------------------------------------------------------
+# the line
+# --------------------------------------------------------------------------
+
+class WordsTests(unittest.TestCase):
+    def clear(self, **about):
+        return qh_window.words(**about)[3]
+
+    def test_who_is_in_control(self):
+        self.assertEqual(self.clear(theirs=True), "The mouse is yours in here")
+        self.assertEqual(self.clear(ai=False), "No AI is at work in here")
+        self.assertEqual(self.clear(), "Waiting for the AI")
+        self.assertIn("asks something", self.clear(ai=False, asks=True))
+        # what it asks can be answered: then the mouse is theirs
+        self.assertIn("yours", self.clear(theirs=True, asks=True))
+
+    def test_the_way_in_and_the_way_back(self):
+        self.assertEqual(qh_window.words()[4:], ("Esc twice to take over", ""))
+        hint, button = qh_window.words(theirs=True)[4:]
+        self.assertEqual((hint, button), ("right Ctrl, or",
+                                          "Let the AI go on"))
+        self.assertEqual(qh_window.words(theirs=True, ai=False)[5],
+                         "Give it back")
+        with mock.patch.dict(os.environ, QWEN_HANDS_HIDDEN_BACK="F12 Pause"):
+            self.assertEqual(qh_window.back_key(), "F12")
+
+    def test_what_the_hands_are_doing(self):
+        view = {"steps": [["click", "Save"], ["type", "hello"]], "at": 1,
+                "ahead": True, "phase": "seek"}
+        colour, done, verb, what = qh_window.words(
+            {"mode": "busy", "view": view})[:4]
+        self.assertEqual((done, verb, what), (0.5, "Type", "hello"))
+        self.assertEqual(self.clear(banner={"mode": "waiting", "view": view}),
+                         "Thinking")
+        view = dict(view, phase="fail", note="Save is\tnot there\n")
+        colour, _, verb, what = qh_window.words(
+            {"mode": "busy", "view": view})[:4]
+        self.assertEqual((colour, verb, what),
+                         (qh_window.AMBER, "Stuck", "Save is not there"))
+        self.assertEqual(self.clear(banner={"mode": "done", "view": {
+            "total": (3, 75)}}), "3 steps in 1 min 15 s")
+
+
+# --------------------------------------------------------------------------
+# a row of its own on niri
+# --------------------------------------------------------------------------
+
+class FakeNiri:
+    """Rows and windows as niri 26.04 has them: the last row is empty and has
+    no name, and a new window opens on the user's row with the focus."""
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "niri")
+        self.rows = [{"id": 5, "name": "chat"}, {"id": 6, "name": None}]
+        self.windows = [{"id": 1, "pid": 100, "workspace_id": 5}]
+        self.row, self.focus, self.fresh = 5, 1, 7
+        self.listeners, self.did = [], []
+        self.door = socket.socket(socket.AF_UNIX)
+        self.door.bind(self.path)
+        self.door.listen(8)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def names(self):
+        return [r["name"] for r in self.rows]
+
+    def serve(self):
+        while True:
+            try:
+                guest, _ = self.door.accept()
+            except OSError:
+                return
+            what = json.loads(guest.makefile().readline())
+            if what == "EventStream":
+                guest.sendall(b'{"Ok": "Handled"}\n')
+                self.listeners.append(guest)
+                continue
+            guest.sendall(json.dumps({"Ok": self.answer(what)}).encode() +
+                          b"\n")
+            guest.close()
+
+    def _row(self, by):
+        return next(r for r in self.rows if r["id"] == by["Id"])
+
+    def answer(self, what):
+        if what == "Workspaces":
+            return {what: [dict(r, idx=i + 1, output="DP-1",
+                                is_active=r["id"] == self.row,
+                                is_focused=r["id"] == self.row)
+                           for i, r in enumerate(self.rows)]}
+        if what == "Windows":
+            return {what: self.windows}
+        if what == "FocusedWindow":
+            return {what: next((w for w in self.windows
+                                if w["id"] == self.focus), None)}
+        if what == "Outputs":
+            return {what: {"DP-1": {"logical": {"width": 2560}}}}
+        (action, args), = what["Action"].items()
+        self.did.append(action)
+        if action == "SetWorkspaceName":
+            self._row(args["workspace"])["name"] = args["name"]
+            if self.rows[-1]["name"]:
+                self.rows.append({"id": self.fresh, "name": None})
+                self.fresh += 1
+        elif action == "UnsetWorkspaceName":
+            self._row(args["reference"])["name"] = None
+        elif action == "MoveWorkspaceToIndex":
+            row = self._row(args["reference"])
+            self.rows.remove(row)
+            self.rows.insert(args["index"] - 1, row)
+        elif action == "FocusWorkspace":
+            self.row = args["reference"]["Id"]
+        elif action == "MoveWindowToWorkspace":
+            win = next(w for w in self.windows if w["id"] == args["window_id"])
+            win["workspace_id"] = args["reference"]["Id"]
+            if self.focus == win["id"] and not args["focus"]:
+                self.focus = next((w["id"] for w in self.windows
+                                   if w["workspace_id"] == self.row), None)
+        elif action == "FocusWindow":
+            self.focus = args["id"]
+        elif action == "SetWindowWidth":
+            self.width = args["change"]["SetProportion"]
+        return "Handled"
+
+    def opens(self, pid):
+        self.focus = 50 + len(self.windows)
+        win = {"id": self.focus, "pid": pid, "workspace_id": self.row,
+               "is_focused": True, "layout": {"window_size": [1256, 1408]}}
+        self.windows.append(win)
+        guest = self.listeners.pop()
+        guest.sendall(json.dumps({"WindowOpenedOrChanged": {
+            "window": win}}).encode() + b"\n")
+        guest.close()
+
+    def closes(self, pid):
+        self.windows = [w for w in self.windows if w["pid"] != pid]
+
+
+class NiriTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.niri = FakeNiri(self.folder)
+        self.addCleanup(self.niri.door.close)
+
+    def opened(self, pid):
+        place = qh_window.place({"NIRI_SOCKET": self.niri.path,
+                                 "XDG_RUNTIME_DIR": self.folder}, "hands",
+                                (1600, 1000))
+        place.before()
+        self.assertTrue(until(lambda: self.niri.listeners), "no listener")
+        self.niri.opens(pid)
+        place.opened(pid)
+        return place
+
+    def closed(self, place, pid):
+        self.niri.closes(pid)
+        place.after()
+
+    def test_a_row_at_the_top_that_goes_with_its_last_window(self):
+        first = self.opened(200)
+        self.assertEqual(self.niri.names(), ["hands", "chat", None])
+        self.assertEqual(self.niri.windows[1]["workspace_id"], 6)
+        self.assertEqual((self.niri.row, self.niri.focus), (5, 1))
+        # as wide as its picture is at that height
+        self.assertAlmostEqual(self.niri.width,
+                               1 + 100 * (1408 - 34) * 1.6 / 2560)
+        second = self.opened(201)
+        self.assertEqual(self.niri.names(), ["hands", "chat", None])
+        self.closed(first, 200)
+        self.assertEqual(self.niri.names(), ["hands", "chat", None])
+        self.closed(second, 201)
+        self.assertEqual(self.niri.names(), [None, "chat", None])
+
+    def test_the_user_on_an_empty_row_stays_on_one(self):
+        self.niri.windows.clear()
+        self.niri.row, self.niri.focus = 6, None
+        self.opened(200)
+        self.assertEqual(self.niri.names(), ["hands", "chat", None])
+        self.assertEqual(self.niri.row, self.niri.rows[-1]["id"])
+
+    def test_the_user_on_that_row_keeps_the_focus(self):
+        self.opened(200)
+        self.niri.row, self.niri.focus = 6, self.niri.windows[1]["id"]
+        self.opened(201)
+        self.assertEqual(self.niri.focus, self.niri.windows[1]["id"])
+
+    def test_a_row_of_the_users_own_stays(self):
+        self.niri.rows[0]["name"] = "Hands"
+        place = self.opened(200)
+        self.closed(place, 200)
+        self.assertEqual(self.niri.names(), ["Hands", None])
+
+    def test_the_mark_of_a_niri_before_this_one_does_nothing(self):
+        with open(os.path.join(self.folder, "qwen-hands-workspace"),
+                  "w") as f:
+            f.write("5")
+        self.niri.rows.insert(0, {"id": 9, "name": "hands"})
+        place = self.opened(200)
+        self.closed(place, 200)
+        self.assertEqual(self.niri.names(), ["hands", "chat", None])
+
+    def test_other_desktops_put_it_where_they_like(self):
+        for outside, name in (({}, "hands"),
+                              ({"NIRI_SOCKET": self.niri.path}, "")):
+            place = qh_window.place(outside, name, None)
+            self.assertIs(type(place), qh_window.Place)
+            place.before(), place.opened(1), place.after()
+
+
+# --------------------------------------------------------------------------
+# the server inside, and its line to the keeper
+# --------------------------------------------------------------------------
+
+class LinkTests(unittest.TestCase):
+    """The keeper is a pretend one, and so are the hands."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+        door = socket.socket(socket.AF_UNIX)
+        door.bind(os.path.join(self.folder, "desk"))
+        door.listen(1)
+        self.ctx = q.make_context(os.path.join(self.folder, "hands.log"))
+        self.ctx["queue"] = queue.Queue()
+        self.addCleanup(q._cue.update, dict(q._cue, over=False))
+
+        def answer():
+            self.keeper, _ = door.accept()
+            self.heard = self.keeper.makefile()
+            self.said = [json.loads(self.heard.readline())]
+            self.tell(mouse="ai", x=":77")
+        meeting = threading.Thread(target=answer)
+        meeting.start()
+        with mock.patch.dict(os.environ):
+            self.link = self.ctx["_link"] = qh_window.Link(
+                q, self.ctx, os.path.join(self.folder, "desk"))
+            meeting.join()
+            self.display = os.environ["DISPLAY"]
+        door.close()
+        self.addCleanup(self.keeper.close)
+        self.addCleanup(self.link.sock.close)
+
+    def tell(self, **what):
+        self.keeper.sendall(json.dumps(what).encode() + b"\n")
+
+    def hears(self):
+        return json.loads(self.heard.readline())
+
+    def call(self, name, **args):
+        return qh_window.answer(self.ctx, name, args)
+
+    def take(self):
+        self.tell(mouse="user")
+        self.assertEqual(self.hears(), {"free": True})
+
+    def give(self, seconds=3):
+        self.tell(mouse="ai", after=seconds)
+        self.assertTrue(self.link.free.wait(5))
+
+    def test_it_reports_and_learns_the_x_display(self):
+        self.assertEqual(self.said[0]["as"], "hands")
+        self.assertEqual(self.display, ":77")
+        self.assertIsNone(self.call("click", x=1, y=1))
+
+    def test_nothing_is_done_while_the_user_has_the_mouse(self):
+        self.take()
+        self.assertTrue(self.ctx["stopped"])
+        result = self.call("click", x=1, y=1)
+        self.assertTrue(result["isError"])
+        self.assertTrue(text_of(result).startswith(q.STOP_MESSAGE))
+        self.assertIsNone(self.call("windows"))
+
+    def test_a_look_waits_for_the_mouse_and_shows_the_change(self):
+        self.take()
+        timer = threading.Timer(0.3, self.give, [75])
+        timer.start()
+        start = time.monotonic()
+        result = self.call("look")
+        self.assertGreater(time.monotonic() - start, 0.25)
+        self.assertIn("for 1 min 15 s and has given them back",
+                      text_of(result))
+        self.assertIn("image", [c["type"] for c in result["content"]])
+        self.assertFalse(self.ctx["stopped"])
+        self.assertIsNone(self.call("look"))  # said once
+
+    def test_the_first_action_afterwards_is_not_done(self):
+        self.take()
+        self.give()
+        result = self.call("click", x=1, y=1)
+        self.assertIn("nothing was done", text_of(result))
+        self.assertIsNone(self.call("click", x=1, y=1))
+
+    def test_a_look_in_vain_ends_the_turn_at_last(self):
+        self.take()
+        with mock.patch.object(qh_window, "PATIENCE_S", (("", 0.05),)):
+            told = [text_of(self.call("look")) for _ in range(3)]
+        self.assertEqual([qh_window.AGAIN in t for t in told],
+                         [True, True, False])
+        self.assertIn("End your turn now", told[2])
+
+    def test_a_look_makes_room_for_the_next_call(self):
+        self.take()
+        self.ctx["queue"].put(("msg", {"method": "ping"}))
+        threading.Timer(0.4, self.ctx["queue"].put, [
+            ("msg", {"method": "tools/call"})]).start()
+        start = time.monotonic()
+        self.assertIn(qh_window.AGAIN, text_of(self.call("look")))
+        self.assertGreater(time.monotonic() - start, 0.35)
+
+    def test_a_new_turn_asks_whether_it_may_go_on(self):
+        self.take()
+        q._cue["over"] = True  # the AI's app: its turn is over
+        thread = threading.Timer(0.1, self.give)
+        thread.start()
+        result = self.call("click", x=1, y=1)
+        self.assertEqual(self.hears(), {"may": "go on"})
+        self.assertIn("nothing was done", text_of(result))
+
+    def test_a_desktop_that_has_ended_says_so(self):
+        self.keeper.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(until(lambda: self.link.ended))
+        for name in ("look", "click", "windows"):
+            self.assertIn("has ended", text_of(self.call(name)))
+
+    def test_every_ai_app_gets_its_patience(self):
+        for name in ("claude-code", "codex", "", "qwen-code", "??"):
+            next(s for key, s in qh_window.PATIENCE_S if key in name)
+        self.assertEqual(qh_window.client_name(
+            {"clientInfo": {"name": "Claude-Code"}}), "claude-code")
+        for odd in (None, {}, {"clientInfo": "x"}, {"clientInfo": {}}):
+            self.assertEqual(qh_window.client_name(odd), "")
+
+
+# --------------------------------------------------------------------------
+# all of it, in a desktop that plays the user's
+# --------------------------------------------------------------------------
+
+NOTE = """
+import sys
+from PySide6 import QtCore, QtWidgets
+log = open(sys.argv[1], "a", buffering=1)
+class Note(QtWidgets.QPlainTextEdit):
+    def closeEvent(self, event):
+        print("asked", file=log)
+        if self.toPlainText():
+            box = QtWidgets.QMessageBox(self)
+            box.setText("Save it?")
+            box.addButton("Save", QtWidgets.QMessageBox.AcceptRole)
+            box.exec()
+            print("saved", file=log)
+app = QtWidgets.QApplication(sys.argv[:1])
+note = Note()
+note.setWindowTitle("Note")
+note.textChanged.connect(lambda: print("text " + note.toPlainText(), file=log))
+note.show()
+app.exec()
+print("ended", file=log)
+"""
+
+
+def can():
+    if not (shutil.which("sway") and shutil.which("dbus-daemon") and
+            os.access(qh_hidden.SEAT, os.X_OK) and
+            os.access(qh_window.WINDOW, os.X_OK)):
+        return False
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@unittest.skipUnless(can(), "needs sway, PySide6 and hidden/build.sh")
+class DesktopTests(unittest.TestCase):
+    def test_in_a_desktop_that_plays_the_users(self):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("QWEN_HANDS")}
+        p = subprocess.run(
+            [sys.executable, qh_hidden.__file__, sys.executable, "-m",
+             "unittest", "test_window.InsideTests"], cwd=HERE,
+            env=dict(env, **{INSIDE: "1"}), capture_output=True, text=True,
+            timeout=150)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+@unittest.skipUnless(os.environ.get(INSIDE), "runs in DesktopTests")
+class InsideTests(unittest.TestCase):
+    def setUp(self):
+        self.assertIn(qh_hidden.PREFIX, os.environ["XDG_RUNTIME_DIR"])
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.log = os.path.join(self.folder, "log")
+        self.note = os.path.join(self.folder, "note.py")
+        with open(self.note, "w") as f:
+            f.write(NOTE)
+        open(self.log, "w").close()
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in (INSIDE, "QWEN_HANDS_DESK", "QWEN_HANDS_SEAT",
+                                 "QWEN_HANDS_NO_CUE")}
+        self.user = qh_hidden.Seat((1600, 1000))
+        self.addCleanup(self.user.close)
+
+    # -- the user ------------------------------------------------------------
+
+    def press(self, *keys):
+        for key in keys:
+            for value in (1, 0):
+                self.user.write(1, key, value)
+                self.user.syn()
+
+    def point(self, x, y, click=False):
+        self.user.write(3, 0, x)
+        self.user.write(3, 1, y)
+        self.user.syn()
+        for value in (1, 0) if click else ():
+            self.user.write(1, 0x110, value)
+            self.user.syn()
+
+    def said(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def windows(self):
+        out = []
+
+        def walk(node, row=None):
+            row = node["name"] if node.get("type") == "workspace" else row
+            if node.get("app_id") == qh_window.APP_ID:
+                out.append((node["name"], row, node["focused"]))
+            for n in node["nodes"] + node["floating_nodes"]:
+                walk(n, row)
+        with qh_window.Ipc(os.environ["SWAYSOCK"]) as sway:
+            walk(sway.ask(sway.TREE))
+        return out
+
+    def do(self, command):
+        with qh_window.Ipc(os.environ["SWAYSOCK"]) as sway:
+            sway.do(command)
+
+    def to_the_window(self):
+        self.do('workspace "hands"')
+        self.do('[app_id="qwen-hands"] focus')
+
+    def cli(self, *args):
+        p = subprocess.run([sys.executable, qh_hidden.__file__] + list(args),
+                           env=self.env, capture_output=True, text=True,
+                           timeout=30)
+        return p.returncode, p.stdout + p.stderr
+
+    # -- the AI --------------------------------------------------------------
+
+    def serve(self, **more):
+        self.server = subprocess.Popen(
+            [sys.executable, qh_hidden.__file__], env=dict(self.env, **more),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(self.server.stdout.close)
+        self.addCleanup(self.server.wait, 10)
+        self.addCleanup(self.server.stdin.close)
+        self.n = 0
+        return self.ask("initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "claude", "version": "1"}})
+
+    def begin(self, method, params):
+        self.n += 1
+        self.server.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": self.n, "method": method,
+            "params": params}) + "\n")
+        self.server.stdin.flush()
+
+    def answer(self):
+        return json.loads(self.server.stdout.readline())["result"]
+
+    def ask(self, method, params):
+        self.begin(method, params)
+        return self.answer()
+
+    def call(self, name, **args):
+        return text_of(self.ask("tools/call", {"name": name,
+                                               "arguments": args}))
+
+    # -- the tests -----------------------------------------------------------
+
+    def test_watch_take_over_and_give_back(self):
+        hello = self.serve(QWEN_HANDS_HIDDEN_VIEW="1")["instructions"]
+        for word in ("real mouse", "dark strip", "moving the mouse"):
+            self.assertNotIn(word, hello)
+        self.assertIn("in a hidden desktop", hello)
+        self.do("workspace 1")
+        self.call("open_app", command="%s %s %s" % (sys.executable, self.note,
+                                                    self.log))
+        self.assertTrue(until(self.windows))
+        self.assertEqual(self.windows(), [("Note - qwen-hands", "hands",
+                                           False)])
+        self.call("click", points=[[640, 400]])
+        self.call("type_text", text="ab")
+        self.assertTrue(until(lambda: "text ab" in self.said()))
+        # they only watch: neither their mouse nor a key gets in there
+        self.to_the_window()
+        self.point(300, 300, click=True)
+        self.press(KEY_A, KEY_B, ESC)
+        self.call("type_text", text="c")
+        self.assertTrue(until(lambda: self.said()[-1] == "text abc"))
+        # Esc twice in the middle of a plan
+        self.begin("tools/call", {"name": "run_actions", "arguments": {
+            "actions": [{"tool": "wait", "args": {"ms": 400}}] * 30}})
+        time.sleep(0.6)
+        self.press(ESC, ESC)
+        start = time.monotonic()
+        self.assertIn("The user took over: they pressed Esc twice",
+                      text_of(self.answer()))
+        self.assertLess(time.monotonic() - start, 1)
+        time.sleep(0.3)  # nobody is faster
+        self.press(KEY_A)
+        self.assertTrue(until(lambda: self.said()[-1] == "text abca"))
+        self.assertIn("The user took over", self.call("type_text", text="NO"))
+        self.begin("tools/call", {"name": "look", "arguments": {}})
+        time.sleep(0.3)
+        self.press(KEY_B, RIGHT_CTRL)
+        self.assertIn("has given them back", text_of(self.answer()))
+        self.press(KEY_A)  # theirs no more
+        self.call("type_text", text="d")
+        self.assertTrue(until(lambda: self.said()[-1] == "text abcabd"))
+        # closing the window does not stop the AI, and `show` brings it back
+        self.do('[app_id="qwen-hands"] kill')
+        self.assertTrue(until(lambda: not self.windows()))
+        self.call("type_text", text="e")
+        self.assertTrue(until(lambda: self.said()[-1] == "text abcabde"))
+        self.assertEqual(self.cli("show")[0], 0)
+        self.assertTrue(until(self.windows))
+        # the end of the server: the note asks, and the user answers
+        self.server.stdin.close()
+        self.assertTrue(until(lambda: "asked" in self.said()))
+        self.assertTrue(until(self.windows))
+        self.to_the_window()
+        self.press(ESC, ESC)
+        time.sleep(0.3)
+        self.press(28)
+        self.assertTrue(until(lambda: self.said()[-2:] == ["saved", "ended"]))
+        self.assertTrue(until(lambda: not self.windows()))
+
+    def test_open_list_and_close(self):
+        code, told = self.cli("open", "--name", "notes", "--size", "800x600",
+                              sys.executable, self.note, self.log)
+        self.assertEqual(code, 0, told)
+        self.assertTrue(until(self.windows))
+        code, told = self.cli("list")
+        self.assertEqual(told.split()[:4], ["notes", "800x600", "no", "AI"])
+        # an AI finds it by its name, and leaves it as it is
+        self.serve(QWEN_HANDS_HIDDEN_NAME="Notes")
+        self.call("click", points=[[400, 300]])
+        self.call("type_text", text="x")
+        self.assertTrue(until(lambda: "text x" in self.said()))
+        self.server.stdin.close()
+        self.server.wait(10)
+        code, told = self.cli("close", "notes")
+        self.assertEqual(code, 1, told)
+        self.assertIn("It is still open", told)
+        self.assertIn("asked", self.said())
+        self.assertNotIn("saved", self.said())
+        self.assertEqual(self.cli("close", "--now", "notes")[0], 0)
+        self.assertIn("no hidden desktop", self.cli("list")[1])
+        self.assertEqual(self.windows(), [])
+
+    def test_nothing_outlives_the_keeper(self):
+        self.serve()
+        self.call("open_app", command="%s %s %s" % (sys.executable, self.note,
+                                                    self.log))
+        inside, = [d for d in os.listdir(os.environ["XDG_RUNTIME_DIR"])
+                   if d.startswith(qh_hidden.PREFIX)]
+        inside = os.path.join(os.environ["XDG_RUNTIME_DIR"], inside)
+
+        def theirs():
+            found = subprocess.run(["pgrep", "-f", inside], text=True,
+                                   capture_output=True).stdout.split()
+            return [int(pid) for pid in found]
+        self.assertTrue(theirs())
+        them = qh_hidden.processes()
+        shell = next(p for p in theirs() if them[p][0] not in theirs())
+        os.kill(them[shell][0], signal.SIGKILL)
+        self.assertTrue(until(lambda: not theirs()))
+        self.assertIn("has ended", self.call("look"))
+        self.cli("list")
+        self.assertFalse(os.path.exists(inside))
+
+
+if __name__ == "__main__":
+    unittest.main()
