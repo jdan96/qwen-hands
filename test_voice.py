@@ -494,7 +494,7 @@ class WatcherTests(unittest.TestCase):
         latch.return_value.on_key.assert_called_once_with("other")  # the A
         latch.return_value.on_move.assert_called_once_with(40)
 
-    def watch(self, voice, name, *devices, rounds=3):
+    def watch(self, voice, name, *devices, rounds=3, reads=1):
         """watch() on pretend devices: (name, keys it has, keys that are down
         already, what it says). Returns those it has read."""
         class End(BaseException):
@@ -521,7 +521,7 @@ class WatcherTests(unittest.TestCase):
 
             def read(self):
                 self.reads += 1
-                if self.reads > 1:
+                if self.reads > reads:
                     raise OSError("unplugged")
                 return [SimpleNamespace(type=ec.EV_SYN, code=0, value=0)] + [
                     SimpleNamespace(type=ec.EV_KEY, code=c, value=v)
@@ -567,6 +567,10 @@ class WatcherTests(unittest.TestCase):
                 ec, name)], [], [(key, 1), (key, 0)]))
             self.assertEqual(voice.call_off.mock_calls, calls, name)
 
+    def test_a_key_that_does_not_exist(self):
+        with self.assertRaises(AttributeError):
+            qh_voice.watch(mock.Mock(), "F13")
+
     def test_the_key_that_started_it_all(self):
         """Is it still down when somebody looks for the first time?"""
         for down in [ec.KEY_F13], []:
@@ -574,6 +578,22 @@ class WatcherTests(unittest.TestCase):
             self.watch(voice, "KEY_F13", ("keyboard", [ec.KEY_F13], down, []),
                        rounds=1)
             self.assertEqual(voice.tapped.called, not down)
+
+    def test_nothing_to_read_is_no_reason_to_give_it_up(self):
+        voice, says = mock.Mock(down=True), []
+
+        class Keyboard(list):  # its events: at first there are none
+            def __iter__(self):
+                says.append(1)
+                if len(says) == 1:
+                    raise BlockingIOError
+                if len(says) == 2:
+                    return iter([(ec.KEY_F13, 0)])
+                raise OSError
+        self.watch(voice, "KEY_F13", ("keyboard", [ec.KEY_F13], [ec.KEY_F13],
+                                      Keyboard()), rounds=6, reads=9)
+        self.assertEqual(voice.key.mock_calls[0], mock.call(False))
+        self.assertEqual(len(says), 3)
 
     def test_a_keyboard_that_is_gone_holds_no_key(self):
         voice = mock.Mock(down=True)
@@ -839,6 +859,37 @@ class AloneTests(unittest.TestCase):
         session.chat.process = None  # closed, as after a while
         session._on_chat("ended", 0, 0)
         self.assertEqual(len(shown), 1)
+
+    def test_a_key_that_cannot_be_watched(self):
+        """Nobody would see it go up: the microphone must not stay on."""
+        with tempfile.TemporaryDirectory() as d:
+            put(d, "claude", "import sys; sys.stdin.read()")
+            ears = put(d, "ears", """import sys
+def note(word): open(sys.argv[0] + "." + word, "w").close()
+note("on")
+sys.stdin.readline() or note("off")""")
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], HOME=d,
+                       XDG_RUNTIME_DIR=d, QWEN_HANDS_FAKE=os.path.join(
+                           d, "log"), QWEN_HANDS_EARS_PYTHON=ears,
+                       QWEN_HANDS_EARS_MODEL=ears)
+            r = subprocess.run([sys.executable, "-c", """
+import os, sys, time, qh_speak, qh_voice
+def watch(voice, name):
+    while not os.path.exists(%r):
+        time.sleep(0.01)
+    raise OSError("no such key")
+qh_voice.watch = watch
+sys.exit(qh_speak.main(["--key", "KEY_F13"]))""" % (ears + ".on")], cwd=HERE,
+                               env=env, capture_output=True, text=True,
+                               timeout=20)
+            self.assertIn("cannot watch KEY_F13: no such key", r.stderr)
+            end = time.monotonic() + 5
+            while time.monotonic() < end and not os.path.exists(
+                    ears + ".off"):
+                time.sleep(0.01)
+            self.assertTrue(os.path.exists(ears + ".off"))
+            self.assertEqual([f for f in os.listdir(d) if "voice" in f and
+                              not f.endswith(".lock")], [])
 
     def test_while_it_ends_the_key_is_for_the_next(self):
         session = self.session()

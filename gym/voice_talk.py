@@ -1,6 +1,6 @@
-"""The real thing, as far as a machine can try it: qh_speak.py as the talk key
-starts it, with the real listener, Claude and windows, on the hidden desktop.
-Sound files take the place of the microphone; the keyboard is not touched.
+"""The real thing, as far as a machine can try it: `qh_speak.py --hidden` as
+the talk key starts it, with the real listener, Claude and windows. Sound files
+take the place of the microphone; the keyboard is not touched.
 
     python3 gym/voice_talk.py OUT MODELS CLIPS [-n rounds]
 
@@ -21,6 +21,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path[:0] = [HERE, REPO]
+import qh_hidden  # noqa: E402
 import voice_ways  # noqa: E402
 
 SAY = [("first", "quiet/en11-ryan.wav", "Portuguese"),
@@ -31,19 +32,23 @@ SAY = [("first", "quiet/en11-ryan.wav", "Portuguese"),
        ("taken back", "more/no-ryan.wav", "English")]
 
 
-def inside(folder, clips):
-    """On the hidden desktop, in place of `python3 qh_speak.py --key ...`."""
-    if "qh-hidden" not in os.environ["XDG_RUNTIME_DIR"]:
-        sys.exit("only on the hidden desktop")
+def launch(folder, clips):
+    """In place of `python3 qh_speak.py --key ... --hidden`."""
+    if not {"WAYLAND_DISPLAY", "DISPLAY"}.isdisjoint(os.environ):
+        sys.exit("not where the user could see it")
     import qh_speak
     import qh_voice
-    log, notes = os.path.join(folder, "log"), []
-    program = subprocess.Popen([sys.executable, os.path.join(
-        HERE, "office.py"), "settings", log])
-    while not voice_ways.state(log):
-        time.sleep(0.02)
+    log, notes, program = os.path.join(folder, "log"), [], []
     qh_voice.watch = lambda *a: None  # never the real keyboard
     finals, sessions, marks = [], [], {}
+    move_in = qh_speak.move_in
+
+    def moved_in():
+        desktop = move_in()
+        program.append(subprocess.Popen([sys.executable, os.path.join(
+            HERE, "office.py"), "settings", log]))
+        return desktop
+    qh_speak.move_in = moved_in
 
     def clip(name):
         return os.path.join(clips, name)
@@ -81,10 +86,10 @@ def inside(folder, clips):
     qh_speak.Voice, qh_speak.Session = Voice, Session
 
     def talk():
+        while not voice_ways.state(log):
+            time.sleep(0.01)
         rows, before = [], voice_ways.state(log)
         want = before
-        while not sessions:
-            time.sleep(0.01)
         voice, chat = sessions[0].voice, sessions[0].chat
         for n, (name, file, language) in enumerate(SAY):
             if n:
@@ -119,12 +124,12 @@ def inside(folder, clips):
             json.dump(rows, out)
         with open(os.path.join(folder, "notes.jsonl"), "w") as out:
             out.writelines(json.dumps(x, default=str) + "\n" for x in notes)
-        program.terminate()
-        program.wait()
+        program[0].terminate()
+        program[0].wait()
         sessions[0].stay = 0  # it ends as after a while without a sentence
     threading.Thread(target=talk, daemon=True).start()
     pressed = time.monotonic()
-    return qh_speak.main(["--key", "KEY_F20"])
+    return qh_speak.main(["--key", "KEY_F20", "--hidden"])
 
 
 def main():
@@ -140,11 +145,12 @@ def main():
         os.makedirs(folder)
         with open(os.path.join(folder, "errors"), "w") as err:
             r = subprocess.run(
-                [sys.executable, os.path.join(REPO, "qh_hidden.py"),
-                 sys.executable, "-c", "import sys; sys.path[:0] = %r; "
-                 "import voice_talk; sys.exit(voice_talk.inside(%r, %r))" % (
+                [sys.executable, "-c", "import sys; sys.path[:0] = %r; "
+                 "import voice_talk; sys.exit(voice_talk.launch(%r, %r))" % (
                      [HERE, REPO], folder, os.path.abspath(a.clips))],
-                env=dict(os.environ, **voice_ways.calm_ears(folder, a.models)),
+                env=dict({k: v for k, v in os.environ.items()
+                          if k not in qh_hidden.OUTSIDE},
+                         **voice_ways.calm_ears(folder, a.models)),
                 stderr=err)
         try:
             with open(os.path.join(folder, "rows.json")) as f:

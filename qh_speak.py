@@ -141,6 +141,15 @@ class Session:
             self.voice.tell("listening")
         self.hands.arrive(Hands(server, ctx, jobs))
 
+    def watch(self):
+        """The key, for as long as this runs. When that is not possible all of
+        it ends: nobody would see the key go up and close the microphone."""
+        try:
+            qh_voice.watch(self.voice, self.key)
+        except Exception as e:
+            self.voice.show("off", "cannot watch %s: %s" % (self.key, e))
+            self.close()
+
     def send(self, text):
         if not self.chat.alive():
             self.chat.start()
@@ -267,7 +276,8 @@ def setup():
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--key", help="the key that started this, e.g. KEY_F13")
+    p.add_argument("--key", help="the key that started this, as evdev calls "
+                   "it: KEY_F13, or BTN_SIDE of a mouse")
     p.add_argument("--hidden", action="store_true",
                    help="work on a hidden desktop, not on this one")
     p.add_argument("--setup", action="store_true")
@@ -280,8 +290,7 @@ def main(argv=None):
         return None
     session = Session(a.key)
     session.voice.begin()  # the key is down now: listen first
-    threading.Thread(target=qh_voice.watch, args=(session.voice, a.key),
-                     daemon=True).start()
+    threading.Thread(target=session.watch, daemon=True).start()
     try:
         session.chat.start()
     except OSError:

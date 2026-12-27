@@ -599,7 +599,8 @@ SHORTCUTS = ("CTRL", "ALT", "SHIFT", "META")
 def watch(voice, name, again_s=2.0):
     """Reads the talk key, from the moment on when it was pressed, and what
     calls a sentence off. The server's own watcher, which looks for the user's
-    stop, starts later, and not at all for the hidden desktop."""
+    stop, starts later, and not at all for the hidden desktop. A key may also
+    be a button of the mouse (BTN_SIDE)."""
     import evdev
     ec, seen, first = evdev.ecodes, set(), True
     code, keys = getattr(ec, name), selectors.DefaultSelector()
@@ -636,6 +637,8 @@ def watch(voice, name, again_s=2.0):
                 for e in key.fileobj.read():
                     if e.type == ec.EV_KEY:
                         on_key(e.code, e.value)
+            except BlockingIOError:
+                pass  # nothing there after all
             except OSError:  # unplugged: the key cannot come up any more
                 keys.unregister(key.fileobj)
                 key.fileobj.close()
