@@ -4965,12 +4965,13 @@ ABOUT_US = r"(?i)qwen.?hands"
 
 
 def tool_hook(args, ctx):
-    """Not for the model: Claude Code calls it itself (see "Two settings" in
-    the README), and gets the JSON object of its hooks.
+    """Not for the model: Claude Code calls it itself (see "Settings for
+    Claude Code" in the README), and gets the JSON object of its hooks.
     event "request": the words of the window in front go along with the user's
     request, so that no first look is needed. Only when the request is about
     qwen-hands, or the hands acted a moment ago.
-    event "after": ends the turn when finish= of the last call was proven."""
+    event "after": ends the turn when finish= of the last call was proven.
+    "stop" and "interrupt": qh_talk.arrived, because a call may still run."""
     import re
     answer = {}
     if args.get("event") == "after":
@@ -7393,8 +7394,8 @@ def main(argv=None):
         sys.exit(0)
     for name in ("SIGTERM", "SIGHUP"):
         signal.signal(getattr(signal, name), end)
-    # The AI app's word that the task is over (see "Done" in the README): the
-    # banner says so now, not after CUE_IDLE_S without a step.
+    # The AI app's word that the task is over, from a hook that cannot call a
+    # tool: the banner says so now, not after CUE_IDLE_S without a step.
     signal.signal(signal.SIGUSR1, lambda *_: _cue.update(over=True))
     if not fake_path:
         # Real mode only: watch real mice/keyboards for a user takeover.
