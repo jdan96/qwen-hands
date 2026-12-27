@@ -63,7 +63,8 @@ LANGUAGE = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 def pages():
     """Every page of the test: {kind, title, text, ...}."""
     lines = {k: (lang, text, must) for k, lang, text, must, _ in LINES}
-    out = [{"kind": "say", "part": "warm-up", "lang": "en", "must": "",
+    out = [{"kind": "say", "part": "warm-up", "lang": "en", "id": "count",
+            "must": "",
             "title": "Is the microphone all right?", "text":
             "One, two, three, four, five."}]
     for part, keys in (("quiet", QUIET), ("with sound", NOISY)):
@@ -87,9 +88,9 @@ def pages():
                 "Now you point with the mouse while you speak. Move as you "
                 "naturally would: no need to be slow or exact."})
     out += [{"kind": "point", "part": "pointing", "lang": lang, "text": text,
-             "must": "", "from": a, "to": b, "title":
+             "id": "this%d" % k, "must": "", "from": a, "to": b, "title":
              "Point from %s to %s while you say it" % (a, b)}
-            for text, lang, a, b in POINT]
+            for k, (text, lang, a, b) in enumerate(POINT)]
     return out
 
 
@@ -111,8 +112,9 @@ class Window(W.QWidget):
         for label, size, color in ((self.title, 17, "#9aa0a6"),
                                    (self.text, 34, "#ffffff"),
                                    (self.heard, 24, "#8ab4f8"),
-                                   (self.hint, 17, "#9aa0a6")):
-            label.setStyleSheet("font-size: %dpt; color: %s" % (size, color))
+                                   (self.hint, 19, "#c4c7cc")):
+            label.setStyleSheet("font-size: %dpt; color: %s; background: "
+                                "transparent" % (size, color))
             label.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
         self.next, self.leave = W.QPushButton("Go on"), W.QPushButton(
             "Stop the test here")
@@ -137,7 +139,7 @@ class Window(W.QWidget):
         self.looked.connect(self.on_look)
         self.pages, self.at, self.rows = pages(), -1, []
         self.ears, self.trail, self.looks = None, [], []
-        self.waits, self.done = False, False
+        self.waits, self.done, self.problem = False, False, None
         self.folder = tempfile.mkdtemp(
             prefix="qh-voice-me-", dir=os.environ.get("XDG_RUNTIME_DIR"))
         self.page = {"kind": "tell"}
@@ -238,7 +240,7 @@ class Window(W.QWidget):
             p, heard=text, words=final["words"], file="%03d.wav" % self.at,
             sound_s=final["began"] - self.pressed,
             held_s=self.released - self.pressed,
-            text_s=final["at"] - self.released,
+            text_s=max(0.0, final["at"] - self.released),
             first_s=first and first - self.pressed)
         if p["kind"] != "free":
             row["wrong"], row["of"] = errors(
@@ -355,12 +357,13 @@ class Window(W.QWidget):
         with open(os.path.join(self.folder, "clips.json"), "w") as f:
             json.dump(clips, f, ensure_ascii=False)
         if clips and not os.environ.get("VOICE_ME_FAST"):
-            subprocess.run(
+            r = subprocess.run(
                 [os.environ["QWEN_HANDS_EARS_PYTHON"], os.path.join(
                     HERE, "voice_engines.py"), "right", os.path.join(
                         REPO, "voice-models"), self.folder, "unified",
                  "cohere", "--out", os.path.join(self.folder, "both.jsonl")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            self.problem = r.returncode and r.stderr.strip()[-300:]
         QtCore.QMetaObject.invokeMethod(self, "ask_to_keep",
                                         QtCore.Qt.QueuedConnection)
 
@@ -371,6 +374,8 @@ class Window(W.QWidget):
         os.makedirs(out, exist_ok=True)
         text = summary(self.rows, self.looks, os.path.join(
             self.folder, "both.jsonl"))
+        if self.problem:
+            text += "\nThe engines were not compared: %s\n" % self.problem
         with open(os.path.join(out, "summary.txt"), "w",
                   encoding="utf-8") as f:
             f.write(text)

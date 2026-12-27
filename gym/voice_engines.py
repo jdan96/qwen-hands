@@ -213,6 +213,7 @@ class Vosk:
 ENGINES = {
     "unified": Unified, "unified-stream": UnifiedStream,
     "unified-stream-short": UnifiedStreamShort, "nemotron": Nemotron,
+    "cohere": Cohere, "whisper": Whisper,
     "tiny": Tiny, "vosk": Vosk, "unified-gpu": UnifiedGPU,
     "cohere-gpu": CohereGPU, "whisper-gpu": WhisperGPU,
     "nemotron-gpu": NemotronGPU}
