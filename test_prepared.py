@@ -40,6 +40,12 @@ class PreparedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at"):
             p.checked(dict(ADD, inputs=["who"]))
 
+    def test_no_fixed_places(self):
+        for args in ({"points": [[4, 5]]}, {"x": 4, "y": 5, "amount": 1}):
+            with self.assertRaisesRegex(ValueError, "words"):
+                p.checked(dict(ADD, actions=ADD["actions"] + [
+                    {"tool": "click", "args": args}]))
+
     def test_saved_and_loaded(self):
         path = os.path.join(tempfile.mkdtemp(), "x", "f.json")
         p.save(path, self.f)

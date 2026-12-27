@@ -5,7 +5,8 @@ their own, while the user goes on with their mouse and keyboard.
 `python3 qh_hidden.py` is an MCP server like qwen_hands.py. It starts a sway
 without a screen, a message bus of its own and a mouse and keyboard that exist
 only in there (hidden/qh-seat), then runs qwen_hands.py inside. All of it ends
-with the server. QWEN_HANDS_HIDDEN_SIZE=1600x1000 sets the size of the screen.
+with the server. QWEN_HANDS_HIDDEN_SIZE=1600x1000 sets the size of the screen,
+QWEN_HANDS_HIDDEN_VIEW=1 opens a small window that shows what happens there.
 """
 
 import os
@@ -102,6 +103,9 @@ def inside(argv):
             if os.access(registry, os.X_OK):
                 start(registry)
                 break
+        if env.get("QWEN_HANDS_HIDDEN_VIEW") == "1":
+            start(sys.executable, os.path.join(HERE, "qh_view.py"),
+                  "--camera", os.path.join(folder, "view.jpg"))
         return subprocess.call(argv)
     finally:
         for p in reversed(started):
@@ -134,6 +138,12 @@ def main(argv):
             QWEN_HANDS_SEAT="1", QWEN_HANDS_NO_CUE="1",
             QT_QPA_PLATFORM="wayland", GDK_BACKEND="wayland",
             QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", GTK_A11Y="atspi")
+        if env.get("QWEN_HANDS_HIDDEN_VIEW") == "1":
+            # on the user's own screen; it goes when the picture is gone
+            subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "qh_view.py"),
+                 os.path.join(folder, "view.jpg")], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return subprocess.call(
             ["dbus-run-session", "--", sys.executable,
              os.path.abspath(__file__), "--inside"] + (

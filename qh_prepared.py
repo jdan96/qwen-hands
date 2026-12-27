@@ -12,6 +12,7 @@ import re
 
 NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
 BLANK = re.compile(r"\{([a-z][a-z0-9_]{0,39})\}")
+PLACES = ("points", "x", "y", "x1", "y1", "x2", "y2", "mark")
 MAX_FUNCTIONS = 60
 MAX_ACTIONS = 100
 
@@ -58,6 +59,13 @@ def checked(function):
     if not isinstance(inputs, list) or not all(
             isinstance(i, str) and NAME.fullmatch(i) for i in inputs):
         raise ValueError("%s: inputs must be a list of names" % name)
+    for action in actions:
+        args = action.get("args") or {}
+        if any(isinstance(args, dict) and name_ in args and
+               not blanks(args[name_]) for name_ in PLACES):
+            raise ValueError(
+                "%s: a place in pixels is only right for one picture: name "
+                "what to click by its words (text, field, near)" % name)
     missing = blanks(actions) - set(inputs)
     if missing:
         raise ValueError("%s: no input for the blank %s" % (
