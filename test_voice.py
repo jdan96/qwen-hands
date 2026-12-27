@@ -1,5 +1,8 @@
 """qh_voice: from the talk key to the hands and the AI, with a listener and
 hands that only pretend. No microphone, no Claude, no real key."""
+import contextlib
+import hashlib
+import io
 import json
 import os
 import queue
@@ -655,6 +658,33 @@ class AloneTests(unittest.TestCase):
         voice.tapped()
         voice._jobs.join()
         self.assertEqual(voice.state, "open")
+
+
+class SetupTests(unittest.TestCase):
+    def test_the_model_is_checked_and_nothing_is_done_twice(self):
+        with tempfile.TemporaryDirectory() as d:
+            python, model = os.path.join(d, "python"), os.path.join(
+                d, "ears", qh_voice.MODEL)
+            with open(python, "w") as f:  # has the packages, and listens
+                f.write("#!/bin/sh\necho '{\"is\": \"final\"}'\n")
+            os.chmod(python, 0o755)
+            with open(os.path.join(d, qh_voice.MODEL), "wb") as f:
+                f.write(b"model")
+            digest = hashlib.sha256(b"model").hexdigest()
+            for want, right in (("0" * 64, False), (digest, True),
+                                ("not read again", True)):
+                with mock.patch.object(qh_talk, "ears_place", lambda: (
+                        python, model)), mock.patch.object(
+                            qh_talk, "MODEL", (5, want, "file://%s/" % d)), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    if right:
+                        qh_talk.setup()
+                        self.assertIn("Ready", out.getvalue())
+                    else:
+                        with self.assertRaises(SystemExit):
+                            qh_talk.setup()
+                self.assertEqual(os.listdir(os.path.dirname(model)),
+                                 [qh_voice.MODEL] if right else [])
 
 
 class HandsTests(unittest.TestCase):

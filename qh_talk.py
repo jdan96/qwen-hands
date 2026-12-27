@@ -221,24 +221,27 @@ NEEDS = ("numpy==2.5.5", "transcribe-cpp==0.6.0",
 
 
 def setup():
-    """The listener's own Python and its model, checked, into ears_place()."""
+    """The listener's own Python and its model, checked, into ears_place().
+    Can be run again: it does what is missing."""
     import hashlib
+    import tempfile
     import urllib.request
     import venv
+    import wave
     python, model = ears_place()
-    folder = os.path.dirname(model)
-    os.makedirs(folder, exist_ok=True)
+    os.makedirs(os.path.dirname(model), exist_ok=True)
     if not os.path.exists(python):
         print("Python for the listener ...", flush=True)
         venv.create(os.path.dirname(os.path.dirname(python)), with_pip=True)
+    if subprocess.run([python, "-c", "import numpy, transcribe_cpp"],
+                      stderr=subprocess.DEVNULL).returncode:
         subprocess.run([python, "-m", "pip", "install", "--quiet",
                         "--only-binary=:all:", *NEEDS], check=True)
     if not os.path.exists(model):
         size, digest, url = MODEL
-        got, seen = hashlib.sha256(), 0
-        with urllib.request.urlopen(url + qh_voice.MODEL,
-                                    timeout=60) as r, \
-                open(model + ".part", "wb") as f:
+        got, seen, part = hashlib.sha256(), 0, model + ".part"
+        with urllib.request.urlopen(url + qh_voice.MODEL, timeout=60) as r, \
+                open(part, "wb") as f:
             while data := r.read(1 << 20):
                 f.write(data)
                 got.update(data)
@@ -247,11 +250,22 @@ def setup():
                     seen // 10 ** 6, size // 10 ** 6), end="", flush=True)
         print()
         if got.hexdigest() != digest:
-            os.unlink(model + ".part")
+            os.unlink(part)
             raise SystemExit("the model file is not the one expected; it was "
                              "deleted")
-        os.replace(model + ".part", model)
-    print("Ready:", folder)
+        os.replace(part, model)
+    with tempfile.TemporaryDirectory() as folder:  # does it listen?
+        path = os.path.join(folder, "silence.wav")
+        with wave.open(path, "wb") as f:
+            f.setparams((1, 2, 16000, 0, "NONE", ""))
+            f.writeframes(bytes(32000))
+        out = subprocess.run([python, os.path.join(HERE, "qh_ears.py"), model,
+                              "--file", path], input="stop\n",
+                             capture_output=True, text=True)
+    if '"final"' not in out.stdout:
+        raise SystemExit("the listener does not work: " + (
+            out.stdout.strip() or out.stderr.strip()))
+    print("Ready:", os.path.dirname(model))
 
 
 def main(argv=None):
