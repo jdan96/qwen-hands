@@ -51,7 +51,7 @@ Item {
     }
     readonly property string how: {   // what the user can do
         if (stopped) return why;
-        if (say !== "") return "";
+        if (say !== "") return view.reply === true ? "Ctrl twice to reply" : "";
         if (mode === "paused") return "goes on when you rest";
         if (mode === "going") return "move the mouse to keep it";
         if (mode === "offer") return "Ctrl twice or";
@@ -160,7 +160,7 @@ Item {
                 wrapMode: parent.said ? Text.Wrap : Text.NoWrap
                 maximumLineCount: parent.said ? 2 : 1
                 lineHeight: 1.05
-                width: Math.min(implicitWidth, (parent.said ? shell.width - 22 : hint.x) - 58 - (verb.visible ? verb.width + 7 : 0))
+                width: Math.min(implicitWidth, (parent.said && hint.text === "" ? shell.width - 22 : hint.x) - 58 - (verb.visible ? verb.width + 7 : 0))
                 font { family: face.name; pixelSize: parent.said ? 14.5 : 15; letterSpacing: 0.1 }
                 anchors.verticalCenter: parent.verticalCenter
             }

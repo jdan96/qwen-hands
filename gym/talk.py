@@ -602,6 +602,45 @@ def a_reply_wakes_the_chat(s):
 
 
 @case
+def a_reply_to_a_short_answer(s):
+    s.hands.call("click", text="Save")
+    p = waiter()
+    end(s, "Saved.")
+    time.sleep(1.5)
+    lab.shot(s.folder + "/offered.png")
+    same(s.heard("tall"), [], "a card")
+    s.user.twice("ctrl")
+    assert lab.until(lambda: s.heard("typing") and s.heard("typing")[-1], 2), \
+        "no keyboard"
+    s.user.type("and april?", 0.02)
+    time.sleep(5)  # it does not go while they write
+    lab.shot(s.folder + "/writing.png")
+    s.user.key("enter")
+    same(p.wait(3), 2, "exit code")
+    same(p.stderr.read(), "The user replied on the screen: “and april?”.",
+         "what the AI is told")
+
+
+@case
+def a_reply_after_a_proven_finish(s):
+    """That ends the turn without the hook for its end."""
+    s.plan(("type_text", {"field": "Name", "text": "Ana"}),
+           ("click", {"text": "Next"}), finish={
+               "when": "Line 1 of page 2", "say": ANSWER})
+    said, wrong, _ = s.told(8)
+    assert "TASK DONE" in said, said
+    p = waiter()
+    said, _, _ = s.hands.call("hook", event="after", session="lab")
+    same(json.loads(said)["continue"], False, "the hook")
+    lab.until(lambda: s.heard("tall") and s.heard("tall")[-1] > 160, 3)
+    s.user.twice("ctrl")
+    lab.until(lambda: s.heard("typing") and s.heard("typing")[-1], 2)
+    s.user.type("thanks", 0.02)
+    s.user.key("enter")
+    same(p.wait(3), 2, "exit code")
+
+
+@case
 def the_mouse_after_the_end(s):
     """The task is over: a movement stops nothing, and the next one runs."""
     s.hands.call("click", text="Save")

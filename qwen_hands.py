@@ -4977,6 +4977,7 @@ def tool_hook(args, ctx):
         say = ctx.pop("_task_done", None)
         if say:
             answer = {"continue": False, "stopReason": say}
+            qh_talk.ended(ctx, args.get("session"))
     elif args.get("event") == "request":
         qh_talk.requested(ctx, args.get("prompt"))
     if args.get("event") == "request" and not ctx.get("stopped"):
@@ -6325,7 +6326,7 @@ class Popup:
         # acting, waiting (the AI thinks), stopped; as it leaves done or idle
         self.mode = "acting"
         self.leaving = False   # it says how it ended, fades and ends itself
-        self.left_at, self.turn = 0.0, 0
+        self.left_at, self.stay, self.turn = 0.0, 0, 0
         self.steps, self.since = 0, None  # of the whole task
         self.view, self.planned, self.began = {}, False, 0.0
         self.sights = 0
@@ -6371,7 +6372,7 @@ class Popup:
                 if on and self.leaving:
                     if self.view.pop("stay", 0) and self.proc.poll() is None \
                             and time.monotonic() - self.left_at < \
-                            DONE_POPUP_S - 0.5:
+                            self.stay - 0.5:
                         self.leaving = False  # still up: it goes on
                         self.turn += 1
                         self._write()
@@ -6413,6 +6414,7 @@ class Popup:
                         self._write()
                         return
                     self.leaving, self.left_at = True, time.monotonic()
+                    self.stay = stay
                     if stay:
                         self.view["stay"] = int(stay * 1000)
                     self._write()
@@ -6530,7 +6532,8 @@ class Popup:
                 self._refresh()
 
     def _refresh(self):
-        if self.proc is not None and not self.leaving:
+        if self.proc is not None and (not self.leaving or
+                                      self.view.get("stay")):
             try:
                 self._write()
             except (OSError, ValueError):

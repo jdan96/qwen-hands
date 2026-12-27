@@ -60,7 +60,8 @@ QtObject {
                 banner.view = v;
                 app.alone = v.alone === true;
                 app.hide = v.hide === true;
-                if (v.stay) { last.interval = v.stay; last.restart(); } else last.stop();
+                if (!v.stay) last.stop();
+                else if (!last.running) { last.interval = v.stay; last.restart(); }
                 if (v.sight) {
                     app.show = true;
                     if (v.sight.n !== lock.sight.n) lock.sight = v.sight;

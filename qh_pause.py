@@ -357,7 +357,8 @@ class Pauser:
         if code in CTRL and self.ctrl:
             self.ctrl = False
             again, self.tapped = now - self.tapped < TWICE_S, now
-            if again and (self.paused or self.talk and self.talk.card):
+            if again and (self.paused or self.talk and (
+                    self.talk.card or self.talk.can_reply())):
                 self.tapped = -9.0
                 self.twice()
 

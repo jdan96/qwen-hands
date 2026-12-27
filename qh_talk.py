@@ -41,6 +41,7 @@ READ_S = 1.6, 0.05     # to read a text: at first, and for each character
 FOR_US_S = 0.12        # a click comes from the mouse and from the bubble
 GONE_S = 0.4           # longest wait for a card to leave the screen
 WAKE_S = 1.5           # so long qh_reply.py looks for the server
+REPLY_S = 6.0          # a short answer stays so long when they can reply
 
 
 # --------------------------------------------------------------------------
@@ -138,6 +139,14 @@ def arrived(ctx, msg):
     return True
 
 
+def ended(ctx, session):
+    """finish= was proven, and that ends the turn."""
+    if ctx.get("talk"):
+        with ctx["talk"].come:
+            ctx["talk"].acted = False
+            ctx["talk"].open_way(session)
+
+
 def requested(ctx, prompt):
     """The user has written in the chat: what stood on the screen is old.
     (Claude Code calls it a request too when a call in the background ends.)"""
@@ -183,7 +192,8 @@ class Talk:
         self.closing = None       # a card is on its way out, since
         self.unread = []          # what the user wrote, for the AI
         self.acted = False        # the hands, since the user's last request
-        self.last_words = None    # the AI's, when they are short
+        self.last_words = None    # the AI's, when they are short: they stand
+                                  # in the banner
         self.way = None           # into a chat whose turn is over
         self.hidden = False       # while another AI has the mouse
         pauser.talk, pauser.twice = self, self.twice
@@ -313,6 +323,12 @@ class Talk:
         """Ctrl was tapped twice."""
         if self.card:
             self._keyboard(True)
+        elif self.can_reply():
+            words, self.last_words = self.last_words, None
+            self.popup.show(True)  # it was about to leave
+            self._show("answer", words, reply=True)
+            self._keyboard(True)
+            self.popup.show(False, None)
         elif self.pauser.paused and self.pauser.state()[0] == "offer":
             self.pauser.go()
         elif self.pauser.paused and self.popup.proc is not None:
@@ -417,6 +433,10 @@ class Talk:
 
     # -- the AI's last words ----------------------------------------------------
 
+    def can_reply(self):
+        """To the short answer in the banner."""
+        return bool(self.last_words and self.way and self.way.peer)
+
     @locked
     def acts(self, name):
         self.acted, self.last_words = True, None
@@ -429,7 +449,7 @@ class Talk:
 
     @locked
     def requested(self):
-        self.acted = False
+        self.acted, self.last_words = False, None
         self.pauser.wrote = self.asking is not None
         self._shut_way()
         if self.card:
@@ -453,8 +473,8 @@ class Talk:
         if len(text) <= SHORT and "\n" not in text:
             self.last_words = text
             self.count += 1
-            self.popup._change(say={"n": self.count, "text": text,
-                                    "keep": True})
+            self.popup._change(reply=False, say={
+                "n": self.count, "text": text, "keep": True})
         else:
             self._show("answer", text, note=self._sum(), reply=False)
             threading.Thread(target=self._give_way, args=(self.count,),
@@ -465,14 +485,18 @@ class Talk:
 
     def _sum(self):
         n, since = self.popup.steps, self.popup.since
-        return "" if not n or since is None else "%d step%s in %s" % (
-            n, "s"[:n > 1], qh_pause.span(self.q._cue["last"] - since))
+        if n < 3 or since is None:
+            return ""
+        s = self.q._cue["last"] - since
+        return "%d steps in %s" % (n, "%.1f s" % s if s < 60 else
+                                   "%d min %d s" % divmod(round(s), 60))
 
     def stay(self, seconds):
         if self.card:
             return None
-        words, self.last_words = self.last_words, None
-        return max(seconds, read_s(words)) if words else seconds
+        words = self.last_words
+        return max(seconds, REPLY_S if self.way else 0, read_s(words)) \
+            if words else seconds
 
     def _give_way(self, number):
         """Two AIs may work by turns: while the other one acts, this card is
@@ -502,13 +526,19 @@ class Talk:
         if event == "interrupt" or not acted:
             return None
         text = plain(args.get("text"))
+        self.open_way(args.get("session"))
         if text and not self.last_words and not self.card:
             self.answer(text)
-        if args.get("session") and self.card:
+        if not self.last_words and not self.card:
             self._shut_way()
-            self.way = Way(way_to(self.q.private_tmp(), args["session"]),
-                           self._can_reply)
         return None
+
+    def open_way(self, session):
+        """What the user writes under the answer goes into this chat."""
+        self._shut_way()
+        if session:
+            self.way = Way(way_to(self.q.private_tmp(), session),
+                           self._can_reply)
 
     @locked
     def _can_reply(self):
@@ -516,6 +546,18 @@ class Talk:
         if self.card and self.card["kind"] == "answer":
             self.card = dict(self.card, reply=True)
             self.popup._change(card=self.card)
+        elif self.last_words:
+            self.popup._change(reply=True)
+            way = self.way
+
+            def over():
+                with self.come:
+                    if self.way is way and not self.card:
+                        self.last_words = None
+                        self._shut_way()
+            timer = threading.Timer(REPLY_S + 1, over)
+            timer.daemon = True
+            timer.start()
 
 
 # --------------------------------------------------------------------------
