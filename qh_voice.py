@@ -450,6 +450,7 @@ class Hands:
         self.programs = None, None
 
     def _call(self, tool, **args):
+        # this id says that it is not a call of the AI
         r = self.q.handle({"jsonrpc": "2.0", "id": "voice", "method":
                            "tools/call", "params": {
                                "name": tool, "arguments": args}}, self.ctx)

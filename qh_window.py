@@ -517,9 +517,10 @@ class Link:
         return result
 
 
-def answer(ctx, name, args):
+def answer(ctx, name, args, aloud=False):
     """What a call gets instead of being done, because the user has or had the
-    mouse in this hidden desktop, or it is gone; None: go on as usual."""
+    mouse in this hidden desktop, or it is gone; None: go on as usual. aloud:
+    the user asked for it, and knows what they have done in there."""
     link = ctx.get("_link")
     if link is None or name == "hook":
         return None
@@ -529,8 +530,8 @@ def answer(ctx, name, args):
         return None
     if not link.free.is_set() and not link.waited(name):
         return link.hands.err_result(link.still(name))
-    if link.had is not None and (name == "look" or
-                                 name in link.hands.ACTING_TOOLS):
+    if link.had is not None and not aloud and (
+            name == "look" or name in link.hands.ACTING_TOOLS):
         return link.news(name, args if isinstance(args, dict) else {})
     return None
 

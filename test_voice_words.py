@@ -14,6 +14,7 @@ from unittest import mock
 
 import qh_hidden
 import qh_talk
+import qh_voice
 import qh_words
 import qwen_hands as q
 import test_talk
@@ -198,6 +199,23 @@ class CardTests(Case):
         self.assertTrue(self.talk.said("not that one"))
         self.assertEqual(self.talk.read(), "The user wrote to you on the "
                          "screen: “not that one”.")
+
+    def test_a_step_of_the_voice_takes_no_words_from_the_ai(self):
+        """What the user wrote comes with the AI's next result, not with that
+        of a step which the user asked for aloud."""
+        self.talk.unread = ["use the blue one"]
+        self.ctx.update(fake=mock.Mock(), stopped=False, cancel_lock=mock.
+                        MagicMock())
+        said = []
+        with mock.patch.dict(q.TOOL_FUNCS, press=lambda args, ctx: {
+                "content": [{"type": "text", "text": "pressed"}]}), \
+                mock.patch.multiple(q, refresh_speed=mock.DEFAULT,
+                                    write_timing=mock.DEFAULT):
+            self.ctx["screen"] = mock.Mock(**{"place.return_value": (0, 0)})
+            hands = qh_voice.Hands(q, self.ctx, None)
+            said.append(hands._call("press", keys="F5"))
+        self.assertEqual(said, [(True, "pressed")])
+        self.assertEqual(self.talk.unread, ["use the blue one"])
 
     def test_an_old_answer_goes_with_the_next_request(self):
         self.talk.answer("A long one.\n" * 9)

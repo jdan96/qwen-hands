@@ -335,6 +335,21 @@ class LinkTests(unittest.TestCase):
         self.assertIn("nothing was done", text_of(result))
         self.assertIsNone(self.call("click", x=1, y=1))
 
+    def test_what_the_user_says_afterwards_is_done(self):
+        """The voice (qh_voice): they know what the screen looks like now. The
+        AI still hears with its next call that they had the mouse."""
+        import qh_voice
+        self.take()
+        self.give()
+        done = []
+        with mock.patch.dict(q.TOOL_FUNCS, press=lambda args, ctx: done.append(
+                args["keys"]) or {"content": []}):
+            hands = qh_voice.Hands(q, self.ctx, queue.Queue())
+            self.assertTrue(hands._call("press", keys="F5")[0])
+        self.assertEqual(done, ["F5"])
+        self.assertIn("nothing was done", text_of(self.call("click", x=1,
+                                                            y=1)))
+
     def test_an_interrupted_plan_does_not_go_on_when_they_give_it_back(self):
         """Even when they were quicker than the step that was running."""
         begun, done = threading.Event(), []

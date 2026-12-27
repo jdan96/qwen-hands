@@ -7197,7 +7197,8 @@ def handle(msg, ctx):
             known = ", ".join(t["name"] for t in TOOLS)
             return {"jsonrpc": "2.0", "id": msg_id, "result": err_result(
                 "unknown tool %r; known tools: %s." % (name, known))}
-        told = qh_window.answer(ctx, name, params.get("arguments"))
+        aloud = msg_id == "voice"  # the user said so (qh_voice), not the AI
+        told = qh_window.answer(ctx, name, params.get("arguments"), aloud)
         if told:  # the user has, or had, the mouse in this hidden desktop
             return {"jsonrpc": "2.0", "id": msg_id,
                     "result": say_why(ctx, told)}
@@ -7278,7 +7279,7 @@ def handle(msg, ctx):
                 _turn.done()
         if result is None:
             return None  # ask() answers when the user does
-        if name != "hook":
+        if name != "hook" and not aloud:
             result = qh_talk.told(ctx, result)
         write_timing(name, start, result)
         if acting and result.get("isError") and shown(ctx) and \
