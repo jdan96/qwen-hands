@@ -1,8 +1,8 @@
 # qwen-hands with a memory: the plan
 
 Draft 2, 2026-12-27. Folded in: `~/Code/qwen-hands/reports/v2-research-repos.md`
-(its sections 11 and 12) and our own runs. Still to come:
-`v2-research-feedback.md` and `v2-research-input-screen.md`.
+(its sections 11 and 12), `v2-research-feedback.md` (its section 11) and our own
+runs. Still to come: `v2-research-input-screen.md`.
 
 ## Measured so far (pretend desktop, Opus 5.6, jobs 2 to 4 of five programs, one run each)
 
@@ -18,6 +18,12 @@ Draft 2, 2026-12-27. Folded in: `~/Code/qwen-hands/reports/v2-research-repos.md`
 Preparing costs one AI call per program (4 to 23 s), not counted above.
 Known, harmless steps can go without the AI (B); whatever deletes, sends or
 pays, and every surprise, goes through it (C).
+
+Recognising views, first test on real programs (Kate, Dolphin, Ark, System
+Settings, Nautilus; 48 screens on a hidden desktop, 37 of them different):
+second visit 48 of 48 recognised; third visit with a smaller window and other
+files 23 of 48, the rest `unsure`, nearly always because the window showed fewer
+labels; no wrong "yes" in 71. Small, and the second visit was an easy one.
 
 ## The one idea
 
@@ -95,7 +101,19 @@ pausing instead of stopping, questions in the bubble, voice, watching.
 - `qh_voice.py`: hold a key to talk, local recognition, words go to `go` while the user still speaks. No background service.
 - `this_and_there(words, pointer_trail)`: joins "this" and "there" with where the pointer was.
 
-### 6. Learning ahead
+From the feedback report:
+- A question needs a sound, a global key, "something else...", and a rule for silence; the bubble never takes the keyboard (that closes menus).
+- After a pause: show "going on..." first; wait when the user switched windows.
+- One line of plan before a long or new job, a list of what was done after it.
+- While the user speaks, only harmless steps start.
+- Watching records clicks and pictures only, and only during "watch me": reading the control tree while people work froze their programs.
+- Waits of more than a minute go without the AI; several steps without any change mean stuck.
+
+### 6. The hidden desktop
+- `qh_hidden.py`: a headless sway with its own bus and virtual pointer, for jobs in programs that are not open. The user's mouse and keyboard stay free. The pointer must exist before the first program starts.
+- Tried by hand: starts, opens real programs, reads them, clicks in them.
+
+### 7. Learning ahead
 - `explore(window, budget)`: on the hidden desktop only; goes where predictions are weakest. Opens menus and pages; never sends, deletes, buys, saves or signs in.
 
 ## Order, with a test that can fail
@@ -107,7 +125,9 @@ pausing instead of stopping, questions in the bubble, voice, watching.
 | 2 | Moves + check + `go` | known tasks: at least 2.5x faster than step 0 with the preparing counted, and no more errors |
 | 3 | Change tests: moved button, new version, other size, scrolled list, pop-up in the way | 0 wrong clicks; it says it is surprised |
 | 4 | Programs never used in development | fewer AI calls on the second visit, without any code change |
-| 5 | Pause and go on, `ask` in the bubble | live test with the user |
+| any time | Hidden desktop for whole jobs (needs no book) | the 20 jobs run there with no more errors; the user's pointer never moves |
+| any time | Pause and go on, `ask` with sound and key: simple versions (need no book) | live test with the user |
+| 5 | The same with the book: knows where it is after a pause | live test with the user |
 | 6 | Voice, then watching and offering the rest | live test with the user |
 | 7 | `explore`, `this_and_there`, `habits` | each measured alone |
 
