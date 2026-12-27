@@ -482,7 +482,7 @@ class WatcherTests(unittest.TestCase):
         voice.moved.side_effect = [True, False]  # while speaking, and later
         ctx = {"fake": None, "voice": voice}
         with mock.patch.dict(sys.modules, {"evdev": evdev}), \
-                mock.patch.object(q, "StopLatch") as latch, \
+                mock.patch.object(q, "new_latch") as latch, \
                 mock.patch.object(q, "AbsMoves"), \
                 mock.patch.object(q, "device_kinds", lambda d, e: {
                     "keyboard", "pointer"}), \
@@ -492,6 +492,8 @@ class WatcherTests(unittest.TestCase):
                 (SimpleNamespace(data=device), 1)]
             q._evdev_watcher(ctx)
         latch.return_value.on_key.assert_called_once_with("other")  # the A
+        # for the pause a key that is only let go would be one still held
+        latch.return_value.on_release.assert_not_called()
         latch.return_value.on_move.assert_called_once_with(40)
 
     def watch(self, voice, name, *devices, rounds=3, reads=1):
