@@ -568,8 +568,15 @@ class Hands:
             self.stop()
             then(True, "stopped")
             return
+        def run():
+            try:
+                done = self._do(step)
+            except Exception as e:
+                self.q.log("voice: %r" % e)
+                done = False, str(e)
+            then(*done)
         self.again()
-        self.jobs.put(("job", lambda: then(*self._do(step))))
+        self.jobs.put(("job", run))
 
     def at_work(self):
         return self.ctx.get("current") is not None

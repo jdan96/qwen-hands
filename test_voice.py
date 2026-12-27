@@ -1051,6 +1051,23 @@ class HandsTests(unittest.TestCase):
         self.do("switch", 8)  # a new request ends the stop
         self.assertFalse(self.ctx["stopped"])
 
+    def test_a_step_that_breaks_is_told(self):
+        """It runs in the thread that does the AI's calls, too."""
+        self.hands.q.handle = mock.Mock(side_effect=OSError("no desktop"))
+        self.assertEqual(self.do("click", ("Save", 5, 5)),
+                         (False, "no desktop"))
+
+    def test_a_job_that_breaks_does_not_end_the_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, "-c", """
+import qwen_hands
+qwen_hands.main([], lambda server, ctx, jobs: jobs.put(
+    ("job", lambda: 1 / 0)))"""], cwd=HERE, capture_output=True, text=True,
+                env=dict(os.environ, QWEN_HANDS_FAKE=os.path.join(d, "log")),
+                input='{"jsonrpc": "2.0", "id": 5, "method": "ping"}\n',
+                timeout=20)
+        self.assertIn('"id": 5', r.stdout, r.stderr[-900:])
+
     def test_a_new_request_says_go_on(self):
         self.ctx.update(stopped=True, pauser=mock.Mock())
         self.hands.again()

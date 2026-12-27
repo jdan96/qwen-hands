@@ -7476,7 +7476,10 @@ def main(argv=None, attach=None):
                 sys.stdout.flush()
             continue
         if kind == "job":  # a function of qh_voice, in turn with the calls
-            payload()
+            try:
+                payload()
+            except Exception as e:  # the AI still needs its hands
+                log("a job failed: %r" % e)
             continue
         msg = payload
         try:
