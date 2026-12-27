@@ -280,7 +280,8 @@ class View:
         self._try(where.before)
         self.it = subprocess.Popen(
             [WINDOW, source, title], env=env, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=log, preexec_fn=preexec)
+            stdout=subprocess.PIPE, stderr=log, preexec_fn=preexec,
+            bufsize=0)  # so that nothing is left to write when it is gone
         self.title = title
         threading.Thread(target=self._try, args=(where.opened, self.it.pid),
                          daemon=True).start()
@@ -298,7 +299,6 @@ class View:
             self.it.stdin.write(("\t".join(
                 "%g" % f if isinstance(f, (int, float)) else plain(f)
                 for f in fields) + "\n").encode())
-            self.it.stdin.flush()
         except (OSError, ValueError):
             pass  # it is closing
 
@@ -357,6 +357,9 @@ STILL = ("The user still has the mouse in this hidden desktop. %s")
 AGAIN = "Call look once more to go on waiting, or end your turn."
 ENOUGH = ("End your turn now: say where you stopped, and that %s or the button "
           "in the line of its window lets you go on.")
+ENDED = ("This hidden desktop has ended, and its programs with it: somebody has "
+         "closed it, or it broke down. Nothing works in here any more. Tell "
+         "the user; the next session with qwen-hands gets a new one.")
 RETURNED = ("The user had the mouse and keyboard in here for %s and has given "
             "them back. The screen may have changed")
 
@@ -375,6 +378,7 @@ class Link:
         self.lock = threading.Lock()
         self.free = threading.Event()  # the user does not have the mouse
         self.free.set()
+        self.ended = False
         self.had = None       # so many seconds, and the AI does not know yet
         self.rounds, self.asked = 0, 0.0
         self.sock = socket.socket(socket.AF_UNIX)
@@ -398,6 +402,7 @@ class Link:
                 self.hear(line)
         except (OSError, ValueError):
             pass
+        self.ended = True
         self.free.set()
 
     def hear(self, line):
@@ -452,9 +457,22 @@ class Link:
             while time.monotonic() < end and not self.free.wait(0.1):
                 if ctx.get("client_gone") or ctx.get("gave_up") == mine:
                     break
+                if self.another():
+                    return False  # nobody waits for this one any more
             self.asked = time.monotonic()
             self.rounds += 1
         return self.free.is_set()
+
+    def another(self):
+        """Another call stands behind the one that waits: the AI's app has let
+        that one go on in the background."""
+        queue = self.ctx.get("queue")
+        if queue is None:
+            return False
+        with queue.mutex:
+            return any(item and isinstance(item[1], dict) and
+                       item[1].get("method") == "tools/call"
+                       for item in queue.queue)
 
     def still(self, name):
         """The answer to a call that may not go on."""
@@ -482,9 +500,13 @@ class Link:
 
 def answer(ctx, name, args):
     """What a call gets instead of being done, because the user has or had the
-    mouse in this hidden desktop; None: go on as usual."""
+    mouse in this hidden desktop, or it is gone; None: go on as usual."""
     link = ctx.get("_link")
-    if link is None or name in ("windows", "hook"):
+    if link is None or name == "hook":
+        return None
+    if link.ended:
+        return link.hands.err_result(ENDED)
+    if name == "windows":
         return None
     if not link.free.is_set() and not link.waited(name):
         return link.hands.err_result(link.still(name))

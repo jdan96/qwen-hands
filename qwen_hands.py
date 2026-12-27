@@ -7264,7 +7264,7 @@ def main(argv=None):
         elif desktop().name != "macos":  # there: with the first action
             start_evdev_watcher(ctx)
 
-    out_q = queue.Queue()
+    out_q = ctx["queue"] = queue.Queue()
     stdout_lock = threading.Lock()
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)

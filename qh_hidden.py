@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEAT = os.path.join(HERE, "hidden", "qh-seat")
@@ -64,6 +65,9 @@ default_border none
 default_floating_border none
 focus_on_window_activation focus
 """
+# sway may have a file capability, and such a program is not told that its
+# parent has ended (ends_with_us): this shell is, and takes sway with it
+AROUND = """trap 'kill $it' TERM; "$@" & it=$!; wait $it; wait $it"""
 PREFIX = "qh-hidden-"
 CLOSE_S = 10       # what a program gets to close its windows, then to end
 ASKS_S = 2         # a window still there after this asks something
@@ -147,7 +151,8 @@ def alive(pid):
 def inhabitants(folder, guests=(), helpers=()):
     """The processes that belong to a hidden desktop: what the keeper started,
     and all that has its folder in the environment. Not those who came to it,
-    with what they run in their own session."""
+    with what they run in their own session, and not sway with its Xwayland,
+    which programs need until they have ended."""
     parents, me, out = processes(), os.getpid(), []
     mark, sessions = ("XDG_RUNTIME_DIR=" + folder).encode(), set()
     for pid in guests:
@@ -161,9 +166,13 @@ def inhabitants(folder, guests=(), helpers=()):
             pid = parents[pid]
         return False
     for pid in parents:
-        if pid in (me, os.getppid()) or pid in helpers or pid in guests:
+        if pid in (me, os.getppid()) or pid in helpers or \
+                pid in guests or parents[pid] in helpers:
             continue
         try:
+            with open("/proc/%d/comm" % pid) as f:
+                if f.read().strip() == "Xwayland":
+                    continue
             with open("/proc/%d/environ" % pid, "rb") as f:
                 there = mark in f.read().split(b"\0")
             if (there or ours(pid)) and os.getsid(pid) not in sessions and \
@@ -276,7 +285,7 @@ class Keeper:
         self.dismissed = self.focused = False
         self.theirs, self.since, self.take_by = False, 0.0, None
         self.closing = None     # since when its windows are asked to close
-        self.over = False
+        self.over, self.errors = False, 0
 
     # -- its start -----------------------------------------------------------
 
@@ -312,16 +321,26 @@ class Keeper:
         best = about["renderer"] or (
             "gles2" if about["x11"] or about["view"] else "pixman")
         for renderer in dict.fromkeys((best, "pixman")):
-            sway = self.helper("sway", "-c", config,
+            sway = self.helper("sh", "-c", AROUND, "sh", "sway", "-c", config,
                                env=dict(env, WLR_RENDERER=renderer))
             ipc = self.wait_for("sway-ipc", sway)
             screen = ipc and self.wait_for("wayland-", sway)
             if screen:
                 return sway, os.path.join(folder, ipc), screen
             self.helpers.remove(sway)
-            sway.kill()
-            sway.wait()
+            self.stop(sway)
         raise SystemExit("sway did not start")
+
+    @staticmethod
+    def stop(helper):
+        helper.terminate()
+        try:
+            helper.wait(3)
+        except subprocess.TimeoutExpired:
+            parents = processes()
+            signal_all([pid for pid in parents if helper.pid in
+                        (pid, parents[pid])], signal.SIGKILL)
+            helper.wait()
 
     def ask_sway(self, kind, text=""):
         """None when it does not answer: it may be busy, or has ended."""
@@ -419,17 +438,23 @@ class Keeper:
             now = 0.0
             while not self.over:
                 for key, _ in self.select.select(self.next_turn(now)):
-                    key.data()
+                    self.safely(key.data)
                 now = time.monotonic()
-                self.look(now)
-                self.mind_the_mouse(now)
-                self.mind_the_end(now)
-                self.mind_the_window(now)
-        except Exception as e:
-            self.log.write(("keeper: %r\n" % e).encode())
-            raise
+                for what in (self.look, self.mind_the_mouse,
+                             self.mind_the_end, self.mind_the_window):
+                    self.safely(what, now)
         finally:
             self.end()
+
+    def safely(self, what, *args):
+        """One mistake here does not take the programs with it."""
+        try:
+            what(*args)
+        except Exception:
+            self.log.write(traceback.format_exc().encode())
+            self.errors += 1
+            if self.errors > 100:
+                raise
 
     def reap(self):
         """Orphans end here; what we started ourselves is asked by its name."""
@@ -798,12 +823,7 @@ class Keeper:
                 time.sleep(0.02)
                 self.reap()
         for p in reversed(self.helpers):
-            p.terminate()
-        for p in self.helpers:
-            try:
-                p.wait(3)
-            except subprocess.TimeoutExpired:
-                p.kill()
+            self.stop(p)
         remove(self.folder)
 
 
