@@ -1431,6 +1431,7 @@ class Pointer:
         self.x = None      # last known pointer position, screen pixels
         self.y = None
         self.axes = None   # the layout size the device was made for
+        self.sent = None   # what the device was told last
         self._ensure_lock = threading.Lock()
 
     def ensure(self):
@@ -1441,7 +1442,7 @@ class Pointer:
         with self._ensure_lock:  # the start-up warm-up may be creating it now
             if self.ui is not None and not self._fits():
                 self.ui.close()  # the outputs changed: its axes are wrong now
-                self.ui = self.x = self.y = None
+                self.ui = self.x = self.y = self.sent = None
             if self.ui is None:
                 self._create()
 
@@ -1496,11 +1497,18 @@ class Pointer:
             self.fake.record("pointer", x=x, y=y)
             return
         screen = self.ctx["screen"]
-        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_X,
-                      screen.x + x)
-        self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_Y,
-                      screen.y + y)
-        self.ui.syn()
+        x, y = screen.x + x, screen.y + y
+        # the kernel drops a value that equals the last one sent: when the
+        # user moved the mouse since, the same place again would be no move
+        # at all, and the click would land where they left the pointer
+        steps = [(x, y)]
+        if self.sent == (x, y):
+            steps = [(x - 1 if x > 0 else x + 1, y), (x, y)]
+        for x, y in steps:
+            self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_X, x)
+            self.ui.write(self.evdev.ecodes.EV_ABS, self.evdev.ecodes.ABS_Y, y)
+            self.ui.syn()
+        self.sent = x, y
 
     def button(self, name, down):
         """Press (`down` true) or release a button by name; fake-mode only

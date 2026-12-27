@@ -372,6 +372,35 @@ class RereadTests(unittest.TestCase):
         self.assertLess(box[2], 700)
 
 
+class PointerTests(unittest.TestCase):
+    def test_the_same_place_again_is_a_move(self):
+        """The user moves the mouse in between; the kernel passes on only
+        values that differ from the last ones of this device."""
+        import types
+        at, last = [0, 0], {}
+
+        class Device:
+            def write(self, kind, code, value):
+                if last.get(code) != value:
+                    last[code] = at[code] = value
+
+            def syn(self):
+                if last:
+                    seen.append(tuple(at))
+        seen = []
+        pointer = q.Pointer({"fake": None, "screen": (
+            types.SimpleNamespace(x=0, y=0, layout=(99, 99)))})
+        pointer.ui, pointer.axes = Device(), (99, 99)
+        pointer.evdev = types.SimpleNamespace(ecodes=types.SimpleNamespace(
+            EV_ABS=3, ABS_X=0, ABS_Y=1))
+        for place in ((40, 30), (0, 0)):
+            pointer.move(*place)
+            del seen[:]
+            pointer.move(*place)
+            self.assertEqual(seen[-1], place)
+            self.assertGreater(len(set(seen)), 1)
+
+
 @unittest.skipIf(np is None, "needs numpy")
 class WindowPlaceTests(unittest.TestCase):
     def screen(self, *windows):
