@@ -7262,11 +7262,11 @@ def main(argv=None, attach=None):
 
     out_q = queue.Queue()
     stdout_lock = threading.Lock()
-    if attach:  # the voice: see qh_speak.py
-        attach(sys.modules[__name__], ctx, out_q)
     reader = threading.Thread(target=_reader, args=(ctx, out_q, stdout_lock),
                               daemon=True)
     reader.start()
+    if attach:  # the voice: see qh_speak.py
+        attach(sys.modules[__name__], ctx, out_q)
 
     while True:
         item = out_q.get()
