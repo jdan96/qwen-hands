@@ -4,7 +4,7 @@
 
 **Give any AI model a mouse and a keyboard on your real Linux or Mac desktop.**
 
-A computer-use MCP server: it sees your screen, clicks, types, drags and opens apps. You take over by moving the mouse.
+A computer-use MCP server: it sees your screen, clicks, types, drags and opens apps. Move the mouse and it waits for you.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)
 ![Linux](https://img.shields.io/badge/Linux-niri%20%7C%20KDE%20Plasma%20%7C%20Sway-ffbc00)
@@ -23,7 +23,8 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 - **Your real desktop.** Your apps, windows and browser, on Wayland or macOS. No virtual machine and no browser plugin.
 - **Fast.** A look at the screen takes about 50 ms on my PC. One call can carry a whole plan, so the model spends fewer turns.
 - **It clicks by name.** The model can say `click "Continue"` for a button it hasn't seen yet. qwen-hands waits until that button is there, reads the screen and clicks it. On a test desktop, one call books a trip across several pages: 19 steps in about 10 seconds.
-- **You stay in charge.** Move the mouse or press Esc twice and it stops at once. A drag is called off with Esc, and only one AI can act at a time.
+- **You stay in charge.** Move the mouse and it lets go at once, then goes on when you are done. Press Esc twice and it stops. Only one AI can act at a time.
+- **You talk to it on the screen.** It asks there when only you can decide, and says there what it found. Press Ctrl twice to tell it something while it works.
 
 ## Quick start
 
@@ -55,16 +56,34 @@ If that works, give it something to do:
 
 > Open a text editor and write a haiku about my desktop.
 
-Your AI app may ask before it uses a tool. Answer with the keyboard: if you move the mouse, qwen-hands thinks you are taking over.
+Your AI app may ask before it uses a tool. Where there is no banner (see [Desktops](#desktops)) and on a Mac, answer with the keyboard: a movement of the mouse stops the AI there.
 
 Something not working? `./install.sh --check` tells you what is missing and how to fix it.
 
 ## You stay in charge
 
 > [!IMPORTANT]
-> **Move the mouse or press Esc twice** and it stops. While an action is running, any key, click or scroll of yours stops it too. It stays stopped until you press **Enter** in the AI app, at least 3 seconds after its last refused try.
+> **Move the mouse and it waits. Press Esc twice and it stops.** After a stop it does nothing until you press **Enter** in the AI app, at least 3 seconds after its last refused try.
 
-Your own mouse and keyboard keep working the whole time. A small banner shows while the AI has control, with the step it is on (on a Mac: its last key or click). On Linux it also says when you stopped it, and when the task is done it stays 3 more seconds with the number of steps and the time. It does not show while the AI only looks at the screen.
+Your own mouse and keyboard keep working the whole time. A small banner shows while the AI has control, with the step it is on. What happens when you take the mouse, on niri, KDE and Sway:
+
+| You | It |
+|---|---|
+| move the mouse | goes on when you have been still for 1.5 seconds |
+| click or scroll in its window | goes on too, if the window still looks the same. If not, it looks again first |
+| type something, or go to another window | waits until you click **Go on** in the banner, press Ctrl twice or come back to its window |
+| press Ctrl twice while it works | opens a line where you can tell it something. It reads that before it does anything else |
+| press Esc twice | stops |
+
+When the task is done the banner stays 3 more seconds with the number of steps and the time. It does not show while the AI only looks at the screen.
+
+The model doesn't have to do anything for a pause: its call takes a little longer. `QWEN_HANDS_PAUSE=0` brings back the old rule, where a movement stops it. That is also what happens on a Mac, on GNOME, on X11 and without `layer-shell-qt`: there any movement, key, click or scroll during an action is a stop. (On a Mac the banner shows the last key or click.)
+
+## It talks to you on the screen
+
+- **It asks.** A question opens in the banner with a soft sound and up to eight choices. Click one, write your own answer, or press Ctrl twice and use the keyboard. An open menu stays open, because the banner takes the keyboard only when you tell it to.
+- **It answers.** Its closing words stand in the banner. Longer ones stay in a card until you close it.
+- **You reply.** With the [settings for Claude Code](#more) below, the card has a line to write back, and your words go into the chat.
 
 Treat it like handing someone your keyboard: the model can reach whatever you can, and a web page can contain text that tries to trick it. With a cloud model, the pictures of your screen leave your computer. Close what you don't want it to see, and stay near for anything you couldn't undo.
 
@@ -78,13 +97,14 @@ Treat it like handing someone your keyboard: the model can reach whatever you ca
 | `open_app` / `windows` / `focus` | Starts apps, lists windows and switches between them |
 | `elements` | Finds buttons and fields by name and numbers them on the picture |
 | `run_actions` | Does several actions in one call and returns one picture at the end |
+| `ask` | Asks you something on the screen and waits for your answer |
 | `do` | Prepares functions with blanks ("add contact": name, phone, city) and runs them, in one call. After a step that failed, `do(fix=...)` changes only that step and runs the rest. The functions are kept for the next task |
 | `go` | Goes to a button or menu entry that isn't in view, along ways it learned from earlier clicks, and checks every screen on the way |
 | `run_code` | Runs a short Python program the model wrote, in a sandbox without network or access to your home folder. Good ones can be saved and reused |
 | `replay` | Saves the steps of a task that worked and does them again without the model. It finds each button by its label, and stops if that label isn't there |
 | `set_speed` | From `instant` to `slow`, which glides so you can follow it |
 
-Every action can return a fresh picture in the same call, so the model doesn't have to ask for one. The last call of a task can say which words will prove that it worked (`finish`), so no extra look is needed.
+Every action can return a fresh picture in the same call, so the model doesn't have to ask for one. The last call of a task can say which words will prove that it worked (`finish`), so no extra look is needed. A remark for you (`say`) travels with any plan and costs no extra turn.
 
 What `do` and `go` learn stays on your computer, in `~/.local/share/qwen-hands`.
 
@@ -131,8 +151,8 @@ Good to know:
 | Desktop | State |
 |---|---|
 | niri | Works. I use it every day |
-| KDE Plasma 6 | New. Pictures, windows and the popup work in a test session; mouse and typing haven't been tried on a real one yet. Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
-| Sway | Pictures, windows and elements work in a test session |
+| KDE Plasma 6 | New. Pictures, windows, the banner and its questions work in a test session; mouse and typing haven't been tried on a real one yet. Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
+| Sway | Pictures, windows, elements, the banner and its questions work in a test session |
 | Hyprland, X11 | Written, not tried on a real one yet |
 | macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac with macOS 27, the only one tried. A second display and other Spaces haven't been tried |
 
@@ -167,7 +187,7 @@ macOS gives permissions to the app the server runs in, so to your terminal, and 
 
 ## How it works
 
-<p align="center"><img src="docs/how-it-works.svg" width="820" alt="Your model calls qwen_hands.py over MCP. It takes screenshots to see, uses a virtual mouse and keyboard to act, and asks the desktop for its windows and buttons. Moving the mouse or pressing Esc twice stops it."></p>
+<p align="center"><img src="docs/how-it-works.svg" width="820" alt="Your model calls qwen_hands.py over MCP. It takes screenshots to see, uses a virtual mouse and keyboard to act, and asks the desktop for its windows and buttons. Moving the mouse makes it wait, pressing Esc twice stops it."></p>
 
 I built it to let [Qwen](https://github.com/QwenLM/qwen-code), running on my own GPU, use my real desktop. That's where the name comes from.
 
@@ -211,7 +231,7 @@ For AI apps that take JSON settings:
 <summary><b>When something is wrong</b></summary>
 
 - **"The stop watcher is not running":** log out and back in. The `input` group only counts from your next login. On a Mac: allow your terminal under Input Monitoring, then quit it and open it again.
-- **Every call says you took over:** you stopped it earlier, maybe without meaning to: moving the mouse to click "Allow" in your AI app counts. Wait three seconds, press Enter in the AI app and ask again.
+- **Every call says you took over:** you stopped it earlier, maybe without meaning to: on a Mac, or without the banner, moving the mouse to click "Allow" in your AI app counts. Wait three seconds, press Enter in the AI app and ask again.
 - **The model says it got no picture:** the model and the app both have to handle pictures. A local model needs its vision part (the `mmproj` file in llama.cpp).
 - **KDE doesn't give pictures or windows:** run `./install.sh` again, then log out and in.
 - **You moved the folder:** run `./install.sh` again and connect your AI app again.
@@ -231,7 +251,9 @@ Environment variables for the server:
 | `QWEN_HANDS_SPEED` | `instant`, `fast` (default), `normal` or `slow` |
 | `QWEN_HANDS_MAX_SIDE` | Longest side of a picture in pixels, 1280 by default |
 | `QWEN_HANDS_CUE_IDLE` | Seconds without an action until the banner says "Idle" and leaves, 30 by default |
-| `QWEN_HANDS_NO_CUE=1` | No popup |
+| `QWEN_HANDS_NO_CUE=1` | No banner, so no pause and no questions on the screen either |
+| `QWEN_HANDS_PAUSE=0` | Moving the mouse stops the AI for good, as it used to |
+| `QWEN_HANDS_SOUND=0` | No sound with a question |
 | `QWEN_HANDS_SHOW=1` | For demos: outlines what is clicked next and moves the pointer slowly enough to follow |
 | `QWEN_HANDS_TESSDATA` | Folder with Tesseract's language data, if it isn't in the usual place |
 | `QWEN_HANDS_TIMING` | Path of a file that gets one line per call: how long it took and on what |
@@ -251,35 +273,42 @@ For the hidden desktop (`qh_hidden.py`):
 | `QWEN_HANDS_HIDDEN_X=1` | The graphics card draws, even when no window shows it. For games |
 | `QWEN_HANDS_HIDDEN_FILM` | A folder that gets a picture of every change, at most ten a second |
 
-**Two settings for Claude Code.** They save the first look and the last answer of a task. In my test (three rounds of 20 small jobs) the jobs took about 10% less time. The first one sends the words of the window in front along with your request, only when you mention qwen-hands or it acted in the last 10 minutes. The second one ends the turn as soon as the end of the task is proven. Add them to `~/.claude/settings.json`:
+**Settings for Claude Code.** They save the first look and the last answer of a task, show the answer on the screen and let you reply there. In my test (three rounds of 20 small jobs) the first two made the jobs about 10% faster. Add them to `~/.claude/settings.json`, with the path of your qwen-hands folder in both `command` lines:
 
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [{"hooks": [{
-      "type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
-      "input": {"event": "request", "prompt": "${prompt}"}, "timeout": 10
-    }]}],
-    "PostToolUse": [{"matcher": "mcp__qwen-hands__(run_actions|do)", "hooks": [{
-      "type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
-      "input": {"event": "after"}, "timeout": 10
-    }]}]
+    "UserPromptSubmit": [{"hooks": [
+      {"type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+       "input": {"event": "request", "prompt": "${prompt}"}, "timeout": 10}
+    ]}],
+    "PostToolUse": [{"matcher": "mcp__qwen-hands__(run_actions|do)", "hooks": [
+      {"type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+       "input": {"event": "after", "session": "${session_id}"}, "timeout": 10},
+      {"type": "command", "command": "python3 /path/to/qwen-hands/qh_reply.py",
+       "asyncRewake": true, "timeout": 86400}
+    ]}],
+    "Stop": [{"hooks": [
+      {"type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+       "input": {"event": "stop", "text": "${last_assistant_message}", "session": "${session_id}"}, "timeout": 10},
+      {"type": "command", "command": "python3 /path/to/qwen-hands/qh_reply.py",
+       "asyncRewake": true, "timeout": 86400}
+    ]}],
+    "Interrupt": [{"hooks": [
+      {"type": "mcp_tool", "server": "qwen-hands", "tool": "hook",
+       "input": {"event": "interrupt"}, "timeout": 10}
+    ]}]
   }
 }
 ```
 
-An AI app doesn't tell its MCP servers when a task is over, so the banner says "Done" when the app closes. To see it after every task in Claude Code on Linux, add this hook to `~/.claude/settings.json`:
+- `UserPromptSubmit` sends the words of the window in front along with your request, only when you mention qwen-hands or it acted in the last 10 minutes.
+- `PostToolUse` ends the turn as soon as the end of the task is proven.
+- `Stop` tells qwen-hands that the turn is over: the banner says "Done" or shows the answer. Without it, an AI app doesn't tell its MCP servers when a task is over.
+- `qh_reply.py` waits in the background while an answer is on the screen and hands your reply to Claude. In the chat you then see "Stop hook feedback" instead of your words.
+- `Interrupt` takes a question away when you press Esc in the chat.
 
-```json
-{
-  "hooks": {
-    "Stop": [{"hooks": [{
-      "type": "command",
-      "command": "pkill -USR1 -P $PPID -f 'qwen_hands[.]py' || true"
-    }]}]
-  }
-}
-```
+In other AI apps the answer appears when the model uses `finish`, and there is no line to reply. A question that takes longer than the app waits for a tool stays on the screen, and your answer goes along with the next call.
 
 </details>
 
@@ -291,7 +320,7 @@ python3 runtests.py # all tests, a minute or two
 python3 bench.py    # how long each tool takes
 ```
 
-The tests never touch your mouse. To add a desktop, add one class to `qh_desktop.py`. `gym/simdesk.py` is a pretend desktop with real windows, so a model can work in it while you keep using your computer. `python3 gym/ask.py results` lets Claude do five everyday tasks there and measures time and mistakes. `run_code` and `replay` are off for that, so the model chooses every step itself. It needs PySide6 and uses your Claude plan.
+The tests never touch your mouse. To add a desktop, add one class to `qh_desktop.py`. `gym/simdesk.py` is a pretend desktop with real windows, so a model can work in it while you keep using your computer. `python3 gym/ask.py results` lets Claude do five everyday tasks there and measures time and mistakes. `run_code` and `replay` are off for that, so the model chooses every step itself. It needs PySide6 and uses your Claude plan. `python3 gym/pause.py` and `python3 gym/talk.py` play a user who takes the mouse, answers and replies, with real windows on the hidden desktop.
 
 </details>
 

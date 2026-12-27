@@ -165,7 +165,8 @@ class HandshakeTests(unittest.TestCase):
 
     def test_tool_list_has_piece1_tools(self):
         resp = self.s.request("tools/list")
-        names = [t["name"] for t in resp["result"]["tools"]]
+        names = [t["name"] for t in resp["result"]["tools"]
+                 if t["name"] != "ask"]  # not everywhere: test_talk.py
         self.assertEqual(names, ["look", "windows", "focus", "open_app",
                                  "move", "click", "elements", "drag",
                                  "scroll", "replay", "set_speed", "type_text",

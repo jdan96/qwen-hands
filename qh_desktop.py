@@ -24,6 +24,7 @@ Backends: niri, sway, hyprland, x11, kde, gnome, macos. QWEN_HANDS_DESKTOP picks
 one; otherwise detect() reads the session's environment.
 """
 
+import fcntl
 import io
 import json
 import os
@@ -31,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 TIMEOUT_S = 10
 
@@ -457,7 +459,21 @@ class KDE(_FullScreenshot):
             f.write(text)
             f.flush()
             try:
-                return self._helper.script(f.name)
+                # KWin numbers a script by how many there are: two servers
+                # that ask at once would get the same number, and one of them
+                # no answer
+                with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or
+                                       tempfile.gettempdir(),
+                                       "qwen-hands-kwin.lock"), "w") as alone:
+                    fcntl.flock(alone, fcntl.LOCK_EX)
+                    for again in (True, True, False):
+                        try:
+                            return self._helper.script(f.name)
+                        except Exception as e:
+                            # the one before is not quite gone yet
+                            if not again or "No such object" not in str(e):
+                                raise
+                            time.sleep(0.01)
             except Exception as e:
                 raise RuntimeError("KWin script failed: %s" % e)
 

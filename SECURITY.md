@@ -8,4 +8,4 @@ qwen-hands gives an AI model your real mouse and keyboard, so please report anyt
 
 Report it privately under **Security > Report a vulnerability** on GitHub. I'll answer there.
 
-An AI model that does something unwise while it is allowed to act is not a bug in qwen-hands. Watch it, and move the mouse to stop it.
+An AI model that does something unwise while it is allowed to act is not a bug in qwen-hands. Watch it, and press Esc twice to stop it.

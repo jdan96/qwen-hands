@@ -273,12 +273,14 @@ def _kill(proc):
 
 
 def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
-        max_calls=DEFAULT_MAX_CALLS, stopped=lambda: False, skills=None):
+        max_calls=DEFAULT_MAX_CALLS, stopped=lambda: False, skills=None,
+        waited=lambda: 0.0):
     """Run `code` in the box. `handler(name, args)` serves each api call and
     returns something JSON-serializable (or raises to report an error).
     `names` lists the api functions the program may call. `stopped()` is
     checked before every call and while waiting; True ends the run at once,
-    and so does a text, which says why when it was not the user.
+    and so does a text, which says why when it was not the user. waited():
+    seconds so far that do not count, because the user had the mouse.
 
     Returns {"ok", "output", "calls", "seconds", "reason"} where reason is
     "done", "error", "timeout", "stopped", "budget" or "unavailable".
@@ -340,7 +342,7 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
             if why:
                 reason = "stopped"
                 break
-            left = timeout_s - (time.monotonic() - started)
+            left = timeout_s + waited() - (time.monotonic() - started)
             if left <= 0:
                 reason = "timeout"
                 break

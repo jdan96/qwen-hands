@@ -24,8 +24,9 @@ Next:
       Qwen Code:    qwen mcp add --scope user qwen-hands $SHOWN "$HERE/qwen_hands.py"
       Codex:        codex mcp add qwen-hands -- $SHOWN "$HERE/qwen_hands.py"
  2. Open it and ask:  Use qwen-hands to list my open windows.
- 3. When it asks whether it may use a tool, answer with the keyboard:
-    moving the mouse, or pressing Esc twice, stops the AI.
+ 3. Press Esc twice to stop it. Move the mouse and it waits. Without the
+    banner, as on a Mac, moving the mouse stops it too: when your app asks
+    whether it may use a tool, answer with the keyboard there.
 To test your mouse and the stop first (the pointer moves for 3 seconds):
       $SHOWN check.py --mouse
 DONE

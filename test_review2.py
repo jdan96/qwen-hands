@@ -345,6 +345,18 @@ class KDETests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             d.focus(1)
 
+    def test_a_script_that_came_too_early_is_run_again(self):
+        """Another server's was not quite gone from KWin yet."""
+        d = self.kde([["{a}"]])
+        for error, tries in (("No such object path '/Scripting/Script1'", 3),
+                             ("the KWin script did not answer", 1)):
+            script = mock.Mock(side_effect=RuntimeError(error))
+            with mock.patch.object(self.kwin, "script", script), \
+                    self.assertRaises(RuntimeError):
+                d.windows()
+            self.assertEqual(script.call_count, tries)
+        self.assertEqual(len(d.windows()), 1)
+
     def test_pictures_and_screens(self):
         d = self.kde([["{a}"]])
         self.assertEqual(d.capture(0, 0, 4, 2)[:11], b"P6\n4 2\n255\n")
