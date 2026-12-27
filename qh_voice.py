@@ -60,7 +60,7 @@ class Ears:
     """One listening. on(event) gets the lines of qh_ears.py as dicts, in a
     thread of its own; the last one is "final", "error" or "ended"."""
 
-    def __init__(self, on, file=None):
+    def __init__(self, on, file=None, more=()):
         python, model = ears_place()
         for path in (python, model):
             if not os.path.exists(path):
@@ -68,7 +68,7 @@ class Ears:
                     path, os.path.join(HERE, "qh_talk.py")))
         self.p = subprocess.Popen(
             [python, os.path.join(HERE, "qh_ears.py"), model, "--threads",
-             str(THREADS)] + (["--file", file] if file else []),
+             str(THREADS), *(["--file", file] if file else []), *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, bufsize=1)
         threading.Thread(target=self._run, args=(on,), daemon=True).start()
@@ -104,8 +104,9 @@ def show_nothing(state, text="", sure=0):
     state "listening": the microphone is open; text is what was heard so far,
                        of which the first `sure` letters will stay
           "heard":     the key is up, the microphone closed; the final text
-          "doing":     what is being done for it, or the AI's last word
-          "off":       nothing (more) to show; text says why, or is empty"""
+          "doing":     what is being done for it without the AI
+          "done":      that is finished; or the AI's last word on it
+          "off":       nothing to show; text says why, or is empty"""
 
 
 def show_in_terminal(state, text="", sure=0, out=sys.stderr):
@@ -113,8 +114,8 @@ def show_in_terminal(state, text="", sure=0, out=sys.stderr):
     if state == "listening":
         line = "\r\033[K( ) %s\033[2m%s\033[0m" % (text[:sure], text[sure:])
     else:
-        line = "\r\033[K%s %s\n" % ({"heard": " > ", "doing": " = "}.get(
-            state, " . "), text)
+        line = "\r\033[K%s %s\n" % ({"heard": " > ", "doing": "...",
+                                      "done": " = "}.get(state, " . "), text)
     out.write(line)
     out.flush()
 
@@ -174,12 +175,17 @@ class Voice:
             try:
                 job(*args)
             except Exception as e:  # the next sentence must still work
-                self.show("off", "%s: %s" % (type(e).__name__, e))
+                self.tell("off", "%s: %s" % (type(e).__name__, e))
             finally:
                 jobs.task_done()
 
     def _soon(self, job, *args):
         self._jobs.put((job, args))
+
+    def tell(self, state, *more):
+        """To the bubble. While the microphone is open it says only that."""
+        if state == "listening" or self.state == "idle":
+            self.show(state, *more)
 
     # -- the key --
 
@@ -238,10 +244,10 @@ class Voice:
             s.ears = self.ears_for(lambda event: self._soon(
                 self._heard, s, event), **({"file": file} if file else {}))
         except OSError as e:
-            self.show("off", str(e))
+            self.tell("off", str(e))
             return
         self.now, self.state = s, "held"
-        self.show("listening")
+        self.tell("listening")
         eyes = self.hands.eyes()
         if eyes:
             s.follow = qh_where.Follow(
@@ -266,7 +272,7 @@ class Voice:
         s = self._close()
         s.over = True
         s.ears.cancel()
-        self.show("off")
+        self.tell("off")
 
     def _silent(self, s):
         if s is self.now and self.state == "open" and not s.steps.heard:
@@ -277,7 +283,7 @@ class Voice:
         if s.over:
             return
         if kind == "text" and s is self.now:
-            self.show("listening", event["text"], event["sure"])
+            self.tell("listening", event["text"], event["sure"])
             step = s.steps.feed(event["text"])
             if step:
                 self._start(s, step)
@@ -288,7 +294,7 @@ class Voice:
             if kind == "final":
                 self._said(s, event)
             else:
-                self.show("off", event.get("text", "the listener ended"))
+                self.tell("off", event.get("text", "the listener ended"))
 
     # -- doing it --
 
@@ -296,22 +302,27 @@ class Voice:
         note = Note(step)
         note.failed = failed
         s.notes.append(note)
-        self.show("doing", "%s %s" % (step.kind, step.name))
+        self.tell("doing", "%s %s" % (step.kind, step.name))
         self.hands.start(step, lambda ok, text: self._soon(
-            self._done, note, ok, text))
+            self._done, s, note, ok, text))
 
-    def _done(self, note, ok, text):
+    def _done(self, s, note, ok, text):
         note.ok, note.text = ok, text
         if not ok and note.failed:
             note.failed()
+        elif ok and s.over and s.steps.complete and note is s.notes[-1]:
+            self._finished(note)
+
+    def _finished(self, note):
+        self.tell("done", "%s %s" % (note.step.kind, note.step.name))
 
     def _said(self, s, event):
         text = event["text"].strip()
         self.used = self.clock()
         if not text:
-            self.show("off")
+            self.tell("off")
             return
-        self.show("heard", text, len(text))
+        self.tell("heard", text, len(text))
 
         def ask():
             self._asks.put((self._ask, (s, text, event)))
@@ -322,6 +333,8 @@ class Voice:
             s.notes[-1].failed = ask
             if s.notes[-1].ok is False:
                 ask()
+            elif s.notes[-1].ok:
+                self._finished(s.notes[-1])
         else:
             if qh_early.corrects(text):
                 self.hands.stop()
@@ -457,18 +470,13 @@ class Hands:
         return qh_early.Names(found)
 
     def controls(self):
-        """{words in the window in front: where they are}. The same words
-        twice are nobody's name."""
+        """The words in the window in front. The same words twice are
+        nobody's name."""
         self.q.front_rect(self.ctx)  # raises when it is the chat itself
-        f = self.q.finder(self.ctx)
-        pieces, found = f.see(), []
-        scale = f.whole[1]
-        for p in pieces:
-            name = p.text.strip()
-            if p.conf >= 55 and 2 <= len(name) <= 48:
-                found.append((name, (name, (p.x + p.w / 2) / scale,
-                                     (p.y + p.h / 2) / scale)))
-        return qh_early.Names(found)
+        return qh_early.Names([
+            (p.text.strip(), (p.text.strip(), p.x, p.y))
+            for p in self.q.finder(self.ctx).see()
+            if p.conf >= 55 and 2 <= len(p.text.strip()) <= 48])
 
     def eyes(self):
         if not isinstance(self.ctx.get("capture"), self.q.CaptureAdapter):
@@ -549,11 +557,8 @@ class Hands:
             return ok, text
         if step.kind == "switch":
             return self._call("focus", id=step.value, look_after=False)
-        name, x, y = step.value
-        if step.kind == "point":
-            x, y = self.in_picture(x, y)
-            return self._call("move", x=x, y=y)
-        return self._call("click", text=name, wait_ms=300, look_after=False)
+        return self._call("click", text=step.value[0], wait_ms=300,
+                          look_after=False)
 
 
 # ---- inside the server of a running chat --------------------------------------

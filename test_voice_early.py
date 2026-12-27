@@ -69,11 +69,11 @@ class StepTests(unittest.TestCase):
         self.assertEqual(step("Open Visual Studio"), ("open", "vs", True))
 
     def test_controls_and_windows(self):
-        self.assertEqual(step("Click on save."), ("point", 20, True))
-        self.assertEqual(step("Haz clic en guardar."), ("point", 24, True))
-        self.assertEqual(step("Press the up button"), ("point", 25, True))
+        self.assertEqual(step("Click on save."), ("click", 20, True))
+        self.assertEqual(step("Haz clic en guardar."), ("click", 24, True))
+        self.assertEqual(step("Press the up button"), ("click", 25, True))
         self.assertEqual(step("Go to settings and turn on the dark theme"),
-                         ("point", 23, False))
+                         ("click", 23, False))
         self.assertEqual(step("Muda para o Discord."), ("switch", 10, True))
         self.assertIsNone(step("Click edit"), "two of that name")
 
@@ -149,16 +149,14 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.heard("Click", final="Click save and then "
                                     "delete the first one"), ([None], None))
 
-    def test_in_front_of_it_first_then_the_click(self):
+    def test_a_click_waits_for_the_end(self):
         ears = Listener(HERE)
-        self.assertIsNone(ears.feed("Click on save"))
-        self.assertEqual(ears.feed("Click on save")[:2], ("point", "Save"))
-        self.assertIsNone(ears.feed("Click on save"))
+        for _ in range(3):
+            self.assertIsNone(ears.feed("Click on save"))
         self.assertEqual(ears.feed("Click on save.", over=True)[:2],
                          ("click", "Save"))
         self.assertTrue(ears.complete)
         ears = Listener(HERE)
-        ears.feed("Click on save"), ears.feed("Click on save")
         self.assertIsNone(ears.feed("Click on save and close it.", over=True))
         self.assertFalse(ears.complete)
 

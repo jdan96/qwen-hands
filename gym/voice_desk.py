@@ -8,11 +8,12 @@ VOICE_PORT  a socket file. The server then runs with its real main loop and
                 {"hear": "speech.wav"}    as if the talk key went down now
                 {"pointer": [x, y]}       the user's pointer is there
             Lines from it: {"show": [...]} what the bubble would show,
-            {"heard": {...}} from the listener, {"send": text} for the AI;
-            each has "t".
+            {"heard": {...}} from the listener, {"step": [kind, name]} done
+            without the AI, {"send": text} for the AI; each has "t".
 VOICE_WAY   "channel": the text goes into the running chat instead"""
 import json
 import os
+import signal
 import socket
 import sys
 import threading
@@ -58,6 +59,12 @@ def with_voice(q, ctx, inp, out):
         _old(server, ctx, jobs, stdout_lock)
         voice = ctx["voice"]
         voice.ears_for = Ears
+        start = voice.hands.start
+
+        def step_too(step, then):
+            tell(step=step[:2])
+            start(step, then)
+        voice.hands.start = step_too
         if os.environ.get("VOICE_WAY") != "channel":
             voice.send = lambda text: tell(send=text)
 
@@ -75,6 +82,7 @@ def with_voice(q, ctx, inp, out):
     q.make_context = lambda path: ctx
     q.start_evdev_watcher = lambda ctx: None  # never the real keyboard
     os.environ.pop("QWEN_HANDS_FAKE", None)
+    signal.signal = lambda *a: None  # the main thread belongs to Qt here
     q.main([])
 
 

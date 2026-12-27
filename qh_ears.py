@@ -2,7 +2,9 @@
 first moment, loads the model meanwhile, and shows the words while they are
 being said. Nothing leaves the PC and no sound is written to disk.
 
-    PYTHON qh_ears.py MODEL.gguf [--threads 3] [--file SPEECH.wav]
+    PYTHON qh_ears.py MODEL.gguf [--threads 3]
+For tests: --file SPEECH.wav in place of the microphone, --keep FILE.wav to
+write down what was recorded.
 
 It needs numpy and transcribe-cpp (MIT), so it runs in a Python of its own,
 not in that of the server. On stdin, one line:
@@ -160,6 +162,14 @@ class File:
         self.off = True
 
 
+def keep(sound, path):
+    with wave.open(path, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(RATE)
+        f.writeframes((sound.part(0, sound.n) * 32767).astype("<i2").tobytes())
+
+
 class Reader:
     """The model, and what it has read of this sentence."""
 
@@ -228,6 +238,7 @@ def main():
     p.add_argument("model")
     p.add_argument("--threads", type=int, default=3)
     p.add_argument("--file")
+    p.add_argument("--keep")
     a = p.parse_args()
     source = File(a.file) if a.file else Microphone()  # first of all
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
@@ -270,6 +281,8 @@ def main():
         source.stop()
         if called_off:
             return
+        if a.keep:
+            keep(sound, a.keep)
         n = sound.n
         if sound.speech() and n > reader.read_to and not (
                 reader.read_to and sound.quiet(reader.read_to, n)):

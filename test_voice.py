@@ -211,6 +211,22 @@ class SentenceTests(Base):
         self.assertEqual(self.hands.did, [("click", "Save")])
         self.assertEqual(self.sent, [])
 
+    def test_what_was_done_without_the_ai_is_shown(self):
+        for texts in (["Click on save."], ["Open Firefox"] * 3):
+            self.speak(*texts)
+            self.assertEqual([a[0] for a in self.shown[-2:]], [
+                "doing" if len(texts) == 1 else "heard", "done"])
+
+    def test_an_open_microphone_is_always_shown(self):
+        self.hands.hold = []
+        first = self.speak("Click on save.")
+        self.press(True)
+        self.hands.hold[0](True, "")
+        first.final("late")
+        self.voice.tell("done", "the AI's last word")
+        self.settle()
+        self.assertEqual(self.shown[-1], ("listening",))
+
     def test_it_starts_while_they_speak_and_the_ai_does_the_rest(self):
         self.speak("Open Firefox", "Open Firefox and look",
                    "Open Firefox and look for flights")

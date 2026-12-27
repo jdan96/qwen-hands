@@ -65,7 +65,7 @@ def make(out, *folders):
 def check(out, *models):
     import qh_this
     import transcribe_cpp
-    from voice_engines import plain, sound
+    from voice_engines import sound
     transcribe_cpp.set_log_callback(lambda *a: None)
     with open(os.path.join(out, "clips.json"), encoding="utf-8") as f:
         clips = json.load(f)

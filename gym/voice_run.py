@@ -93,7 +93,7 @@ def run(out, models, clips, number, tasks):
         "--append-system-prompt", qh_voice.SPOKEN, "--disallowedTools",
         "mcp__qwen-hands__run_code,mcp__qwen-hands__replay"])
     chat.start()
-    rows, want = [], dict(voice_ways.START)
+    rows = []
     try:
         desk.connect()
         time.sleep(6)  # the program is up, the chat is ready
@@ -101,7 +101,8 @@ def run(out, models, clips, number, tasks):
             path = os.path.join(clips, clip)
             with open(os.path.join(clips, "clips.json")) as f:
                 c = next(c for c in json.load(f) if c["file"] == clip)
-            want = change(want)
+            before = voice_ways.state(desk.log) or voice_ways.START
+            want = change(before)
             at = len(desk.lines)
             notes.done.clear()
             desk.tell(hear=os.path.abspath(path))
@@ -118,9 +119,8 @@ def run(out, models, clips, number, tasks):
                 time.sleep(1.5)
             time.sleep(0.4)
             pressed = voice_ways.clicks(desk.events, began)
-            early = [m["show"][1] for m in desk.lines[at:]
-                     if m.get("show") and m["show"][0] == "doing" and
-                     m["t"] < up]
+            early = [m["step"] for m in desk.lines[at:]
+                     if "step" in m and m["t"] < up]
             rows.append({
                 "clip": clip, "text": c["text"],
                 "heard": final["heard"]["text"], "ai": bool(asked),
@@ -130,7 +130,8 @@ def run(out, models, clips, number, tasks):
                 "last_s": round(pressed[-1] - up, 2) if pressed else None,
                 "after_last_sound_s": round(
                     pressed[0] - began - c["end"], 2) if pressed else None,
-                "early": early, "right": voice_ways.state(desk.log) == want})
+                "early": early, "right": voice_ways.right(
+                    voice_ways.state(desk.log), want, before)})
             print("%-24s text %5.2f s, first click %5s s, last %5s s after "
                   "the key went up  %s  %s  %r" % (
                       clip, rows[-1]["text_s"], rows[-1]["click_s"],
@@ -161,12 +162,13 @@ def main():
     for number in range(a.first, a.first + a.n):
         run(out, a.models, a.clips, number, tasks)
     rows = voice_ways.read(os.path.join(out, "voice.jsonl"))
-    for ai in (False, True):
-        mine = [r for r in rows if r["ai"] == ai and r["click_s"]]
+    for name in ("direct", "through the AI"):
+        mine = [r for r in rows if r["ai"] == (name != "direct") and
+                r["click_s"]]
         if mine:
             print("%s: %d tries, key up to text %.2f s, to first click %.2f s "
                   "(%.2f to %.2f), right %d" % (
-                      "through the AI" if ai else "direct", len(mine),
+                      name, len(mine),
                       statistics.median(r["text_s"] for r in mine),
                       statistics.median(r["click_s"] for r in mine),
                       min(r["click_s"] for r in mine),

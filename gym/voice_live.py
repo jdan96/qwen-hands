@@ -19,8 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
 import voice_calm  # noqa: E402,F401  (3 threads at the lowest priority)
 import qh_early  # noqa: E402
-from voice_engines import errors, named, plain, understood  # noqa: E402
 from voice_lines import NAMES  # noqa: E402
+from voice_text import errors, named, plain, understood  # noqa: E402
 
 NAMED = {"program": qh_early.Names((n[0], n[0]) for n in NAMES),
          "window": qh_early.Names({"Discord": 1}),

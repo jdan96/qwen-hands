@@ -1,12 +1,12 @@
-"""What can be done before the AI has read the sentence: harmless steps that
-are certain. "Open Firefox and look for ..." starts Firefox while the rest is
+"""What can be done without waiting for the AI: harmless steps that are
+certain. "Open Firefox and look for ..." starts Firefox while the rest is
 still being said; "click Save" needs no AI when Save is there just once.
 
     step = first_step(words, names)      -> Step or None
         words: the text heard so far; names: {"program": Names, "window":
         Names, "control": Names}
-    step.kind   "open", "switch", "point" (go in front of it) or "stop"
-    step.whole  the sentence says nothing else: then "point" becomes "click"
+    step.kind   "open", "switch", "click" or "stop"
+    step.whole  the sentence says nothing else
 
 What sends, deletes or pays is never a step: it waits for the end of the
 sentence and goes through the AI. So does everything that is not certain.
@@ -202,8 +202,8 @@ def first_step(text, names, loose=True):
     for kind, phrases, where in (
             ("open", OPEN, ("program",)),
             ("switch", SWITCH, ("window",)),
-            ("point", PRESS, ("control",)),
-            ("point", GO, ("window", "control"))):
+            ("click", PRESS, ("control",)),
+            ("click", GO, ("window", "control"))):
         n = start_of(words, phrases)
         rest = words[n:]
         if not n and kind == "open" and words and loose:
@@ -249,16 +249,15 @@ class Listener:
 
     def feed(self, text, over=False):
         """A Step to take now, or None. Before the end there is at most one,
-        and it changes nothing: "click Save" goes in front of the button
-        ("point") and becomes a "click" when the sentence is over and said
-        nothing else."""
+        and it only opens something or brings it to the front; the others
+        wait until the sentence is over and has said nothing else."""
         step = first_step(text, self.names, self.loose)
         self.heard = self.heard or bool(text.strip())
         if not over:
             now = step and (step.kind, step.name)
             same, self.last = step and self.last == now, now
-            if self.done or not same or step.kind == "stop" or \
-                    step.whole and self._may_go_on(step):
+            if self.done or not same or step.kind not in (
+                    "open", "switch") or step.whole and self._may_go_on(step):
                 return None
             self.done = step
             return step
@@ -267,8 +266,6 @@ class Listener:
         if self.done and (step.kind, step.name) != self.done[:2]:
             return None  # it did something else: the AI sorts that out
         self.complete = True
-        if step.kind == "point":
-            return step._replace(kind="click")
         return None if self.done else step
 
     def _may_go_on(self, step):

@@ -119,7 +119,7 @@ class Session:
                  stay=STAY_S, cwd=None, more=(), program="claude"):
         import qh_chat
         qh_voice.session = self
-        self.key, self.show, self.stay = key, show, stay
+        self.key, self.stay = key, stay
         self.line, self.hands = Line(), Later()
         config = json.dumps({"mcpServers": {"qwen-hands": {
             "command": sys.executable, "alwaysLoad": True, "args": [
@@ -144,7 +144,7 @@ class Session:
         """The key may have gone up before anybody watched it: a tap."""
         while not ctx.get("watching"):
             time.sleep(0.01)
-        if not is_down(self.key):
+        if self.voice.down and not is_down(self.key):
             self.voice.tapped()
 
     def send(self, text):
@@ -159,7 +159,7 @@ class Session:
     def _on_chat(self, kind, data, when):
         self.voice.used = time.monotonic()
         if kind == "result":
-            self.show("doing", (data.get("result") or "").strip()[:300])
+            self.voice.tell("done", (data.get("result") or "").strip())
 
     def wait(self):
         """Until nobody has said anything for a while; then all of it ends."""
@@ -254,6 +254,8 @@ def setup():
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--key", help="the key that started this, e.g. KEY_F13")
+    p.add_argument("--ready", action="store_true", help="start everything "
+                   "now, but listen only when the key is pressed")
     p.add_argument("--setup", action="store_true")
     a = p.parse_args(argv)
     if a.setup:
@@ -263,7 +265,8 @@ def main(argv=None):
     if not alone():
         return None
     session = Session(a.key)
-    session.voice.begin()  # the key is down now: listen first
+    if not a.ready:
+        session.voice.begin()  # the key is down now: listen first
     session.chat.start()
     sys.stdin = sys.stdout = session.line
     import qwen_hands

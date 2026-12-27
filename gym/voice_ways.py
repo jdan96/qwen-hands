@@ -90,6 +90,16 @@ def wave_s(path):
         return f.getnframes() / f.getframerate()
 
 
+def right(got, want, before):
+    """The right things, and saved when that was asked for; saving a change
+    without being asked is no mistake."""
+    if not got:
+        return False
+    asked = want["saved"] > before["saved"]
+    return dict(got, saved=0) == dict(want, saved=0) and (
+        got["saved"] > before["saved"] or not asked)
+
+
 def clicks(events, since):
     return [e["t"] for e in read(events)
             if e["kind"] == "press" and e["t"] >= since]
@@ -154,7 +164,7 @@ def first_step(text):
 
 def one(way, out, number):
     order = [(number + k) % 3 for k in range(3)]
-    want, rows = dict(START), []
+    rows = []
     chat = None
     more = ["--settings", HOOKS, "--disallowedTools",
             "mcp__qwen-hands__run_code,mcp__qwen-hands__replay"]
@@ -168,11 +178,11 @@ def one(way, out, number):
             notes = Notes()
             chat = (Once if way == "new" else qh_chat.Chat)(
                 config, notes, cwd=folder, more=more)
-            want = dict(START)
             if way != "new":
                 chat.start()
                 time.sleep(9)  # long since ready when the sentence ends
-        want = CHANGES[which](want)
+        before = state(log) or START
+        want = CHANGES[which](before)
         notes.done.clear()
         notes.first_step = None
         said = time.monotonic()
@@ -190,7 +200,8 @@ def one(way, out, number):
             "last_s": round(pressed[-1] - said, 2) if pressed else None,
             "end_s": end and round(end - said, 2),
             "step_s": notes.first_step and round(notes.first_step - said, 2),
-            "right": state(log) == want, "usd": getattr(notes, "usd", None)})
+            "right": right(state(log), want, before),
+            "usd": getattr(notes, "usd", None)})
         print("%(way)-8s %(place)d  text to first click %(click_s)5s s, last "
               "%(last_s)5s s, answer over %(end_s)5s s  %(right)s  %(ask)s"
               % rows[-1], flush=True)
