@@ -182,29 +182,82 @@ def _parted(p, boxes, scale):
 
 def _at_marks(rgb, p, scale, np):
     """Boxes to tick in one row, whose words were read as one line: a text for
-    each. The box itself may have been read as a letter."""
-    words, out, end = p.words, [], len(p.words)
+    each. The box itself may have been read as a letter or a sign, which also
+    makes the line higher than its letters, or as the first letter of the word
+    behind it."""
+    words, middle, marks, tall = p.words, p.y + p.h / 2.0, [], []
+    if len(words) < 2:
+        return [p]
+
+    def letters(but):
+        """How high the letters of this line are, without that word."""
+        if not tall:
+            rest = [w for n, w in enumerate(words) if n != but]
+            high = max([b[3] for w in rest for b in _blobs(
+                rgb, w[1], w[1] + w[2], middle, scale, np, 9)[0]] or [99])
+            tall.append(high if any(c.isupper() or c.isdigit() or c in
+                                    "bdfhklt" for w in rest for c in w[0])
+                        else 1.4 * high)  # "a", "on": only small letters
+        return tall[0]
+
     for n in range(len(words) - 1, 0, -1):
-        if n >= end:
-            continue
         for last, room in ((n - 1, 1.4), (n - 2, 2.2)):
             left = words[last][1] + words[last][2] if last >= 0 else 0
-            if last < 0 or words[n][1] - left < room * max(12 * scale, p.h) \
-                    or last < n - 1 and len(words[n - 1][0]) > 2:
+            gap = words[n][1] - left
+            if last < 0 or gap < MARK[0] * scale or \
+                    last < n - 1 and len(words[n - 1][0]) > 2:
                 continue
-            mark = _mark(rgb, words[n][1], p.y + p.h / 2.0, scale, np)
+            mark = _mark(rgb, words[n][1], middle, scale, np)
             if mark and mark[0][0] >= left and (
-                    last == n - 1 or mark[0][2] >= 0.7 * words[n - 1][2]):
-                out.append((n, end))
-                end = last + 1
-            break
-    if not out:
+                    last == n - 1 or mark[0][2] >= 0.7 * words[n - 1][2]) \
+                    and (gap >= room * max(12 * scale, p.h) or
+                         last < n - 1 and not qh_text.plain(words[n - 1][0])
+                         or mark[0][3] >= 1.2 * letters(n - 1)):
+                marks.append(mark)
+                break
+    first = _mark(rgb, words[0][1], middle, scale, np)
+    known = marks[-1] if marks else first
+    if known:  # the others in this row look like it
+        end = words[-1][1] + words[-1][2]
+        marks += [(b, known[1]) for b in _like(
+            rgb, known, words[0][1], end, scale, np) if not any(
+                abs(b[0] - m[0][0]) <= 4 * scale for m in marks)]
+    if not marks:
         return [p]
+    out, rest = [], [(w, p.confs[n] if n < len(p.confs) else p.conf)
+                     for n, w in enumerate(words)]
+    for (x, _, w, _), _ in sorted(marks, reverse=True):
+        after = []
+        for (text, at, wide), conf in rest:
+            if at + wide / 2.0 <= x or at + wide <= x + w + 2 * scale:
+                continue
+            if at < x + w - 2 * scale:  # the box is its first letter
+                text, wide, at = text[1:], at + wide - x - w - 1, x + w + 1
+            if text:
+                after.append(((text, at, wide), conf))
+        rest = [r for r in rest if r[0][1] + r[0][2] / 2.0 <= x]
+        out.append(after)
     return [p._replace(
-        text=" ".join(w[0] for w in words[a:b]), x=words[a][1],
-        w=words[b - 1][1] + words[b - 1][2] - words[a][1],
-        words=words[a:b], confs=p.confs[a:b], icon=p.icon and a == 0)
-        for a, b in [(0, end)] + out[::-1]]
+        text=" ".join(w[0] for w, _ in some), x=some[0][0][1],
+        w=some[-1][0][1] + some[-1][0][2] - some[0][0][1],
+        words=tuple(w for w, _ in some), confs=tuple(c for _, c in some),
+        icon=p.icon and some[0][0] == words[0])
+        for some in [rest] + out[::-1] if some]
+
+
+def _like(rgb, mark, x0, x1, scale, np):
+    """[box] of what looks like this mark between x0 and x1: as large, of the
+    same shape and in the same row."""
+    (_, y, w, h), shape = mark
+    out = []
+    for near in (9, 13):
+        for b in _blobs(rgb, x0, x1, y + h / 2.0, scale, np, near)[0]:
+            if abs(b[2] - w) <= 0.2 * w and abs(b[3] - h) <= 0.2 * h and \
+                    abs(b[1] + b[3] / 2.0 - y - h / 2.0) <= 2 * scale and \
+                    not any(abs(b[0] - o[0]) <= 4 * scale for o in out) and \
+                    _closed(rgb, b, np) == shape:
+                out.append(b)
+    return out
 
 
 def _back(part, np):

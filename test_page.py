@@ -95,6 +95,56 @@ class Sheet:
 
 
 class PageTests(unittest.TestCase):
+    def test_a_round_letter_between_words_is_no_circle_to_choose(self):
+        for size in (10, 12, 16, 20):  # as high as the letters around it
+            sheet, wide = Sheet(), 7 * 7 - 2
+            sheet.words("Section", 60, 50, h=size)
+            x = 60 + wide + 6
+            sheet.disc(x + size / 2.0 - .5, 50 + size / 2.0 - .5, size / 2.0,
+                       sheet.ink)
+            sheet.disc(x + size / 2.0 - .5, 50 + size / 2.0 - .5,
+                       size / 2.0 - 2, sheet.ground)
+            sheet.words("Basics", x + size + 6, 50, h=size)
+            words = (("Section", 60, wide), ("O", x, size),
+                     ("Basics", x + size + 6, 40))
+            sheet.pieces = [qh_text.Piece(
+                "Section O Basics", 60, 50, x + size + 46 - 60, size, 95,
+                words, (95,) * 3)]
+            page = qh_page.read(sheet.a, sheet.pieces)
+            self.assertEqual(([c.label for c in page.controls],
+                              [p.text for p in page.texts]),
+                             ([], ["Section O Basics"]), size)
+
+    def test_boxes_in_one_row_whose_edges_were_read_as_signs(self):
+        """The light look of KDE: pale boxes, close to their words. The line
+        is as high as the boxes, and the gaps seem too small for one. Taken
+        for one box, the first is ticked for what the last one says."""
+        for signs in ("|", "[]", "O", ""):  # what stands for a box, or nothing
+            for on in (None, 0, 1, 2):
+                sheet = Sheet()
+                sheet.a[:] = 243
+                sheet.words("Call me in the:", 60, 147)
+                at, words = 180, []
+                for i, name in enumerate(("Morning", "Afternoon", "Evening")):
+                    sheet.rect(at, 145, 14, 14, (255, 255, 255))
+                    sheet.frame(at, 145, 14, 14, (191, 191, 189))
+                    if on == i:
+                        sheet.rect(at + 4, 149, 6, 6, sheet.ink)
+                    if i and signs:
+                        words.append((signs, at - 1, 10))
+                    sheet.words(name, at + 20, 148, h=10)
+                    words.append((name, at + 20, 7 * len(name) - 2))
+                    del sheet.pieces[-1]
+                    at += 20 + 7 * len(name) + 5
+                sheet.pieces.append(qh_text.Piece(
+                    " ".join(w[0] for w in words), 192, 145, at - 199, 16, 80,
+                    tuple(words), (90,) * len(words)))
+                page = qh_page.read(sheet.a, sheet.pieces)
+                self.assertEqual(
+                    [(c.kind, c.label, c.on) for c in page.controls],
+                    [("tick", name, on == i) for i, name in enumerate(
+                        ("Morning", "Afternoon", "Evening"))], (signs, on))
+
     def test_fields_with_the_label_above_or_at_the_left(self):
         s = Sheet()
         s.words("Full name", 40, 30)

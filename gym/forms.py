@@ -128,6 +128,10 @@ def main(program, path):
             p.setColor(getattr(G.QPalette, role), G.QColor(colour))
         app.setPalette(p)
 
+    if os.environ.get("FORMS_LOOK") == "light":  # as KDE gives it at first
+        colours("#f3f3f1", "#ffffff", "#1f1f1f", "#2a6a9a", "#f3f3f1")
+        app.setFont(G.QFont("Noto Sans", 10))
+
     def words(text, size=None, bold=False):
         label = W.QLabel(text)
         f = label.font()

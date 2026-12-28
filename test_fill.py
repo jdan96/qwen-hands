@@ -26,6 +26,23 @@ GYM = os.path.join(HERE, "gym")
 
 
 class RuleTests(unittest.TestCase):
+    def test_an_option_that_is_not_seen_chosen_is_told(self):
+        Control, unseen = qh_page.Control, qh_fill.Filler.unseen
+        entry = qh_fill.Entry("Call", "Evening")
+        c = Control("tick", "Evening", (0, 0, 14, 14), on=True)
+        self.assertIsNone(unseen(entry, c, c))
+        for now in (None, c._replace(on=None)):
+            self.assertIn("does not show it", unseen(entry, c, now))
+        row = c._replace(label="Morning | Afternoon | Evening")
+        self.assertIn("taken for %r" % row.label, unseen(entry, row, row))
+        self.assertIsNone(unseen(qh_fill.Entry("Call", "Morning"), *[
+            c._replace(label="Morning - 8 to 12")] * 2))
+        some = Control("list", "Day", (0, 0, 90, 24), holds="Monday")
+        entry = qh_fill.Entry("Day", "Monday")
+        self.assertIsNone(unseen(entry, some, some))
+        self.assertIn("does not show it", unseen(
+            entry, some, some._replace(holds="")))
+
     def test_a_guess_is_forgotten_when_it_is_clear_which_one(self):
         def left(values, done, fixed):
             entries = qh_fill.entries_of(values)
@@ -470,6 +487,25 @@ class FormTests(Driver):
             "cost": 1200, "hurt": "No", "witness": "Yes",
             "witness_name": "Pia Lund", "phone": "600 222 333",
             "call": ["Evening"], "texts": False, "true": True, "sent": 1})
+
+    def test_boxes_in_one_row_in_the_light_look(self):
+        """Their pale edges are read as signs between the words. The one that
+        was asked for is ticked, not the first of the row."""
+        empty = tempfile.TemporaryDirectory()  # none of this PC's settings
+        self.addCleanup(empty.cleanup)
+        for wanted in ("Evening", ["Morning", "Evening"]):
+            answers, state = self.drive("claim", [click("New claim"), fill({
+                "Policy number": "KT204518", "Surname": "Moreno",
+                "Kind of damage": "Water", "Day": "14.03.2026",
+                "Where from": "Roof", "Estimated cost": 1200,
+                "Was anybody hurt?": "No", "Is there a witness?": "No",
+                "Phone": "600 222 333", "Call": wanted})], FORMS_LOOK="light",
+                XDG_CONFIG_HOME=empty.name)
+            self.assertFalse(answers[0][1], answers)
+            self.assertIn("filled 10 of 10", answers[0][0])
+            self.assertIn("[ ] Afternoon", answers[0][0])
+            self.assertEqual(sorted(state["call"]), sorted(
+                wanted if isinstance(wanted, list) else [wanted]))
 
     def test_what_a_correction_gives_is_not_missing_under_the_old_label(self):
         """Else the AI goes back through the pages to see whether it is."""

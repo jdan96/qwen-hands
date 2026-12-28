@@ -1410,6 +1410,10 @@ class Filler:
                     if turn == 0 and c and c.kind == "text" and value and \
                             not c.holds:
                         wrong = "stayed empty"  # it may not be drawn yet
+                    unseen = not wrong and self.unseen(entry, control, c)
+                    if unseen and turn < 2:
+                        view = self.still()
+                        continue
                     if not wrong or turn == 4 or turn == 3 and \
                             c.kind == "text":
                         break
@@ -1425,9 +1429,28 @@ class Filler:
                 if wrong and c.kind in ("tick", "switch", "choice", "number"):
                     entry.done, entry.why = False, wrong
                     raise Stuck("%s %s" % (entry.name, wrong))
-                if wrong:
-                    self.notes.append("%s %s" % (entry.name, wrong))
+                if wrong or unseen:
+                    self.notes.append("%s %s" % (entry.name, wrong or unseen))
         return view
+
+    @staticmethod
+    def unseen(entry, control, now):
+        """Why the picture does not show that this option is chosen, or None.
+        now: the same control in the last picture, or None. A guess at an
+        option counts as shown only when its label is one: with a sign between
+        its words it may be a row of several that was read as one."""
+        if control.kind not in ("tick", "switch", "choice", "list"):
+            return None
+        if now is None or not now.holds if control.kind == "list" else \
+                now is None or now.on is None:
+            return "was set at %r, but the picture does not show it there" % (
+                control.label or title(control))
+        asked = entry.words + [str(v) for v in (
+            entry.value if isinstance(entry.value, list) else [entry.value])]
+        if any(not qh_text.plain(w) for w in now.label.split()) and \
+                max(score(w, now.label) for w in asked) <= 2:
+            return "was taken for %r: look whether that is the one" % now.label
+        return None
 
     def from_list(self, view, control, value, entry):
         """The field did not keep the text: it may want a choice from the
