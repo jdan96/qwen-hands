@@ -26,6 +26,30 @@ A computer-use MCP server: it sees your screen, clicks, types, drags and opens a
 - **You stay in charge.** Move the mouse and it lets go at once, then goes on when you are done. Press Esc twice and it stops. A drag is called off with Esc, and only one AI can act at a time.
 - **You talk to it on the screen.** It asks there when only you can decide, and says there what it found. Press Ctrl twice to tell it something while it works.
 
+## See it work
+
+**Whole forms in one go.** Claude is asked to book a one-way trip to Lisbon for two, with luggage, a window seat and a vegetarian meal. It fills in five pages of a program it has never used, and books: 12.8 seconds, 2 tool calls, in real time.
+
+<img src="docs/trip-form.gif" width="640" alt="A booking form fills itself in page by page; the clock in the corner stops at 12.8 seconds.">
+
+The same task and others, measured from the request to the last action (median of 3 runs each):
+
+| | Version before | Now |
+|---|---|---|
+| Book a trip, five pages | 48.6 s, 8 calls | **15.8 s, 3 calls** |
+| Change router settings | 13.0 s, 4 calls | **8.8 s, 1 call** |
+| Tidy an inbox | 7.7 s, 2 calls | **6.3 s, 1 call** |
+| Add a contact | 11.4 s, 1 call | 11.2 s, 1 call |
+| Order in a shop | 19.1 s, 5 calls | 18.8 s, 5 calls |
+
+<sub>Claude Opus 5.6, low effort, on test programs with made-up data. In the film, the program tells its labels itself, as many Qt and GTK programs do; in the table it didn't. The pointer and the clock were drawn in afterwards.</sub>
+
+**A window of its own.** The AI plays a game on a desktop of its own, while you go on writing. [How it works](#a-desktop-of-its-own)
+
+<img src="docs/own-window.webp" width="800" alt="Left: a live window in which the AI plays a game. Right: an editor in which somebody writes a list at the same time.">
+
+<sub>Real time, on a test desktop; the typing on the right is simulated. The game is Leaf Blower Revolution, played by a program the AI wrote for it.</sub>
+
 ## Quick start
 
 On CachyOS, Arch and other systems with pacman, or on a [Mac](#macos):
