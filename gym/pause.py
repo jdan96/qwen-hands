@@ -513,6 +513,41 @@ def stopped_while_acting(s):
     same(s.a.holds()["saved"], 0, "saved")
 
 
+@case
+def took_over_a_hidden_desktop(s):
+    """Esc twice in the window of a hidden desktop is for the AI in there.
+    This one waits, and goes on when they are back in its window."""
+    other = lab.Hidden(s.folder, (820, 480, 700, 480))
+    try:
+        lab.sway('[title="^Orders$"] focus')
+        s.plan(("type_text", {"field": "Name", "text": LONG}),
+               ("click", {"text": "Save"}))
+        s.typing()
+        s.user.click(1170, 900, 0.3)
+        assert lab.until(lambda: other.window()[1]), "it has no focus"
+        s.user.twice("esc")
+        time.sleep(0.4)
+        said, wrong, _ = other.call("press", keys="F5")
+        assert wrong and "took over" in said, said
+        s.user.key("a")
+        s.user.twice("esc")  # for the program in there
+        lab.until(lambda: len(other.keys()) == 3, 2)
+        same(other.keys(), [0x41, 0x1000000, 0x1000000], "keys in there")
+        rest = time.monotonic()
+        s.quiet(rest, 1.5)
+        assert "stopped" not in s.log(), s.log()[-400:]
+        s.user.click(600, 330, 0.3)
+        said, wrong, _ = s.told(9)
+        assert not wrong, said
+        same((s.a.holds()["name"], s.a.holds()["saved"]), (LONG, 1), "the form")
+        s.user.click(1170, 900, 0.3)
+        s.user.key("rctrl")
+        assert lab.until(lambda: "given them back" in other.call("look")[0],
+                         3), "the other AI has not got it back"
+    finally:
+        other.close()
+
+
 # -- programs and replays -----------------------------------------------------
 
 @case

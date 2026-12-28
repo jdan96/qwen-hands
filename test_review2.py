@@ -195,6 +195,21 @@ class StopLatchTests(unittest.TestCase):
         self.latch.on_key("esc")
         self.assertFalse(self.ctx["stopped"])
 
+    def test_escape_twice_for_another_ai(self):
+        """Without a pause too: between two actions of this one."""
+        for answer, stops in ((lambda: True, False), (lambda: False, True),
+                              (lambda: 1 / 0, True)):
+            self.ctx["stopped"] = False
+            latch = q.StopLatch(self.ctx, active=lambda: True,
+                                busy=lambda: False, elsewhere=answer,
+                                on_stop=lambda: None)
+            latch.on_key("esc")
+            latch.on_key("esc")
+            end = time.monotonic() + (1 if stops else 0.1)
+            while not self.ctx["stopped"] and time.monotonic() < end:
+                time.sleep(0.005)
+            self.assertEqual(self.ctx["stopped"], stops)
+
     def test_small_moves_do_not_stop(self):
         self.assertIsNone(self.keep(self.latch.on_move, 20, times=40))
 

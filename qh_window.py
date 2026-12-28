@@ -356,6 +356,12 @@ class View:
         self._try(self.where.after)
 
 
+def in_front(hands, ctx):
+    """For a server on the user's own desktop: do they type into the window of
+    a hidden one? Esc twice in there is for the AI inside, not for this one."""
+    return (hands.focused_window(ctx) or {}).get("app_id") == APP_ID
+
+
 # --------------------------------------------------------------------------
 # the server inside
 # --------------------------------------------------------------------------

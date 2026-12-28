@@ -40,7 +40,7 @@ os.environ.setdefault("QWEN_HANDS_EARS_MODEL", os.path.join(
 
 from PySide6 import QtCore, QtGui, QtWidgets as W  # noqa: E402
 
-OUT = os.path.expanduser("~/Code/qwen-hands-next-runs/voice/me")
+OUT = os.path.expanduser("~/.local/share/qwen-hands/voice-me")
 CLIPS = os.environ.get("VOICE_ME_CLIPS")
 QUIET = ("en04 es02 pt02 en09 es09 pt09 en11 es08 pt13 en12 es13 pt16 en14 "
          "es16 pt08").split()

@@ -22,7 +22,8 @@ import qh_hidden  # noqa: E402
 
 SIZE = (1600, 1000)
 KEYS = {"esc": 1, "tab": 15, "enter": 28, "ctrl": 29, "shift": 42, "alt": 56,
-        " ": 57, "f4": 62, "down": 108, "volume": 115, "super": 125,
+        " ": 57, "f4": 62, "rctrl": 97, "down": 108, "volume": 115,
+        "super": 125,
         "-": 12, "'": 40, ",": 51, ".": 52, "/": 53, ";": 39}
 UPPER = {"?": "/", ":": ";", "!": "1", "(": "9", ")": "0"}
 for _row, _first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl", 30),
@@ -260,12 +261,18 @@ class Hands:
         self.log = os.path.join(folder, "server.log")
         open(self.sent_log, "w").close()
         heard, self.pipe = os.pipe()
-        self.it = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--serve", repo,
-             str(heard), self.sent_log], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=open(self.log, "wb"), text=True,
-            pass_fds=(heard,), env=dict(os.environ, **(env or {})))
+        self._start([os.path.abspath(__file__), "--serve", repo, str(heard),
+                     self.sent_log], client, dict(os.environ, **(env or {})),
+                    pass_fds=(heard,))
         os.close(heard)
+        self.user = User(self.pipe)
+        self.user.hands = self.sent
+
+    def _start(self, command, client, env, **more):
+        with open(self.log, "wb") as log:
+            self.it = subprocess.Popen(
+                [sys.executable] + command, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=log, text=True, env=env, **more)
         self.answers, self.notes, self.count = {}, [], 0
         self.thinks = 0.0
         self.come = threading.Condition()
@@ -275,8 +282,6 @@ class Hands:
                                 "clientInfo": {"name": client,
                                                "version": "2"}})
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        self.user = User(self.pipe)
-        self.user.hands = self.sent
 
     def _read(self):
         for line in self.it.stdout:
@@ -334,15 +339,60 @@ class Hands:
             rows = [json.loads(line) for line in f if line.endswith("\n")]
         return [(t, what) for t, what in rows if t >= since]
 
-    def close(self):
+    def _end(self):
         self.it.stdin.close()
         try:
             self.it.wait(5)
         except subprocess.TimeoutExpired:
             self.it.kill()
             self.it.wait()
+
+    def close(self):
+        self._end()
         self.user.seat.close()
         os.close(self.pipe)
+
+
+class Hidden(Hands):
+    """Another AI, in a hidden desktop of its own: its window is on this one,
+    with one of gym/window.py's in it."""
+
+    def __init__(self, folder, box, repo=REPO, client="claude-code"):
+        self.log = os.path.join(folder, "hidden.log")
+        self.heard = os.path.join(folder, "inside.jsonl")
+        kept = os.path.join(folder, "kept-inside")
+        self._start(
+            [os.path.join(repo, "qh_hidden.py")], client,
+            dict({k: v for k, v in os.environ.items() if k not in (
+                "QWEN_HANDS_DESK", "QWEN_HANDS_SEAT", "QWEN_HANDS_NO_CUE")},
+                QWEN_HANDS_HIDDEN_VIEW="1", QWEN_HANDS_BOOKS=kept,
+                QWEN_HANDS_LOOKS=kept + "-looks",
+                QWEN_HANDS_PREPARED=kept + ".json"))
+        open(self.heard, "w").close()
+        self.call("open_app", command="%s %s Inside %s" % (
+            sys.executable, os.path.join(HERE, "window.py"), self.heard))
+        self.box = box
+
+        def placed():
+            sway('[app_id="^qwen-hands$"] floating enable, resize set width '
+                 '%d px height %d px, move absolute position %d %d' % (
+                     box[2:] + box[:2]))
+            return self.window()[2:] == (box,)
+        if not until(placed, 10, 0.1):
+            raise RuntimeError("no window of it: %r" % windows())
+
+    def window(self):
+        """(title, focused, box) of its window on this desktop."""
+        return next((w for w in windows() if (w[0] or "").endswith(
+            " - qwen-hands")), (None, False, None))
+
+    def keys(self):
+        """The keys that its program has got."""
+        with open(self.heard) as f:
+            return [r["key"] for r in map(json.loads, f) if r["kind"] == "key"]
+
+    def close(self):
+        self._end()
 
 
 # -- the server's side ------------------------------------------------------
@@ -442,8 +492,8 @@ def serve(repo, pipe, sent_log):
     # nothing of what is learned or kept here goes to the user's own files
     folder = os.path.join(os.path.dirname(os.path.abspath(sent_log)), "kept")
     os.makedirs(folder, exist_ok=True)
-    for name in ("BOOKS", "PREPARED_FILE", "SKILLS_DIR", "REPLAYS_DIR",
-                 "SPEED_FILE"):
+    for name in ("BOOKS", "LOOKS", "PREPARED_FILE", "SKILLS_DIR",
+                 "REPLAYS_DIR", "SPEED_FILE"):
         setattr(q, name, os.path.join(folder, name.lower()))
     if hasattr(q, "qh_talk"):  # what the bubble says, for the test to see
         heard = q.qh_talk.Talk.heard

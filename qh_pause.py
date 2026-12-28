@@ -246,10 +246,10 @@ class Pauser:
         self.held = {}          # keys and buttons the user has down: since
         self.finger = None      # on the touchpad: [since, movement]
         self.ctrl, self.tapped = False, -9.0  # Ctrl alone is down; last tap
-        self.escaped = None
         self.events = []        # [(kind, when)], not yet said of a window
         # the pause
         self.count, self.paused, self.acting = 0, False, False
+        self.dealt = 0  # the last pause that a step has seen to
         self.last = -9.0        # the user's last sign of life
         self.since = self.went_on = -99.0
         self.rest = REST_S
@@ -345,22 +345,25 @@ class Pauser:
                 self.latch.on_key(name)
             return
         if name == "esc":
-            before, self.escaped = self.escaped, now
-            if before is not None and now - before <= self.q.STOP_WINDOW_S:
-                self.escaped = None
-                self.latch.device = self.device
-                self.latch.stop("you pressed Esc twice")
-                if self.talk:
-                    self.talk.stopped()
-                with self.come:
-                    self.come.notify_all()
-                return
+            self.latch.device = self.device
+            if self.latch.on_esc(self._stop, not typing):
+                if self.ctx.get("stopped"):
+                    return
+                self.hold = now + self.q.ANSWER_S  # until that is decided
         if code in NOT_FOR_WINDOWS or not self.q.STOP_ON_KEYS:
             return
         self._sign("moved" if code in MODIFIERS else "shortcut" if shortcut
                    else "moved" if typing else "typed", now)
         if name == "enter" and not typing:
             threading.Thread(target=self._enter, daemon=True).start()
+
+    def _stop(self):
+        """Esc twice, and not in the window of a hidden desktop."""
+        self.latch.stop("you pressed Esc twice")
+        if self.talk:
+            self.talk.stopped()
+        with self.come:
+            self.come.notify_all()
 
     def on_release(self, value):
         """A key or button was let go (0), or repeats because it is held."""
@@ -665,6 +668,11 @@ class Pauser:
 
     def run(self, name, func, args):
         """The tool, begun when the user is done and going on after them."""
+        result = self._run(name, func, args)
+        self.dealt = self.count  # not once more by a step around this one
+        return result
+
+    def _run(self, name, func, args):
         q, ctx, todo, typed = self.q, self.ctx, args, 0
         refused = None
         while True:
@@ -699,8 +707,8 @@ class Pauser:
             sent = ctx.pop("_sent", None)
             if name == "open_app":
                 self._opened(ctx.pop("_opened", None), there)
-            if result and (self.count == n or ctx.get("stopped") or
-                           ctx.get("_waits")):
+            if result and (self.count in (n, self.dealt) or
+                           ctx.get("stopped") or ctx.get("_waits")):
                 return self._whole(name, args, todo, result)
             if result and not result.get("isError"):
                 left = self._unheld(name, todo, began)

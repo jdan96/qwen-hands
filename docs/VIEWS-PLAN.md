@@ -125,7 +125,7 @@ From the feedback report:
 - First runs: text typed into Kate was saved exactly; 4 of 5 stored plans right. The fifth clicks fixed points made for another screen size: **a stored plan never holds points**.
 - Known limits: a program that is already open on the user's desktop may answer there instead (a browser with the same profile). It uses the user's own files and settings.
 - Every desktop has a keeper (`Keeper` in `qh_hidden.py`), a process that owns its sway, bus and programs, asks them to close at the end, and goes when nobody needs it. All talk to it through one socket. X11 programs and games work.
-- Its window (`hidden/qh-window`, `qh_window.py`) shows it live from the graphics card: 60 pictures a second for 2 % of a core at 2560x1406, 0 % out of view. The user only watches until they press Esc twice in it; the stop keys mean nothing elsewhere, because they are typing there. Then the hands let go, `look` waits until the mouse is given back, and the first action after that is not done but shows the screen.
+- Its window (`hidden/qh-window`, `qh_window.py`) shows it live from the graphics card: 60 pictures a second for 2 % of a core at 2560x1406, 0 % out of view. The user only watches until they press Esc twice in it; the stop keys mean nothing elsewhere, because they are typing there. An AI on the user's own desktop hears those two Escs too, and only pauses (`in_front()`). Then the hands let go, `look` waits until the mouse is given back, and the first action after that is not done but shows the screen.
 
 ### 7. Learning ahead
 - `explore(window, budget)`: on the hidden desktop only; goes where predictions are weakest. Opens menus and pages; never sends, deletes, buys, saves or signs in.

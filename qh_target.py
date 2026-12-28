@@ -398,7 +398,7 @@ class Finder:
         boxes = {}
         if field:
             for m in found:
-                boxes[m] = qh_text.field_of(full, m.box, scale)
+                boxes[m] = qh_text.field_of(full, m.box, scale, self.pieces)
             with_field = [m for m in found if boxes[m]]
             if not with_field:
                 return None, None, ("%r is there, but no field next to it was "

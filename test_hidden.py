@@ -178,7 +178,7 @@ class DesktopTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("QWEN_HANDS_HIDDEN")}
         # what the user has does not count: no window opens there
-        env.update(NIRI_SOCKET="/users/niri", DISPLAY=":7",
+        env.update(NIRI_SOCKET="/users/niri", DISPLAY=":77",
                    WAYLAND_DISPLAY="users-own",
                    DBUS_SESSION_BUS_ADDRESS="unix:path=/users/bus")
         env.pop("PULSE_SERVER", None)
@@ -223,7 +223,7 @@ class DesktopTests(unittest.TestCase):
         got = eval(out.stdout.strip().splitlines()[-1])
         self.assertNotEqual(got["WAYLAND_DISPLAY"], "users-own")
         self.assertIsNone(got["NIRI_SOCKET"])
-        self.assertNotEqual(got["DISPLAY"], ":7")
+        self.assertNotEqual(got["DISPLAY"], ":77")
         self.assertNotIn("/users/", got["DBUS_SESSION_BUS_ADDRESS"])
         self.assertNotEqual(got["XDG_RUNTIME_DIR"],
                             os.environ.get("XDG_RUNTIME_DIR"))

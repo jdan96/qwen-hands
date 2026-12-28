@@ -614,6 +614,8 @@ class InsideTests(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items()
                     if k not in (INSIDE, "QWEN_HANDS_DESK", "QWEN_HANDS_SEAT",
                                  "QWEN_HANDS_NO_CUE")}
+        for name in ("BOOKS", "LOOKS", "PREPARED"):  # not the user's own
+            self.env["QWEN_HANDS_" + name] = os.path.join(self.folder, name)
         self.user = qh_hidden.Seat((1600, 1000))
         self.addCleanup(self.user.close)
 

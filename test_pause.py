@@ -2,6 +2,7 @@
 go on, and what is left of a step that was cut short. The last class runs some
 of gym/pause.py, with real windows on the hidden desktop."""
 
+import functools
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ import numpy as np
 import qh_hidden
 import qh_pause
 import qh_talk
+import qh_window
 import qwen_hands as q
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -81,7 +83,9 @@ class Case(unittest.TestCase):
                     "send": lambda m: self.sent.append(m), "_seen_focus":
                     (1, "Orders"), "map": types.SimpleNamespace(
                         check=lambda x, y: (x, y))}
-        self.latch = q.StopLatch(self.ctx, may_allow=lambda: True)
+        self.latch = q.StopLatch(
+            self.ctx, may_allow=lambda: True,
+            elsewhere=lambda: qh_window.in_front(q, self.ctx))
         self.pauser = qh_pause.Pauser(self.ctx, q, self.latch)
         self.ctx["pauser"] = self.pauser
         self.addCleanup(self.over)
@@ -183,6 +187,56 @@ class TakingTheMouseTests(Case):
         self.tap(1, 1)
         self.assertTrue(self.ctx["stopped"])
         self.pauser.gate()  # may_act says why, not this
+
+    def test_escape_twice_for_the_ai_in_a_hidden_desktop(self):
+        """In that one's window it takes the mouse from that one: this AI
+        only waits until they are back."""
+        window = {"id": 3, "title": "Note - qwen-hands", "pid": 30,
+                  "app_id": qh_window.APP_ID}
+        self.there.append(window)
+        self.pauser.waits(1)
+        self.pauser.on_move(90)  # on their way there
+        self.saw()
+        self.front = window
+        self.tap(1, 1, 30, 1, 1)  # the second time for a program in there
+        self.assertTrue(until(lambda: self.mode() == "offer"))
+        time.sleep(0.1)
+        self.assertNotIn("stopped", self.ctx)
+        self.assertIn("Note", self.modes[-1][1])
+        self.front = ORDERS
+        self.tap(1, 1)
+        self.assertTrue(until(lambda: self.ctx.get("stopped")))
+
+    def test_escape_that_closes_a_dialog_in_front_of_that_window(self):
+        """The first one was not for the hidden desktop: it is a stop."""
+        dialog = {"id": 4, "title": "Sure?", "app_id": "shop", "pid": 10}
+        window = {"id": 3, "title": "", "app_id": qh_window.APP_ID, "pid": 30}
+        self.front = dialog
+        self.tap(1)
+        time.sleep(0.05)
+        self.front = window
+        self.tap(1)
+        self.assertTrue(until(lambda: self.ctx.get("stopped")))
+
+    def test_a_desktop_that_does_not_answer_holds_up_no_stop(self):
+        """Nor do the hands go on meanwhile, also when keys are no pause."""
+        never = threading.Event()
+        self.addCleanup(never.set)
+        for keys_count in (True, False):
+            self.ctx.pop("stopped", None)
+            with mock.patch.object(q, "STOP_ON_KEYS", keys_count), \
+                    mock.patch.object(q, "focused_window",
+                                      lambda ctx, fresh=False: never.wait(9)):
+                start = time.monotonic()
+                self.tap(1, 1)
+                try:
+                    self.pauser.gate()  # held until it is decided
+                except q.Paused:
+                    pass
+                else:
+                    self.assertTrue(self.ctx.get("stopped"))
+                self.assertTrue(until(lambda: self.ctx.get("stopped"), 1))
+                self.assertLess(time.monotonic() - start, 0.6)
 
     def test_volume_keys_are_no_sign_of_anything(self):
         self.tap(113, 114, 115)
@@ -409,6 +463,28 @@ class StepTests(Case):
         result = self.step(fill, "fill", {"values": values})
         self.assertEqual(result["content"][0]["text"], "filled.")
         self.assertEqual(ran, [values, {"City": "Leon"}])
+
+    def test_a_replayed_step_that_fails_after_the_pause(self):
+        """The tool has typed what was left. It is not typed from the start
+        when something else goes wrong then."""
+        ran, text = [], "hello world"
+
+        @functools.partial(qh_pause.resumable, "type_text")
+        def tool(args, ctx):
+            ran.append(args["text"])
+            if len(ran) == 1:
+                ctx["_sent"] = types.SimpleNamespace(typed=5)
+                self.pauser.on_move(90)
+                self.pauser.gate()
+            return {"isError": True, "content": [
+                {"type": "text", "text": "another window is in front"}]}
+        self.ctx["_call_at"] = time.monotonic()
+        wrong = qh_pause.again(
+            self.ctx, {"tool": "type_text", "args": {"text": text}},
+            lambda: q._text_of(tool({"text": text, "look_after": False},
+                                    self.ctx)))
+        self.assertEqual(ran, ["hello world", " world"])
+        self.assertIn("another window", wrong)
 
     def test_a_program_that_is_not_paused_runs_once(self):
         do, tries = self.cut(lambda ctx: None)
@@ -639,7 +715,7 @@ class DesktopTests(unittest.TestCase):
         lab_cases(self, "pause.py", "moved_while_typing_into_a_field",
                   "several_pauses", "clicked_and_the_page_changed",
                   "left_during_blind_typing", "stopped_during_a_pause",
-                  "never_comes_back")
+                  "took_over_a_hidden_desktop", "never_comes_back")
 
 
 if __name__ == "__main__":

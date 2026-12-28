@@ -6354,6 +6354,7 @@ STOP_REST_S = 1.0         # a longer rest than this, and it counts from the star
 WATCHER_RESCAN_S = 2.0    # how often to look for newly plugged devices
 STOP_REARM_QUIET_S = 3.0  # Enter re-arms only once the AI has been refused nothing this long
 STOP_ON_KEYS = os.environ.get("QWEN_HANDS_STOP_ON_KEYS", "1") != "0"
+ANSWER_S = 0.3            # Esc twice waits so long to know whom it was for
 
 
 class StopLatch:
@@ -6374,19 +6375,21 @@ class StopLatch:
     a model still retrying after the stop cannot be re-armed by accident.
     `may_allow()` (enter_is_for_ai) then says whether the Enter was typed in
     the AI app's own window; it runs in its own thread, because asking the
-    desktop must never hold up the watcher."""
+    desktop must never hold up the watcher. So does `elsewhere()`: is an Esc
+    for another AI, in the window of its hidden desktop?"""
 
     def __init__(self, ctx, active=None, clock=time.monotonic, on_stop=None,
-                 busy=None, may_allow=None):
+                 busy=None, may_allow=None, elsewhere=None):
         self.lock = ctx.get("cancel_lock") or threading.Lock()
         self.may_allow = may_allow             # is this Enter meant for the AI?
+        self.elsewhere = elsewhere             # is this Esc for another one?
         self.ctx = ctx
         self.active = active or ai_active      # the bubble is up
         self.busy = busy or active or tool_running  # a tool is running
         self.clock = clock
         self.on_stop = on_stop or (lambda: cue_stopped(ctx))
         self.moves = []
-        self.last_esc = None
+        self.last_esc = self.answer = None
         self.since = self.last = None  # the user is at it: from when, to when
         self.device = None  # the name of the one that sent the last event
         self.code = None    # its key or button, for qh_pause only
@@ -6440,16 +6443,51 @@ class StopLatch:
                                          args=(self.ctx.get("stopped_at"),)
                                          ).start()
                 return
-        if name == "esc":
-            if self.last_esc is not None and now - self.last_esc <= STOP_WINDOW_S:
-                self.last_esc = None
-                if self.active():
-                    self.stop("you pressed Esc twice")
-                return
-            self.last_esc = now
+        if name == "esc" and self.on_esc(self.esc_twice, self.active()):
+            return
         if STOP_ON_KEYS:
             self.ctx["typed_at"] = now
             self.on_input()
+
+    def esc_twice(self):
+        if self.active():
+            self.stop("you pressed Esc twice")
+
+    def on_esc(self, stop, ask=True):
+        """The second Esc in a row is the real stop: True, and stop() is
+        called. Whom it is for is asked at the first one, which may close a
+        dialog in front of that window; no answer in time is a stop too."""
+        now, before = self.clock(), self.last_esc
+        if before is None or now - before > STOP_WINDOW_S:
+            self.last_esc, self.answer = now, None
+            if ask and self.elsewhere:
+                self.answer = queue.SimpleQueue()
+                threading.Thread(target=self._ask, daemon=True,
+                                 args=(self.answer,)).start()
+            return False
+        self.last_esc = None
+        if self.answer:
+            threading.Thread(target=self._decide, daemon=True,
+                             args=(self.answer, stop)).start()
+        else:
+            stop()
+        return True
+
+    def _ask(self, answer):
+        try:
+            answer.put(self.elsewhere())
+        except Exception as e:  # cannot tell: it is a stop
+            log("could not tell which window Esc was for: %s" % e)
+            answer.put(False)
+
+    @staticmethod
+    def _decide(answer, stop):
+        try:
+            if answer.get(timeout=ANSWER_S):
+                return
+        except queue.Empty:
+            pass
+        stop()
 
     def _allow(self, stopped_at):
         try:
@@ -6493,10 +6531,11 @@ def how_to_stop():
 
 def new_latch(ctx):
     """What hears of the user's input: a pause, or the end of it."""
-    latch = StopLatch(ctx, may_allow=lambda: enter_is_for_ai(ctx))
+    q = sys.modules[__name__]
+    latch = StopLatch(ctx, may_allow=lambda: enter_is_for_ai(ctx),
+                      elsewhere=lambda: qh_window.in_front(q, ctx))
     if talks() and ctx.get("fake") is None and not noctalia_popup() and \
             _popup.command():
-        q = sys.modules[__name__]
         ctx["pauser"] = latch = qh_pause.Pauser(ctx, q, latch)
         qh_talk.begin(ctx, q, latch)
     return latch
@@ -7143,8 +7182,9 @@ def boxes_ahead(ctx, full, scale, steps):
                 if m.rank >= 2][:2]
         if len(hits) != 1:
             break
-        box = (qh_target.qh_text.field_of(full, hits[0].box, scale)
-               if field else None) or hits[0].box
+        box = (qh_target.qh_text.field_of(
+            full, hits[0].box, scale, finder(ctx).pieces) if field else None
+               ) or hits[0].box
         boxes.append([v / scale for v in box])
     return boxes[:4]
 

@@ -509,11 +509,11 @@ class Reader:
 
     def field_at(self, rgb, x, y, scale=1.0):
         """The label of the field that a point is in, or None."""
-        best = None
-        for p in self.read(rgb, scale):
+        best, pieces = None, self.read(rgb, scale)
+        for p in pieces:
             if p.conf < 80 or len(plain(p.text)) < 2:
                 continue
-            box = field_of(rgb, (p.x, p.y, p.w, p.h), scale)
+            box = field_of(rgb, (p.x, p.y, p.w, p.h), scale, pieces)
             if box and box[0] <= x <= box[0] + box[2] and \
                     box[1] <= y <= box[1] + box[3] and not (
                         box[0] <= p.x and box[1] <= p.y <= box[1] + box[3]
@@ -864,10 +864,24 @@ def in_button(rgb, box, scale=1.0):
                for x0, y0, x1, y1 in find_boxes(part, scale, 18))
 
 
-def field_of(rgb, box, scale=1.0):
+def _has_label(rgb, box, scale, pieces):
+    """Does a text stand right before the field at `box`, on its line? Then it
+    is the field of that one, and not of a label above it. What another field
+    or a button there holds is no label."""
+    x, y, _, h = box
+    return any(
+        0 <= x - p.x - p.w <= 40 * scale and p.conf >= 45 and
+        len(plain(p.text)) > 1 and (
+            abs(p.y + p.h / 2.0 - y - h / 2.0) <= 0.35 * h or
+            h > FIELD_H[1] * scale and -4 * scale <= p.y - y <= 26 * scale)
+        and not in_button(rgb, (p.x, p.y, p.w, p.h), scale) for p in pieces)
+
+
+def field_of(rgb, box, scale=1.0, pieces=()):
     """The field that belongs to the label at `box`, as (x, y, w, h): around
     the label itself (a hint inside the field), right of it on the same line,
-    or just below it. None when there is none."""
+    or just below it. None when there is none. pieces: all that was read, as
+    the field below may be the one of another label."""
     part, px, py = around(rgb, box, scale)
     x, y, w, h = box[0] - px, box[1] - py, box[2], box[3]
     best = None
@@ -882,16 +896,17 @@ def field_of(rgb, box, scale=1.0):
             far = x0 - x - w  # labels often stand in a column of their own
             cost = 5 + (0.1 * far if far <= 260 * scale else far)
         elif abs(x0 - x) <= 26 * scale and \
-                -3 * scale <= y0 - y - h <= 34 * scale:
+                -3 * scale <= y0 - y - h <= 34 * scale and not _has_label(
+                    rgb, (x0 + px, y0 + py, x1 - x0, y1 - y0), scale, pieces):
             cost = 12 + 3 * max(0, y0 - y - h)
         else:
             continue
         if cost <= 460 * scale and (best is None or cost < best[0]):
             best = (cost, (x0 + px, y0 + py, x1 - x0, y1 - y0))
-    return best[1] if best else _area_of(rgb, box, scale)
+    return best[1] if best else _area_of(rgb, box, scale, pieces)
 
 
-def _area_of(rgb, box, scale):
+def _area_of(rgb, box, scale, pieces):
     """The same for a field of many lines ("Comments"): just below its label
     or right of it, with the label at its top. Only an empty one (it may hold
     a hint): with more in it, it can as well be a list or a part of the page,
@@ -910,6 +925,8 @@ def _area_of(rgb, box, scale):
                 not inside.size:
             continue
         ink = abs(inside.astype(int) - np.median(inside, axis=(0, 1))) > 24
-        if ink.any(axis=2).mean() < 0.04:
-            return x0 + px, y0 + py, x1 - x0, y1 - y0
+        found = x0 + px, y0 + py, x1 - x0, y1 - y0
+        if ink.any(axis=2).mean() < 0.04 and (right or not _has_label(
+                rgb, found, scale, pieces)):
+            return found
     return None

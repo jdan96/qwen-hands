@@ -246,7 +246,7 @@ class FinderTests(unittest.TestCase):
         """The form was read for its first field; the others are prepared."""
         self.f.reader = self
         self.form()
-        with mock.patch.object(qh_text, "field_of", lambda full, box, scale: (
+        with mock.patch.object(qh_text, "field_of", lambda full, box, *_: (
                 box[0] + 60, box[1], 100, box[3])):
             self.f.find(["Name"], field=True)
             self.f.prepare([(["City"], None), (["Zip"], None)])
@@ -604,6 +604,44 @@ class AreaTests(unittest.TestCase):
         self.assertIsNone(self.field((100, 122, 500, 200), fill=20))
         self.assertIsNone(self.field((100, 260, 500, 200)))
         self.assertIsNone(self.field((90, 60, 500, 300)))  # it is around it
+
+
+@unittest.skipIf(np is None, "needs numpy")
+class FieldTests(unittest.TestCase):
+    """Which field belongs to a label."""
+
+    def field(self, label, boxes, *texts):
+        """The field of the piece `label`; boxes: the fields there are."""
+        a = np.full((700, 900, 3), 240, np.uint8)
+        for x, y, w, h in boxes:
+            a[y:y + h, x:x + w] = 120
+            a[y + 1:y + h - 1, x + 1:x + w - 1] = 255
+        got = qh_text.field_of(a, (label.x, label.y, label.w, label.h), 1.0,
+                               (label,) + texts)
+        return got and min(boxes, key=lambda b: sum(
+            abs(p - q) for p, q in zip(got, b)))
+
+    def test_the_field_below_that_has_a_label_of_its_own(self):
+        """The one of "To" was not recognised, as something lay over its top:
+        "Lisbon" was typed into the field for the passenger."""
+        to, who = piece("To", 178, 100), piece("Passenger", 122, 138)
+        fields = (201, 92, 400, 30), (201, 130, 400, 30)
+        self.assertEqual(self.field(to, fields, who), fields[0])
+        self.assertIsNone(self.field(to, fields[1:], who))
+        self.assertEqual(self.field(who, fields[1:], to), fields[1])
+        many = (201, 130, 400, 200)
+        self.assertIsNone(self.field(to, (many,), who))
+        self.assertEqual(self.field(to, (many,)), many)
+
+    def test_labels_above_two_fields_side_by_side(self):
+        """What the left one holds is no label of the right one."""
+        fields = (100, 120, 240, 30), (350, 120, 240, 30)
+        first, last = piece("First name", 100, 100), piece("Last name", 350,
+                                                           100)
+        held = piece("Maria Magdalena Oliveira So", 108, 128)
+        self.assertEqual(held.x + held.w, 324)
+        self.assertEqual(self.field(last, fields, first, held), fields[1])
+        self.assertEqual(self.field(first, fields, last, held), fields[0])
 
 
 class RereadTests(unittest.TestCase):

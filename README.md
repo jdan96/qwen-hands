@@ -121,7 +121,7 @@ sudo pacman -S --needed sway && sh hidden/build.sh
 claude mcp add --env QWEN_HANDS_HIDDEN_VIEW=1 --scope user qwen-hands-hidden -- python3 "$PWD/qh_hidden.py"
 ```
 
-A window shows live what happens there, with a line that says what the AI is doing. You only watch: your mouse and keys do nothing in there. Press **Esc twice** in that window to take over. The AI lets go, and your mouse and keyboard work in there. **Right Ctrl**, or the button in the line, lets the AI go on; it learns that the screen may have changed.
+A window shows live what happens there, with a line that says what the AI is doing. You only watch: your mouse and keys do nothing in there. Press **Esc twice** in that window to take over. The AI lets go, and your mouse and keyboard work in there. **Right Ctrl**, or the button in the line, lets the AI go on; it learns that the screen may have changed. An AI that works on your own desktop at the same time is not stopped by this: it waits until you are back in its window.
 
 The window opens without taking your focus. On niri, these windows get a row of their own above the others, called "hands", which comes with the first one and goes with the last. On Sway they open on a workspace with that name. I haven't tried it on other desktops yet, and the window needs Wayland.
 
