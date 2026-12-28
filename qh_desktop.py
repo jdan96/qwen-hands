@@ -24,6 +24,7 @@ Backends: niri, sway, hyprland, x11, kde, gnome, macos. QWEN_HANDS_DESKTOP picks
 one; otherwise detect() reads the session's environment.
 """
 
+import contextlib
 import fcntl
 import io
 import json
@@ -74,6 +75,7 @@ def ours_first(devices):
 class Backend:
     name = "generic"
     wayland = True
+    eyes = None  # a desktop that knows where the pointer is: see KDE.eyes
 
     def __init__(self, runner=run):
         self.run = runner
@@ -438,6 +440,17 @@ def load_client(helper):
     return module.Capture(helper=path)
 
 
+@contextlib.contextmanager
+def one_kwin_script(folder=None):
+    """KWin numbers a script by how many there are: two that are loaded at once
+    would get the same number, and one of them no answer."""
+    with open(os.path.join(folder or os.environ.get("XDG_RUNTIME_DIR") or
+                           tempfile.gettempdir(),
+                           "qwen-hands-kwin.lock"), "w") as alone:
+        fcntl.flock(alone, fcntl.LOCK_EX)
+        yield
+
+
 class KDE(_FullScreenshot):
     """KDE Plasma 6 on Wayland, through capture/qh-kwin: pictures from KWin's
     own screenshot service and windows from small KWin scripts. Without the
@@ -487,13 +500,7 @@ class KDE(_FullScreenshot):
             f.write(text)
             f.flush()
             try:
-                # KWin numbers a script by how many there are: two servers
-                # that ask at once would get the same number, and one of them
-                # no answer
-                with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or
-                                       tempfile.gettempdir(),
-                                       "qwen-hands-kwin.lock"), "w") as alone:
-                    fcntl.flock(alone, fcntl.LOCK_EX)
+                with one_kwin_script():
                     for again in (True, True, False):
                         try:
                             return self._helper.script(f.name)
@@ -546,6 +553,21 @@ class KDE(_FullScreenshot):
     def cursor(self):
         """Where the pointer is, in screen pixels (for check.py)."""
         return self._query()["cursor"]
+
+    def eyes(self):
+        """For qh_where, which looks where the user points: with a helper of
+        its own, as this one may be waiting for a change on the screen."""
+        return KDE(self.run)
+
+    def where(self, w, h):
+        """As qh-capture's: (x, y) of the pointer on the AI's screen, which is
+        w x h; None when it is on another one."""
+        x, y = self.cursor()
+        return (x, y) if 0 <= x < w and 0 <= y < h else None
+
+    def close(self):
+        if self._helper:
+            self._helper.close()
 
     def outputs(self):
         if self.helper() is None:

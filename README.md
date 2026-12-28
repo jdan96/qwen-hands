@@ -123,7 +123,7 @@ claude mcp add --env QWEN_HANDS_HIDDEN_VIEW=1 --scope user qwen-hands-hidden -- 
 
 A window shows live what happens there, with a line that says what the AI is doing. You only watch: your mouse and keys do nothing in there. Press **Esc twice** in that window to take over. The AI lets go, and your mouse and keyboard work in there. **Right Ctrl**, or the button in the line, lets the AI go on; it learns that the screen may have changed. An AI that works on your own desktop at the same time is not stopped by this: it waits until you are back in its window.
 
-The window opens without taking your focus. On niri, these windows get a row of their own above the others, called "hands", which comes with the first one and goes with the last. On Sway they open on a workspace with that name. I haven't tried it on other desktops yet, and the window needs Wayland.
+The window opens without taking your focus. On niri, these windows get a row of their own above the others, called "hands", which comes with the first one and goes with the last. On Sway they open on a workspace with that name. On KDE the window opens behind the one you work in, and you find it in the task bar; if you have a virtual desktop called "hands", it opens on that one. I have tried this on KDE only in a test session, and on other desktops not at all. The window needs Wayland.
 
 niri gives a new window the focus for a few milliseconds. This rule in your niri settings prevents even that:
 
@@ -155,7 +155,7 @@ Good to know:
 | Desktop | State |
 |---|---|
 | niri | Works. I use it every day |
-| KDE Plasma 6 | New. Pictures, windows, the banner and its questions work in a test session; mouse, typing and two monitors work on the one real desktop tried (Plasma 6.8). Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
+| KDE Plasma 6 | New. Pictures, windows, the banner and its questions, the window of a hidden desktop and talking to it work in a test session; mouse, typing and two monitors work on the one real desktop tried (Plasma 6.8). Run `python3 check.py --mouse` first: it moves the pointer to three spots, says whether it landed right, and tests the stop. [Tell me how it goes](https://github.com/jdan96/qwen-hands/issues) |
 | Sway | Pictures, windows, elements, the banner and its questions work in a test session |
 | Hyprland, X11 | Written, not tried on a real one yet |
 | macOS 14 or later | New. Opening apps, typing, clicking, dragging, scrolling and `run_code` work on an Apple silicon Mac with macOS 27, the only one tried. A second display and other Spaces haven't been tried |
@@ -176,10 +176,18 @@ Then give it a key. On niri, for example:
 Scroll_Lock repeat=false { spawn "python3" "/path/to/qwen-hands/qh_speak.py" "--key" "KEY_SCROLLLOCK"; }
 ```
 
+On KDE Plasma:
+
+1. Open System Settings > Keyboard > Shortcuts, and there Add New > Command or Script.
+2. As the command, type `python3 /path/to/qwen-hands/qh_speak.py --key KEY_SCROLLLOCK`, give it a name, and click Add.
+3. Click the Add button under "Custom shortcuts", press Scroll Lock, and click Apply.
+
+You can take another key, but `--key` has to name the same one, or it doesn't notice when you let go: `KEY_PAUSE` or `KEY_F9`, for example. With two keys together, such as Meta+Pause, name the last one. On KDE I have only tried this in a test session.
+
 - **It listens only while you hold the key**, or between two short presses. Your voice stays on your computer; the AI gets the text.
 - You see the words at the top of your screen while you speak, and the answer there too. When the AI has asked something, your next sentence is the answer to it.
 - "Open Firefox" and "click Save" are done at once, without the AI, when it is certain what you mean. The rest goes to the AI, and so does everything that sends, deletes or pays.
-- "Move this over there": point with the mouse while you say it (on niri).
+- "Move this over there": point with the mouse while you say it (on niri and KDE).
 - "No, the other one" interrupts it. Esc forgets what you are saying.
 - With `--hidden` at the end it works on [a desktop of its own](#a-desktop-of-its-own).
 - It ends five minutes after your last sentence. `QWEN_HANDS_VOICE_STAY=600` makes that ten.
@@ -297,7 +305,7 @@ For the hidden desktop (`qh_hidden.py`):
 | `QWEN_HANDS_HIDDEN_NAME` | Works in the desktop with that name. If there is none, it starts one |
 | `QWEN_HANDS_HIDDEN_SIZE` | Size of its screen, `1600x1000` by default. `1920x1080@120Hz` also sets how often it can draw |
 | `QWEN_HANDS_HIDDEN_RESIZE=1` | Its screen gets the size of the window, instead of being scaled to it |
-| `QWEN_HANDS_HIDDEN_WORKSPACE` | Where the window opens on niri and Sway, `hands` by default. Empty: where your desktop puts it |
+| `QWEN_HANDS_HIDDEN_WORKSPACE` | The workspace on which the window opens, `hands` by default. On KDE only if you have a virtual desktop with that name. Empty: where your desktop puts it |
 | `QWEN_HANDS_HIDDEN_BACK` | The keys that give the mouse back to the AI, `Control_R Pause` by default |
 | `QWEN_HANDS_HIDDEN_SOUND=1` | Its programs may play sound |
 | `QWEN_HANDS_HIDDEN_X=1` | The graphics card draws, even when no window shows it. For games |

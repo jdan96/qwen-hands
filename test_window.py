@@ -289,6 +289,89 @@ class NiriTests(unittest.TestCase):
             place.before(), place.opened(1), place.after()
 
 
+class KdeTests(unittest.TestCase):
+    """A pretended busctl notes what KWin would be asked for."""
+
+    def setUp(self):
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.answers("""
+[ "$6" = loadScript ] && cp "$8" "$XDG_RUNTIME_DIR/script"
+echo "$6 $8 $9" >> "$XDG_RUNTIME_DIR/asked"
+""")
+
+    def answers(self, text):
+        path = os.path.join(self.folder, "busctl")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + text)
+        os.chmod(path, 0o755)
+
+    def place(self, name="Hands", desktop="ubuntu:KDE"):
+        return qh_window.place({
+            "XDG_CURRENT_DESKTOP": desktop, "XDG_RUNTIME_DIR": self.folder,
+            "PATH": self.folder + ":/usr/bin:/bin"}, name, None)
+
+    def read(self, name):
+        with open(os.path.join(self.folder, name)) as f:
+            return f.read()
+
+    def test_a_script_of_ours_is_in_kwin_only_while_it_opens(self):
+        place = self.place()
+        place.before()
+        script = self.read("script")
+        self.assertIn('resourceClass) !== "%s"' % qh_window.APP_ID, script)
+        self.assertIn('=== "hands"', script)
+        (load, path, name), start = map(
+            str.split, self.read("asked").splitlines())
+        self.assertEqual((load, start), ("loadScript", ["start"]))
+        self.assertTrue(os.path.exists(path))  # KWin may not have read it yet
+        place.opened(1), place.shown(), place.after()
+        self.assertEqual(self.read("asked").splitlines()[2:],
+                         ["unloadScript %s " % name])
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_window_that_never_came(self):
+        place = self.place()
+        place.before(), place.after()
+        self.assertIn("unloadScript", self.read("asked"))
+
+    def test_it_opens_all_the_same_when_kwin_does_not_help(self):
+        self.answers("echo no such service >&2; exit 1")
+        log = tempfile.TemporaryFile()
+        self.addCleanup(log.close)
+        with mock.patch.object(qh_window, "WINDOW", shutil.which("true")):
+            view = qh_window.View("wayland-1", "x", {}, self.place(), log)
+        view.close()
+        log.seek(0)
+        self.assertIn(b"no such service", log.read())
+        with mock.patch.object(
+                qh_window.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("busctl", 5)):
+            place = self.place()
+            view._try(place.before), view._try(place.after)
+        log.seek(0)
+        self.assertIn(b"KWin does not answer", log.read())
+
+    def test_only_on_kde_and_with_a_name(self):
+        self.assertIs(type(self.place()), qh_window.Kde)
+        for more in {"desktop": "GNOME"}, {"name": ""}:
+            self.assertIs(type(self.place(**more)), qh_window.Place)
+
+    def test_the_place_hears_of_the_first_picture_once(self):
+        place, (out, into) = mock.Mock(), os.pipe()
+        with mock.patch.object(qh_window.subprocess, "Popen"):
+            view = qh_window.View("wayland-1", "x", {}, place, io.BytesIO())
+        view.it.stdout = open(out, "rb", 0)
+        self.addCleanup(view.it.stdout.close)
+        for line in b"area\t9\t9\n", b"shown\t9\t9\n", b"shown\t8\t8\n":
+            os.write(into, line)
+            view.read()
+            self.assertEqual(view.seen, not line.startswith(b"area"))
+        os.close(into)
+        self.assertTrue(until(lambda: place.shown.called))
+        time.sleep(0.05)
+        place.shown.assert_called_once_with()
+
+
 # --------------------------------------------------------------------------
 # the server inside, and its line to the keeper
 # --------------------------------------------------------------------------

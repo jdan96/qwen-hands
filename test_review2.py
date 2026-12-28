@@ -510,6 +510,22 @@ class KDETests(unittest.TestCase):
             self.assertEqual(s.layout, (3840, 1120))
             self.assertEqual(q.primary_output_name(), name)
 
+    def test_where_the_user_points(self):
+        """For "move this there": on the AI's screen, or nowhere."""
+        d = self.two_screens()  # the pointer is on the left one
+        self.assertEqual(d.where(1920, 1080), (100, 100))
+        with mock.patch.dict(os.environ, QWEN_HANDS_SCREEN="DP-1"):
+            self.assertIsNone(d.where(1920, 1080))
+        import qh_desktop
+        self.kwin.close = mock.Mock()
+        with mock.patch.object(qh_desktop, "load_client",
+                               return_value=self.kwin) as load:
+            eyes = d.eyes()  # with a helper of its own
+            self.assertEqual(eyes.where(1920, 1080), (100, 100))
+            load.assert_called_once_with("qh-kwin")
+            eyes.close()
+        self.kwin.close.assert_called_once()
+
     def test_without_a_name_the_left_screen_is_used(self):
         for env in (None, "HDMI-A-9"):
             self.assertEqual(self.two_screens(env=env).origin(), (0, 40))

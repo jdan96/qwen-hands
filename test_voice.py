@@ -698,6 +698,17 @@ class ChatTests(unittest.TestCase):
             self.assertTrue(self.news.wait_for(lambda: [
                 k for k, _ in self.got].count(kind) >= times, 5), self.got)
 
+    def test_claude_that_only_the_shell_of_the_user_finds(self):
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, HOME=home, PATH="/usr/bin"):
+            self.assertEqual(qh_chat.found("no-such-program"),
+                             "no-such-program")
+            os.makedirs(os.path.join(home, ".local", "bin"))
+            path = put(os.path.join(home, ".local", "bin"),
+                       "no-such-program", "")
+            self.assertEqual(qh_chat.found("no-such-program"), path)
+            self.assertEqual(qh_chat.found("sh"), "/usr/bin/sh")
+
     def test_two_sentences_with_one_answer(self):
         """What comes while a tool runs is answered with what was before."""
         chat = self.chat("""for line in sys.stdin:
@@ -1049,6 +1060,27 @@ class HandsTests(unittest.TestCase):
         names = self.hands.windows()
         for word, ident in (("kate", 7), ("notes", 7), ("discord", 8)):
             self.assertEqual(names.find([word])[1], ident)
+
+    def test_a_desktop_that_has_to_be_asked(self):
+        """KDE: which windows there are, and where the pointer is."""
+        del self.ctx["niri_watch"]
+        eyes = mock.Mock()
+        eyes.where.return_value = 3, 4
+        kde = SimpleNamespace(windows=lambda: self.wins, eyes=lambda: eyes)
+        self.hands.q.desktop = lambda: kde
+        self.assertEqual(self.hands.windows().values["discord"][1], 8)
+        screen = self.ctx["screen"] = SimpleNamespace(width=0, height=0)
+        # nobody has asked for its size before the first press
+        screen.ensure = lambda: vars(screen).update(width=9, height=8)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("QWEN_HANDS_SEAT", None)
+            look = self.hands.eyes()
+            self.assertEqual(look(), (3, 4))
+            eyes.where.assert_called_once_with(9, 8)
+            look.close()
+            eyes.close.assert_called_once()
+            kde.windows = mock.Mock(side_effect=RuntimeError("no answer"))
+            self.assertEqual(self.hands.windows().values, {})
 
     def test_open_a_program_that_is_open_brings_it_to_the_front(self):
         self.answers["open_app"] = {"content": [{

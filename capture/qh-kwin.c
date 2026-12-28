@@ -222,6 +222,15 @@ static void cmd_script(const char *path) {
         snprintf(obj, sizeof obj, "/Scripting/Script%d", id);
         k = sd_bus_call_method(bus, "org.kde.KWin", obj, "org.kde.kwin.Script",
                                "run", &e, NULL, "");
+        while (k >= 0 && !reply_text && (k = sd_bus_process(bus, NULL)) > 0) {}
+        /* No answer yet: KWin numbers a script by how many there are, so when
+         * an older one has gone, the number is that of another one and ours
+         * does not run. This starts all that do not. */
+        if (!reply_text) {
+            sd_bus_error_free(&e);
+            k = sd_bus_call_method(bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
+                                   "start", &e, NULL, "");
+        }
     }
     double end = now_ms() + 3000;
     while (k >= 0 && !reply_text && now_ms() < end) {

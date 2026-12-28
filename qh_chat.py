@@ -16,6 +16,7 @@ on_event(kind, data, when) is called from the reading thread: "ready",
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -33,10 +34,19 @@ def clean_env(env=os.environ):
             if not k.startswith(("KONSOLE", "CLAUDECODE", "CLAUDE_CODE"))}
 
 
+def found(program):
+    """Where it is. A key of the desktop starts us without what the user's
+    shell adds to the PATH, and that is where Claude Code is installed."""
+    places = os.pathsep.join(map(os.path.expanduser, (
+        "~/.local/bin", "~/.claude/local")))
+    return shutil.which(program) or shutil.which(program, path=places) or \
+        program
+
+
 class Chat:
     def __init__(self, mcp_config, on_event=None, model="opus", effort="low",
                  more=(), cwd=None, program="claude", resume=None):
-        self.args = [program, *ARGS, *HANDS, "--mcp-config", mcp_config,
+        self.args = [found(program), *ARGS, *HANDS, "--mcp-config", mcp_config,
                      "--model", model, "--effort", effort, *more]
         if resume:
             self.args += ["--resume", resume]

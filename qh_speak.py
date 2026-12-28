@@ -7,6 +7,8 @@ Claude Code and the hands ready when the sentence is over.
                                      as evdev calls it. niri's config.kdl:
         Scroll_Lock repeat=false { spawn "python3" "/path/qh_speak.py" "--key" "KEY_SCROLLLOCK"; }
         (niri has other names for some: its XF86Tools is KEY_F13)
+                                     KDE: System Settings > Keyboard >
+        Shortcuts > Add New > Command or Script, and then the key
     python3 qh_speak.py --key KEY_PAUSE --hidden     the hands work on a hidden
                                      desktop (qh_hidden.py), not on this one
 
@@ -299,8 +301,11 @@ def setup():
             out.stdout.strip() or out.stderr.strip()))
     print("Ready: %s\nNow it needs a key. On niri, for example:\n"
           '    Scroll_Lock repeat=false { spawn "python3" "%s" "--key" '
-          '"KEY_SCROLLLOCK"; }' % (os.path.dirname(model),
-                                  os.path.join(HERE, "qh_speak.py")))
+          '"KEY_SCROLLLOCK"; }\n'
+          "On KDE: System Settings > Keyboard > Shortcuts > Add New > Command "
+          "or Script, with the command\n    python3 %s --key KEY_SCROLLLOCK\n"
+          "Then add Scroll Lock as its key there." % (
+              os.path.dirname(model), *[os.path.join(HERE, "qh_speak.py")] * 2))
 
 
 def main(argv=None):

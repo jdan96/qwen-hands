@@ -23,7 +23,8 @@ Settings (environment):
   QWEN_HANDS_HIDDEN_NAME=NAME   work in the desktop of that name if there is
                                 one, so that a new session finds its programs
   QWEN_HANDS_HIDDEN_VIEW=1      show it in a window (with `open`: always)
-  QWEN_HANDS_HIDDEN_WORKSPACE   where the window opens on niri and sway:
+  QWEN_HANDS_HIDDEN_WORKSPACE   where the window opens on niri and sway, and on
+                                KDE if there is a virtual desktop of that name:
                                 "hands"; empty: where the desktop puts it
   QWEN_HANDS_HIDDEN_SIZE        of its screen: 1600x1000, or 1920x1080@120Hz
   QWEN_HANDS_HIDDEN_RESIZE=1    its screen gets the size of the window

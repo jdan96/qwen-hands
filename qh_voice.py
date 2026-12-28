@@ -498,7 +498,13 @@ class Hands:
 
     def _windows(self):
         watch = self.ctx.get("niri_watch")
-        if watch is None or not watch.snapshot()[0]:
+        if watch is None:  # only niri tells by itself what is there
+            try:
+                return self.q.desktop().windows()
+            except (OSError, RuntimeError, ValueError, KeyError,
+                    subprocess.TimeoutExpired):
+                return []
+        if not watch.snapshot()[0]:
             return []
         with watch.lock:
             return [dict(w) for w in watch.windows.values()]
@@ -522,14 +528,18 @@ class Hands:
             if p.conf >= 55 and 2 <= len(p.text.strip()) <= 48])
 
     def eyes(self):
-        if os.environ.get("QWEN_HANDS_SEAT") or not isinstance(
-                self.ctx.get("capture"), self.q.CaptureAdapter):
+        if os.environ.get("QWEN_HANDS_SEAT"):
             return None  # the user's pointer is not on this desktop
+        start = self.q.desktop().eyes
+        if not start:
+            if not isinstance(self.ctx.get("capture"), self.q.CaptureAdapter):
+                return None
 
-        def start():
-            adapter = self.q.start_capture_helper()
-            return adapter and adapter.cap
+            def start():
+                adapter = self.q.start_capture_helper()
+                return adapter and adapter.cap
         screen = self.ctx["screen"]
+        screen.ensure()  # at the first press nobody has asked for its size yet
         return qh_where.Eyes(start, (screen.width, screen.height))
 
     # -- what the AI gets with a sentence --

@@ -3,7 +3,7 @@ says, where it opens, and who has the mouse in there.
 
   words()     the line above the picture: the banner's words
   View        hidden/qh-window, run by the keeper of the desktop (qh_hidden.py)
-  Niri, Sway  put it where the user wants it, without taking the focus
+  Niri, Sway, Kde  put it where the user wants it, without taking the focus
   join()      for the server inside (qwen_hands.py): that line is its banner,
               and Esc twice in the window takes the mouse from the AI until the
               user gives it back
@@ -16,6 +16,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -117,6 +118,9 @@ class Place:
 
     def opened(self, pid):
         """Waits until the window of that process is there and in its place."""
+
+    def shown(self):
+        """Its first picture is on the screen."""
 
     def after(self):
         """It has closed."""
@@ -276,6 +280,61 @@ class Niri(Place):
         os.unlink(self.mark)
 
 
+KWIN_PLACE_JS = """
+let now = workspace.activeWindow, had = now;
+workspace.windowActivated.connect(w => {
+    if (w !== now) { had = now; now = w; }
+});
+workspace.windowAdded.connect(w => {
+    if (String(w.resourceClass) !== %s) return;
+    const there = workspace.desktops.find(d => d.name.toLowerCase() === %s);
+    if (there) w.desktops = [there];
+    if (w === now) workspace.activeWindow = had;
+});
+"""
+
+
+class Kde(Place):
+    """KWin gives a new window the focus. A script of ours in KWin gives it
+    back in the same moment, before a key can go to the wrong window: then the
+    new one stands behind the one the user works in, and in the task bar. If
+    one of their virtual desktops has the name, it opens on that one."""
+
+    def __init__(self, env, name):
+        self.env, self.name, self.file = env, name, None
+        self.script = "qwen-hands-window-%d-%d" % (os.getpid(), id(self))
+
+    def kwin(self, method, *args):
+        import qh_desktop
+        with qh_desktop.one_kwin_script(self.env.get("XDG_RUNTIME_DIR")):
+            try:
+                p = subprocess.run(
+                    ["busctl", "--user", "call", "org.kde.KWin", "/Scripting",
+                     "org.kde.kwin.Scripting", method, "s" * len(args), *args],
+                    env=self.env, capture_output=True, text=True, timeout=5)
+            except subprocess.TimeoutExpired:
+                raise OSError("KWin does not answer")
+        if p.returncode:
+            raise OSError("KWin: " + p.stderr.strip())
+
+    def before(self):
+        self.file = tempfile.NamedTemporaryFile(
+            "w", suffix=".js", prefix="qh-", encoding="utf-8")
+        self.file.write(KWIN_PLACE_JS % (json.dumps(APP_ID),
+                                         json.dumps(self.name.lower())))
+        self.file.flush()
+        self.kwin("loadScript", self.file.name, self.script)
+        self.kwin("start")  # all that do not run yet
+
+    def shown(self):
+        file, self.file = self.file, None
+        if file:
+            file.close()
+            self.kwin("unloadScript", self.script)
+
+    after = shown  # when it closes before that
+
+
 def place(outside, name, size):
     """How the window gets to its place on the desktop of `outside`."""
     if name and outside.get("NIRI_SOCKET"):
@@ -283,6 +342,8 @@ def place(outside, name, size):
                     outside.get("XDG_RUNTIME_DIR") or "/tmp", size)
     if name and outside.get("SWAYSOCK"):
         return Sway(outside["SWAYSOCK"], name)
+    if name and "KDE" in outside.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        return Kde(dict(os.environ, **outside), name)
     return Place()
 
 
@@ -341,7 +402,10 @@ class View:
         if not data:
             return None
         *lines, self.buffer = (self.buffer + data).split(b"\n")
-        self.seen |= any(line.startswith(b"shown") for line in lines)
+        if not self.seen and any(x.startswith(b"shown") for x in lines):
+            self.seen = True
+            threading.Thread(target=self._try, args=(self.where.shown,),
+                             daemon=True).start()
         return [line.decode().split("\t") for line in lines]
 
     def close(self):
