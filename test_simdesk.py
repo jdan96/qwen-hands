@@ -149,7 +149,8 @@ class SimDeskTests(unittest.TestCase):
     def test_never_in_another_apps_window(self):
         for case in ("intruder", "late_intruder"):
             answer, got = self.pressed(case, click("Pay"), click("OK"))
-            self.assertIn("another app", answer["text"])
+            # it says so in one of two ways, depending on when the window came
+            self.assertRegex(answer["text"], "another app|came in front")
             self.assertEqual(got, ["Pay"])
 
     def test_the_button_that_belongs_to_a_name(self):
