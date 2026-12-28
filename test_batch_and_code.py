@@ -52,10 +52,34 @@ class RunActionsTests(unittest.TestCase):
     def test_checks_every_action_before_running_any(self):
         r = self.s.call_tool("run_actions", {"actions": [
             {"tool": "click", "args": {"points": [[100, 100]]}},
-            {"tool": "look"}]})
+            {"tool": "windows"}]})
         self.assertTrue(r.get("isError"))
         self.assertIn("nothing ran", r["content"][0]["text"])
         self.assertNotIn("button", self.kinds())
+
+    def test_a_look_in_a_plan_is_no_mistake(self):
+        r = self.s.call_tool("run_actions", {"look_after": '"small"',
+                                             "actions": [
+            {"tool": "click", "args": {"points": [[100, 100]]}},
+            {"tool": "look", "args": {}}]})  # the answer shows it anyway
+        self.assertFalse(r.get("isError"), r["content"])
+        self.assertIn("button", self.kinds())
+
+    def test_only_a_plan_says_that_its_last_step_changed_nothing(self):
+        import qwen_hands as q
+        said = {"content": [{"type": "text", "text": "the picture"}]}
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ctx = q.make_context(os.path.join(folder.name, "log"))
+        with mock.patch.object(q, "settle", return_value=False), \
+                mock.patch.object(q, "tool_look", side_effect=lambda *a: {
+                    "content": list(said["content"])}):
+            one = q.tool_open_app({"command": "true"}, ctx)
+            plan = q.tool_run_actions({"actions": [
+                {"tool": "move", "args": {"x": 5, "y": 5}},
+                {"tool": "move", "args": {"x": 9, "y": 9}}]}, ctx)
+        self.assertNotIn("changed nothing", q._text_of(one))
+        self.assertIn("The last step changed nothing", q._text_of(plan))
 
     def test_settle_rules(self):
         import qwen_hands as q

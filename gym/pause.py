@@ -186,6 +186,50 @@ def a_nudge_is_no_pause(s):
     same(s.log().count("paused:"), 0, "pauses")
 
 
+def written_again(s, *steps):
+    """What was meant for City went into Name, and the hands write both once
+    more, when the user takes the mouse."""
+    def name():
+        return s.a.holds().get("name", "")
+    s.plan(*steps)
+    assert lab.until(lambda: name() == "Leon", 8), "the click got through"
+    assert lab.until(lambda: 9 < len(name()) < 200, 8), "not written again"
+    s.user.move(420, 500, 0.3)
+    said, wrong, _ = s.told()
+    assert not wrong, said
+    same(len(s.a.events("deaf")), 1, "clicks that nobody got")
+    same((name(), s.a.holds().get("city"), s.a.holds()["saved"]),
+         (LONG.strip(), "Leon", int(steps[-1][0] == "click")), "the form")
+
+
+TWO_FIELDS = (("type_text", {"field": "Name", "text": LONG.strip()}),
+              ("type_text", {"field": "City", "text": "Leon"}))
+SAVE = "click", {"text": "Save"}
+
+
+@case
+def moved_while_two_fields_are_written_again(s):
+    written_again(s, *TWO_FIELDS, SAVE)
+
+
+@case
+def moved_while_the_last_field_is_written_again(s):
+    """The plan is over then, and only its picture is missing."""
+    written_again(s, *TWO_FIELDS)
+
+
+@case
+def moved_while_a_form_is_written_again(s):
+    """The same for `fill`: it looks at all that it has set, also at what it
+    had set before the pause."""
+    written_again(s, ("fill", {"values": {"Name": LONG.strip(),
+                                          "City": "Leon"}}), SAVE)
+
+
+for _case in CASES[-3:]:
+    _case.kinds = "deaf", "list"
+
+
 def cut_a_drag(s, x1, y1, x2, y2):
     s.hands.call("type_text", field="Name", text="one two three four five")
     s.hands.call("look")
@@ -595,7 +639,8 @@ def run(names, folder):
         os.makedirs(place)
         start, scene, more = time.monotonic(), None, ""
         try:
-            scene = Scene(place, **{"env": {}, **getattr(func, "hands", {})})
+            scene = Scene(place, getattr(func, "kinds", ("form", "list")), **{
+                "env": {}, **getattr(func, "hands", {})})
             more = func(scene) or ""
             result = "ok"
         except Exception as e:

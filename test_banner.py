@@ -130,6 +130,8 @@ class PlanTests(Case):
                 ("open_app", {"command": "/usr/bin/kcalc -x"},
                  ["open", "kcalc"]),
                 ("scroll", {"amount": -3}, ["scroll", "down"]),
+                ("fill", {"values": {"Name": "Ana", "PIN": "1234"}},
+                 ["fill in", "Name, PIN"]),
                 ("click", {"points": "nonsense"}, None),
                 ("open_app", {"command": "a 'b"}, None),
                 ("press", None, None)):

@@ -22,6 +22,7 @@ STILL_S = 3.0       # ...but not when the window stood still this long
 LINE_AFTER_S = 0.8  # a part of a longer label counts only after this
 SKIP_AFTER_S = 0.7  # an optional target is given up this early
 REACT_S = 0.7       # a click may show its effect this late
+QUESTION_S = 1.2    # ...or when a smaller window stands in front this long
 STAND_S = 0.08      # a window that changed must stand still this long
 CLOSER_AFTER_S = 0.15  # ...and this long before a closer look at its letters
 STOOD_S = 0.4       # ...or, while a part of it never rests, the words must
@@ -71,13 +72,14 @@ def changed_cells(a, b):
     h, w = a.shape[0] // CELL * CELL, a.shape[1] // CELL * CELL
     if not h or not w:
         return None
-    differ = np.ascontiguousarray(a[:h, :w] != b[:h, :w]).reshape(h, w * 3)
-    eight = differ.view(np.uint64)  # eight answers at a time: 5 ms, not 60
-    each = CELL * 3 // 8
-    across = eight[:, 0::each].copy()
+    # eight colours at a time: 3 ms for a whole screen, not 60
+    a, b = (np.ascontiguousarray(p).reshape(len(p), -1)[:h, :w * 3].view(
+        np.uint64) for p in (a, b))
+    differ, each = a != b, CELL * 3 // 8
+    across = differ[:, 0::each].copy()
     for i in range(1, each):
-        across |= eight[:, i::each]
-    return np.bitwise_or.reduceat(across, np.arange(0, h, CELL), axis=0) != 0
+        across |= differ[:, i::each]
+    return np.logical_or.reduceat(across, np.arange(0, h, CELL), axis=0)
 
 
 class Restless:
@@ -175,10 +177,16 @@ class Finder:
         self.newest, self.looked = None, -1e9  # last picture in find(), when
         self.whole = -1e9, 1.0  # when the last whole picture was, its scale
         self.ready = {}  # fields found ahead of their turn, see prepare()
+        self.just = None  # the picture in which such a button still stood
         self.views = []        # [(picture, places, pieces)] seen, last first
+        self.unhide = None     # closes a list that a field has opened
+        self.careful = False   # such lists open on a timer here
         self.close = None      # (labels, picture, places, pieces), _closer()
         self.stood = None      # pieces that stood still, for an _at_rest() one
         self.lesson = None     # what before_lesson() kept for learn()
+        self.tidy = None       # the screen after one was closed for a click
+        self.leaving = None    # the field that was typed in right before it
+        self.lost = None       # the field whose text is not in it
         self.moves = False     # does something always move in this window?
         self.restless = Restless()
         self.covered = []      # [x, y, w, h] on the screen that grab() blanks
@@ -188,16 +196,25 @@ class Finder:
         self.before = None    # the screen just before the last action
         self.blank = []       # ...and what was covered then
         self.acted = 0.0      # when that was
+        self.acted_before = 0.0  # and the one before it
         self.at = None        # where the last click went
         self.last = None      # (plain words, box) of the last click by words
+        self.acted_in = None  # the window of the last action: its place
         self.quick = False    # an action that opens nothing (typing)
         self.old = []         # the texts that were in view then
         self.still = 0.0      # since when the window has not changed
+        self.entered = None   # the field that was typed in last: qh_suggest
 
-    def note(self, at=None, target=None, quick=False):
+    def note(self, at=None, target=None, quick=False, seen=None):
         """Call this just before an action. What is new after it is the
-        likelier target, and tells whether the action did anything."""
-        if target is not None and self.read_from:
+        likelier target, and tells whether the action did anything. `seen`:
+        the picture of now, when the caller has just taken one."""
+        just, self.just = self.just, None
+        if seen is not None:
+            self.before = seen
+        elif target is not None and just is not None:
+            self.before = just  # a prepared one: that was not read again
+        elif target is not None and self.read_from:
             self.before = self.read_from[0]  # find() has just looked
         elif quick and (self.ready or
                         self.clock() - self.looked < FRESH_S):
@@ -208,13 +225,24 @@ class Finder:
         if not quick:
             self.looked = -1e9  # what this does is not in that picture
             self.ready = {}
+        self.acted_before = self.acted
         self.at, self.quick, self.acted = at, quick, self.clock()
         self.last, self.old = None, []
+        self.acted_in = self.read_from and self.read_from[1][0]
         if target is not None:
             self.last = qh_text.plain(target.words), target.box
             self.old = [p for p in self.stood or self.pieces
                         if len(qh_text.plain(p.text)) > 2 and p.conf > 60 and
                         qh_text.plain(p.text) != self.last[0]]
+
+    def _question(self, place):
+        """Has a smaller window come up since the last action? What is waited
+        for does not come before that has its answer."""
+        def size(p):
+            return (p[2] - p[0]) * (p[3] - p[1])
+        import qh_fill
+        return bool(self.acted_in) and size(place) < 0.6 * size(
+            self.acted_in) and not qh_fill.says_loading(self.pieces)
 
     def _look(self, rect):
         """(picture of the screen, scale). After typing only the window can
@@ -285,9 +313,12 @@ class Finder:
         x1 = min(width, int(round((rect[0] + rect[2]) * scale)))
         y1 = min(height, int(round((rect[1] + rect[3]) * scale)))
         x0, y0 = max(0, x0), max(0, y0)
-        places = [(x0, y0, x1, y1)]
+        places, was = [(x0, y0, x1, y1)], self.acted_in
         if self.at is None or (x1 - x0) * (y1 - y0) > 0.93 * width * height:
             return places
+        if was and (abs(was[2] - was[0] - x1 + x0) > CELL or
+                    abs(was[3] - was[1] - y1 + y0) > CELL):
+            return places  # another window: what moved is the one before
         cells = self._changed(self.before, full)
         if cells is None or not cells.any():
             return places
@@ -646,8 +677,16 @@ class Finder:
         is enough for a field ("E-mail" for "E-mail address"), and any part
         of a line when it only has to be seen. `at`: where it was last time,
         when it is there more than once."""
-        if field and self.ready:
-            target = self._ready(words, near)
+        if not field and self.ready and at is None and not seen_only:
+            target = self._ready(words, near, False)
+            if target:
+                return target
+        if field:
+            ready = dict(self.ready)
+            target = self._ready(words, near) if ready else None
+            if not target and self.entered and self.unhide and self.unhide():
+                self.ready = ready  # it may only have been covered
+                target = self._ready(words, near)
             if target:
                 return target
         # still: since when nothing changed but what never rests; quiet: since
@@ -719,6 +758,9 @@ class Finder:
                     if target:
                         return target
                     m, why = None, instead if shaky else why or instead
+            if m is None and self.entered and self.unhide and \
+                    self.unhide(words):
+                continue
             if m is None or last is None or last[0] != m.piece or any(
                     abs(a - b) > 3 for a, b in zip(last[1], m.box)):
                 stood = now
@@ -749,6 +791,9 @@ class Finder:
                 if soon:
                     why = "%r is there, but it did not stand still" % m.piece[:60]
             now = self.clock()
+            if seen and now - self.still >= QUESTION_S and \
+                    self._question(seen[1][0]):
+                patience = min(patience, QUESTION_S)
             # words that are missing may come when a spinner ends
             if now - start >= limit or not soon and \
                     now - (self.still if optional else quiet) >= patience:
@@ -824,6 +869,15 @@ class Finder:
         """The same in what was read last."""
         return max(len(qh_text.find_words(self.pieces, w)) for w in words)
 
+    def shot(self):
+        """(picture, scale, places) of now, with its pieces read; NotHere."""
+        rect = self.area()
+        full, scale = self._look(rect)
+        self.newest, self.looked = full, self.clock()
+        places = self._places(full, scale, rect)
+        self._read(full, scale, places)
+        return full, scale, places
+
     def see(self):
         """Read the window in front as it is now; its pieces."""
         rect = self.area()  # first: it says which windows to leave out
@@ -831,32 +885,35 @@ class Finder:
         self._read(full, scale, self._places(full, scale, rect))
         return self.pieces
 
-    def prepare(self, fields):
+    def prepare(self, fields, button=None):
         """Find the coming fields of this form in the picture that has just
-        been read: [(words, near)]. Typing moves nothing, so each needs only
-        a look at its own place later. Stops at the first that is not
-        certain: that one is looked for when its turn comes."""
+        been read: [(words, near)], and the button that is clicked after
+        them. Typing moves nothing, so each needs only a look at its own
+        place later. Stops at the first that is not certain: that one is
+        looked for when its turn comes."""
         self.ready = {}
         if not self.read_from:
             return
         (full, places), scale = self.read_from, self.whole[1]
-        for words, near in fields:
-            m, box, note = self._choose(full, scale, words, near, True, 2)
-            if m is None or note or not box:
+        for i, (words, near) in enumerate(fields + [button] * bool(button)):
+            field = i < len(fields)
+            m, box, note = self._choose(full, scale, words, near, field, 2)
+            if m is None or note or field and not box:
                 break
+            box = box or m.box
             x0, y0 = min(m.box[0], box[0]), min(m.box[1], box[1])
             x1 = max(m.box[0] + m.box[2], box[0] + box[2])
             y1 = max(m.box[1] + m.box[3], box[1] + box[3])
-            self.ready[_key(words, near)] = (
+            self.ready[_key(words, near) + (field,)] = (
                 Target((box[0] + box[2] / 2) / scale,
                        (box[1] + box[3] / 2) / scale,
                        tuple(v / scale for v in box), m.piece, None),
                 full, (x0, y0, x1 - x0, y1 - y0), places[0], scale)
 
-    def _ready(self, words, near):
+    def _ready(self, words, near, field=True):
         """The prepared Target, if the label and its field still look as they
         did, in the same window; else None, and nothing prepared counts."""
-        got = self.ready.pop(_key(words, near), None)
+        got = self.ready.pop(_key(words, near) + (field,), None)
         if got:
             target, full, box, place, scale = got
             try:
@@ -864,8 +921,19 @@ class Finder:
             except NotHere:
                 rect = None
             if rect and (int(rect[0] * scale), int(rect[1] * scale)) == \
-                    place[:2] and self._stands(full, box, scale):
-                return target
+                    place[:2]:
+                if field and self._stands(full, box, scale):
+                    return target
+                if not field:  # what the click does is compared with all
+                    now, _ = self._look(rect)
+                    self.newest, self.looked = now, self.clock()
+                    x, y, w, h = box
+                    a, b = (p[max(0, y - 2):y + h + 2, max(0, x - 2):x + w + 2]
+                            for p in (full, now))
+                    if a.shape == b.shape and (abs(
+                            a.astype(int) - b) > 40).any(axis=2).mean() < .02:
+                        self.just = now
+                        return target
         self.ready = {}
         return None
 

@@ -74,6 +74,7 @@ def qt_platform():
 
 qt_platform()
 import numpy as np                                       # noqa: E402
+import shiboken6                                         # noqa: E402
 from PySide6 import QtCore as C, QtGui as G              # noqa: E402
 from PySide6 import QtTest as T, QtWidgets as W          # noqa: E402
 
@@ -93,7 +94,7 @@ class Desk(C.QObject):
 
     def __init__(self):
         super().__init__()
-        self._soon.connect(self._run, C.Qt.QueuedConnection)
+        self._soon.connect(self._in_turn, C.Qt.QueuedConnection)
         self._wait.connect(self._run, C.Qt.BlockingQueuedConnection)
         self.changed = threading.Condition()
         self.damage = 0
@@ -105,6 +106,7 @@ class Desk(C.QObject):
         self.at = (WIDTH // 2, HEIGHT // 2)
         self.down = C.Qt.NoButton
         self.mods = set()
+        self.turn, self.letter = [], False  # see _in_turn()
         self.picture = (None, -1)
         self.events = []         # what reached the app, with times
         y, x = np.mgrid[0:HEIGHT, 0:WIDTH]
@@ -118,6 +120,14 @@ class Desk(C.QObject):
             self.frames.start(40)
 
     @C.Slot(object)
+    def _in_turn(self, job):
+        """QTest runs the event loop before a letter is in: what comes then
+        waits for it, else the letters change places in a busy program. (Not
+        after a click or Enter: these may open a dialog and return late.)"""
+        self.turn.append(job)
+        while self.turn and not self.letter:
+            self._run(self.turn.pop(0))
+
     def _run(self, job):
         job()
 
@@ -150,6 +160,10 @@ class Desk(C.QObject):
         wins = [w for w in W.QApplication.topLevelWidgets()
                 if w.isVisible() and w.windowHandle() and
                 not w.testAttribute(C.Qt.WA_DontShowOnScreen)]
+        for w in list(self.placed):
+            if not shiboken6.isValid(w):  # a dialog that was closed for good
+                del self.placed[w]
+                self._arrange()
         for w in wins:
             if w not in self.placed:
                 self._place(w)
@@ -207,7 +221,8 @@ class Desk(C.QObject):
         for i, w in enumerate(wins):
             app = w.property("app")  # set: it belongs to another app
             out[self.placed[w][3]] = {
-                "id": self.placed[w][3], "app_id": app or "sim-app",
+                "id": self.placed[w][3], "app_id": app or
+                W.QApplication.desktopFileName() or "sim-app",
                 "pid": abs(hash(app)) % 9999 + 10 if app else 1,
                 "title": w.windowTitle(), "is_focused": w is wins[-1],
                 "is_floating": False, "workspace_id": 1,
@@ -316,12 +331,9 @@ class Desk(C.QObject):
 
     def wheel(self, notches):
         w, p = self._target()
-        if w:
-            child = w.childAt(p) or w
-            C.QCoreApplication.postEvent(child, G.QWheelEvent(
-                C.QPointF(child.mapFrom(w, p)), C.QPointF(*self.at),
-                C.QPoint(0, 0), C.QPoint(0, 120 * notches), C.Qt.NoButton,
-                C.Qt.NoModifier, C.Qt.NoScrollPhase, False))
+        if w:  # through the window: Qt hands it on to what scrolls there
+            T.QTest.wheelEvent(w.windowHandle(), C.QPointF(p),
+                               C.QPoint(0, 120 * notches))
 
     def key(self, code, down):
         if code in MODS:
@@ -348,7 +360,11 @@ class Desk(C.QObject):
             if k == code and bool(need) == ("shift" in self.mods):
                 if down:
                     self._note("char", char=ch, window=w.windowTitle())
-                act(w.windowHandle(), ch, mods)
+                self.letter = True
+                try:
+                    act(w.windowHandle(), ch, mods)
+                finally:
+                    self.letter = False
                 return
 
 
@@ -452,6 +468,9 @@ class Backend:
 def server(desk):
     """(the server module, its context) wired to the pretend desktop."""
     sys.path.insert(0, REPO)
+    for name in ("BOOKS", "PREPARED"):  # never what the user's own hands know
+        os.environ.setdefault("QWEN_HANDS_" + name, os.path.join(
+            TMP, name.lower()))
     import evdev.ecodes as ecodes
     import qwen_hands as q
     ctx = q.make_context(os.path.join(TMP,
@@ -489,6 +508,19 @@ def server(desk):
 
     def nothing(*args, **kwargs):
         raise RuntimeError("not in the pretend desktop")
+
+    try:  # what is learned of a program is kept for its version
+        import qh_go
+        qh_go.version_of = lambda pid, proc="": "sim"
+        import qh_tree  # its bus would be the real desktop's
+        if os.environ.get("SIM_TREE"):
+            import simtree
+            qh_tree.Tree = lambda: simtree.Tree(desk)
+        else:
+            qh_tree.Tree = nothing
+    except ImportError:
+        pass  # an older copy of the server
+
     board = {}  # the clipboard, and niri's way to fill it with a window
 
     def niri(*args):
@@ -649,6 +681,13 @@ def main(argv):
                 print(json.dumps({"tool": tool, "s": round(took, 2),
                                   "error": error, "picture": bool(pic),
                                   "text": text}), flush=True)
+                if error:  # a model reads it first: handle() counts on that
+                    time.sleep(0.6)
+            if os.environ.get("SIM_TYPED"):  # a file: every letter typed
+                with open(os.environ["SIM_TYPED"], "w",
+                          encoding="utf-8") as f:
+                    f.write("".join(e["char"] for e in desk.events
+                                    if e["kind"] == "char"))
         run_app(argv[2:], work)
     else:
         sys.exit(__doc__)

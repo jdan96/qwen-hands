@@ -1,6 +1,7 @@
-"""Four different jobs in each of five programs: the first one, and three
-later ones that use the same screens. SERIES[program] is a list of (what to
-ask for, what must come out)."""
+"""Four different jobs in each of five programs, and three in those of
+forms.py: the first one, and later ones that use the same screens.
+SERIES[program] is a list of (what to ask for, what must come out)."""
+from forms import JOBS
 from office import TASKS
 
 _SET = {"theme": "Light", "language": "English", "location": True,
@@ -101,6 +102,7 @@ SERIES = {
              "terms": True, "seat": "Window seat", "name": "Leo Rossi",
              "email": "leo@example.com", "pay": "Pay later at the station"})],
 }
+SERIES.update(JOBS)
 # "settings" is the first job, "settings2" to "settings4" the later ones
 TASKS = {p + (str(i) if i > 1 else ""): job for p, jobs in SERIES.items()
          for i, job in enumerate(jobs, 1)}

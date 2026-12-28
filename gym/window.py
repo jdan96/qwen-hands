@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """A window for tests: window.py TITLE LOG [KIND]. It writes down every press,
 key, menu and change it gets, with the time, so that a test can tell what
-landed where. Nothing leaves it."""
+landed where. Nothing leaves it.
+
+KIND: form; list, with a long text; deaf, a form that gives the first click
+on City to nobody when something was typed into Name, as it is when a list of
+suggestions opens just then."""
 import json
 import sys
 import time
@@ -17,10 +21,18 @@ def main(title, path, kind="form"):
         out.write(json.dumps(dict(more, t=time.monotonic(), kind=what)) + "\n")
 
     class All(C.QObject):
-        painted = False
+        painted, deaf = False, kind == "deaf"
 
         def eventFilter(self, it, e):
             t = e.type()
+            if self.deaf and t == C.QEvent.MouseButtonPress and state.get(
+                    "name") and isinstance(it, G.QWindow):
+                city = win.findChild(W.QLineEdit, "City")
+                if city.rect().contains(city.mapFrom(
+                        win, e.position().toPoint())):
+                    self.deaf = False
+                    note("deaf")
+                    return True
             if t in (C.QEvent.MouseButtonPress, C.QEvent.MouseButtonRelease) \
                     and isinstance(it, G.QWindow):
                 p = e.position()
@@ -75,7 +87,7 @@ def main(title, path, kind="form"):
                 h = W.QHBoxLayout()
                 label = W.QLabel(name)
                 label.setFixedWidth(70)
-                field = W.QLineEdit()
+                field = W.QLineEdit(objectName=name)
                 field.textChanged.connect(
                     lambda text, k=name.lower(): put(**{k: text}))
                 h.addWidget(label)

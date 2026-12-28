@@ -3,6 +3,7 @@ and what must never be clicked. Fake mode only: nothing real is touched."""
 
 import os
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -81,6 +82,19 @@ class WordsTests(unittest.TestCase):
     def test_a_misread_letter_in_a_long_word_still_counts(self):
         self.assertEqual(rank("Turn off notifications",
                               "Turn off notifirations", conf=80), 2)
+
+    def test_an_empty_box_to_tick_before_the_label(self):
+        # Chrome's is read as "[CJ", and for sure it is not
+        def boxed(first, conf):
+            words = ((first, 28, 13), ("Direct", 49, 40), ("flights", 94, 43))
+            return [qh_text.Piece(first + " Direct flights", 28, 100, 109, 16,
+                                  80, words, (conf, 96, 96))]
+        for first in ("[CJ", "(J)", "[|]", "[J"):
+            m = qh_text.find_words(boxed(first, 36), "Direct flights")[0]
+            self.assertGreaterEqual(m.rank, 2, first)
+        for first, conf in (("No", 96), ("No", 40), ("(no)", 95)):
+            m = qh_text.find_words(boxed(first, conf), "Direct flights")[0]
+            self.assertLess(m.rank, 2, first)
 
     def test_letters_that_are_drawn_the_same(self):
         self.assertEqual(rank("I accept", "1accept", conf=96), 3)
@@ -220,6 +234,20 @@ class FinderTests(unittest.TestCase):
         self.assertTrue((self.f.before == seen).all())
         self.assertFalse((self.f.before == old).all())
 
+    def test_a_window_that_opens_while_the_one_before_is_read(self):
+        """The picture must not be older than the answer to which window is
+        in front: at the place of the new one it would show nothing."""
+        grab = self.f.grab
+
+        def and_then_it_opens(rect=None):
+            seen = grab(rect)
+            self.window = (400, 300, 300, 200)
+            self.show(("Allow", 500, 400))
+            return seen
+        self.f.grab = and_then_it_opens
+        self.assertEqual([p.text for p in self.f.see()], ["Page 1", "Next"])
+        self.assertEqual([p.text for p in self.f.see()], ["Allow"])
+
     def test_after_typing_only_the_window_is_looked_at(self):
         grabs, grab = [], self.f.grab
         self.f.grab = lambda rect=None: grabs.append(rect) or grab(rect)
@@ -238,9 +266,9 @@ class FinderTests(unittest.TestCase):
         self.f.find(["City"])
         self.assertIn(None, grabs)
 
-    def form(self, *more, city=(300, 400)):
+    def form(self, *more, city=(300, 400), noise=()):
         self.show(("Name", 300, 300), ("City",) + city, ("Zip", 300, 500),
-                  *more)
+                  *more, noise=noise)
 
     def prepared(self):
         """The form was read for its first field; the others are prepared."""
@@ -263,6 +291,53 @@ class FinderTests(unittest.TestCase):
         self.assertEqual(self.f.find(["Zip"], field=True).box[:2], (360, 500))
         self.assertEqual(len(grabs), 2)
         self.assertTrue(all(r and r[2] < 200 and r[3] < 30 for r in grabs))
+
+    def test_the_button_after_the_fields_takes_one_look_at_the_window(self):
+        def ready(*more):
+            self.setUp()
+            self.f.reader = self
+            self.form(("Save", 600, 600))
+            with mock.patch.object(qh_text, "field_of", lambda _, box, *more: (
+                    box[0] + 60, box[1], 100, box[3])):
+                self.f.find(["Name"], field=True)
+                self.f.prepare([(["City"], None)], (["OK", "Save"], None))
+            self.f.note(quick=True)
+            self.f.find(["City"], field=True)
+            self.f.note(quick=True)
+            self.form(*more, noise=[(400, 400, 40, 10)])  # what was typed
+            return self.count_looks()
+        grabs, reads = ready(("Save", 600, 600))
+        t = self.f.find(["OK", "Save"])
+        self.assertEqual((t.box[:2], len(grabs), reads), ((600, 600), 1, []))
+        self.f.note((int(t.x), int(t.y)), t)  # what the click does is seen
+        self.assertTrue((self.f.before == self.picture).all())
+        # it has moved, or was given by another name: as always
+        for place, words in ((620, ["OK", "Save"]), (600, ["Save"])):
+            grabs, reads = ready(("Save", place, 600))
+            self.assertEqual(self.f.find(words).box[:2], (place, 600))
+            self.assertTrue(reads)
+
+    def count_looks(self):
+        grabs, reads, grab, read = [], [], self.f.grab, self.read
+        self.f.grab = lambda rect=None: grabs.append(rect) or grab(rect)
+        self.read = lambda rgb, *a: reads.append(rgb.size) or read(rgb, *a)
+        return grabs, reads
+
+    def test_a_new_window_is_no_menu_of_the_one_it_came_from(self):
+        """That one was pushed aside, and its labels do not count."""
+        moved = [(100, 60, 700, 300)]  # from the click on
+
+        def places():
+            return self.f._places(self.picture, 1.0)
+        self.show(("New", 300, 100), ("Name", 500, 200))
+        self.click("New")
+        self.show(("Name", 400, 200), noise=moved)
+        self.window = (200, 50, 800, 600)
+        self.assertEqual(len(places()), 2)  # as a menu beyond it would look
+        self.window = (850, 50, 300, 300)
+        self.show(("Name", 400, 200), ("Name", 900, 90), noise=moved)
+        self.assertEqual(places(), [(850, 50, 1150, 350)])
+        self.assertEqual(self.f.find(["Name"]).box[:2], (900, 90))
 
     def test_a_field_that_moved_or_is_covered_is_looked_for_again(self):
         for change in (lambda: self.form(city=(300, 450)),
@@ -721,6 +796,30 @@ class WindowPlaceTests(unittest.TestCase):
         self.assertFalse(qh_target.sides_at(a, [(900, 43)], 700, 600))
         whole = self.screen((0, 0, 700, 720))
         self.assertTrue(qh_target.sides_at(whole, [(0, 0)], 700, 720))
+
+    def test_a_window_that_slides_in_while_the_computer_is_busy(self):
+        """It comes to rest with the fourth look. On an idle computer that is
+        after a quarter of a second, else each look may take that long; and
+        one that has no clear sides must not be waited for much longer."""
+        size, ends = (420, 300), {}
+        for look_s in (0.06, 0.25):
+            for there in (True, False):
+                now, looks = [0.0], []
+
+                def picture(ctx):
+                    now[0] += look_s
+                    looks.append(1)
+                    x = 1000 - 40 * min(4, len(looks))
+                    return self.screen(*[(x, 50) + size] * there), 1.0
+                ctx = {"screen": types.SimpleNamespace(width=1280)}
+                with mock.patch.object(q, "screen_picture", picture), \
+                        mock.patch.object(q.time, "monotonic",
+                                          lambda: now[0]):
+                    got = q._place_by_sides(ctx, {"id": 1}, size)
+                self.assertEqual(got, (840, 50) if there else None)
+                ends[look_s, there] = now[0]
+        self.assertLess(ends[0.06, False], 0.6)
+        self.assertLess(ends[0.25, False], 2.1)
 
     def test_a_field_is_not_the_bottom_of_a_dialog(self):
         """A note covers the top of the dialog, and one of its fields ends as

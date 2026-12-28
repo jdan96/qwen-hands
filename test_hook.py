@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -107,12 +108,38 @@ class HookTests(unittest.TestCase):
         self.assertEqual(words, "New contact | Search")
         self.assertTrue(last.startswith("This is enough to plan with"))
 
+    def test_the_words_belong_to_the_window_that_is_named(self):
+        """A dialog opens while the window behind it is read."""
+        self.ctx["_finder"] = Eyes(["Desk lamp"], ["Allow", "Decline"])
+        self.ctx["_front"] = (1, (7, "shop"))
+        with mock.patch.object(q.qh_target, "list_of",
+                               lambda p, n: " | ".join(x.text for x in p)), \
+                mock.patch.object(q, "focused_window", lambda ctx: {
+                    "id": 2, "title": "Cookies", "app_id": "shop"}):
+            text = self.ask(event="request", prompt="qwen hands")[
+                "hookSpecificOutput"]["additionalContext"]
+        self.assertIn("'Cookies'", text)
+        self.assertIn("Allow | Decline", text)
+        self.assertNotIn("Desk lamp", text)
+
     def test_never_the_words_of_the_chat_itself(self):
         def chat(_):
             raise qh_target.NotHere("the chat")
         with mock.patch.object(q, "front_rect", chat):
             self.assertEqual(self.ask(event="request", prompt="qwen hands"),
                              {})
+
+    def test_whether_it_is_over_does_not_wait_for_what_is_learned(self):
+        """Claude Code asks that after every plan, and the AI waits for the
+        answer while the map of the pages is still being drawn."""
+        did = []
+        self.ctx["_maps"] = types.SimpleNamespace(**{
+            what: lambda ctx, *more, what=what: did.append(what)
+            for what in ("wait", "soon", "words")})
+        self.ask(event="after")
+        self.assertEqual(did, [])
+        self.ask(event="request", prompt="qwen hands")
+        self.assertEqual((did[0], did[-1]), ("wait", "soon"))
 
     def test_the_turn_ends_once_after_the_proof(self):
         self.assertEqual(self.ask(event="after"), {})

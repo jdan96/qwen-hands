@@ -4,6 +4,7 @@ The server's real-mode code on a pretend KWin with two screens."""
 
 import json
 import os
+import tempfile
 import time
 import types
 import unittest
@@ -14,6 +15,7 @@ try:
 except ImportError:
     np = None
 import qh_desktop
+import qh_pages
 import qwen_hands as q
 from test_words import piece
 
@@ -189,6 +191,49 @@ class DesktopWordsTests(Desk):
         self.assertLess(self.find("Files")[0], 900)
         self.desk([CHAT_HERE, SHOP], "desk", ("Pay", 1100, 600))
         self.assertTrue(self.find("Pay")[0])  # another window: as before
+
+
+class FormTests(Desk):
+    """fill() and the maps of the programs' pages: both are about a window,
+    and never take the desktop for one."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.object(q, "BOOKS", folder.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.folder = folder.name
+
+    def test_no_form_on_the_desktop(self):
+        for windows, front, say in (
+                ([CHAT_AWAY], "chat", "chats with you"),
+                ([FILM], "film", "on another screen")):
+            self.desk(windows, front, ("City", 200, 300))
+            self.ctx["_field"] = False  # from the call before
+            self.ctx["_ahead"] = []     # a step of a plan
+            r = q.tool_fill({"values": {"City": "Lima"}}, self.ctx)
+            self.assertTrue(r["isError"])
+            self.assertIn(say, q._text_of(r))
+            self.assertEqual(self.ctx["pointer"].mock_calls, [])
+
+    def test_the_desktop_is_no_page_of_a_program(self):
+        """A click on a widget, while a film runs on the other screen."""
+        self.desk([FILM], "film", ("Rain", 1200, 300))
+        found, error = q.target_by_words({"text": "Rain", "wait_ms": 300},
+                                         self.ctx)
+        self.assertTrue(found, error)
+        f = q.finder(self.ctx)
+        f.note((int(found.x), int(found.y)), found)
+        maps = qh_pages.Maps(q, self.folder)
+        maps.clicked(self.ctx, ["Rain"])
+        self.assertEqual(maps.trail, [])
+        with mock.patch.object(q, "guide", return_value=None):
+            self.assertEqual(maps.words(self.ctx, True), "")
+
+    def test_the_chat_has_no_map(self):
+        self.desk([CHAT_AWAY], "chat", ("Rain", 1200, 300))
+        self.assertIsNone(qh_pages.Maps(q, self.folder).of(self.ctx))
 
 
 class CameInFrontTests(Desk):

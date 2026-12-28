@@ -77,6 +77,8 @@ def resumable(name, func):
     @functools.wraps(func)
     def run(args, ctx):
         pauser = ctx.get("pauser")
+        if name == "fill" and "_ahead" not in ctx:
+            pauser = None  # a plan of one step, and that one comes here too
         return pauser.run(name, func, args) if pauser else func(args, ctx)
     return run
 
@@ -140,9 +142,9 @@ def ready(ctx, name, args):
 
 
 def again(ctx, step, do):
-    """do(): one step of a replay, an error text or None. Once more when a
-    pause cut it short."""
-    pauser = ctx.get("pauser")
+    """do(): one step of a replay, or what comes after a step; an error text
+    or None. Once more when a pause cut it short."""
+    pauser, sent = ctx.get("pauser"), ctx.get("_sent")
     if not pauser:
         return do()
 
@@ -152,6 +154,7 @@ def again(ctx, step, do):
                 "content": [{"type": "text", "text": wrong or ""}]}
     result = pauser.run(step["tool"], func, {
         "field": step["args"].get("field"), "look_after": False})
+    ctx["_sent"] = sent  # by the step around it
     return pauser.q._text_of(result) if result.get("isError") else None
 
 
@@ -693,7 +696,10 @@ class Pauser:
                     answer["content"] += q.tool_look({}, ctx)["content"]
                 return answer
             finder = ctx.get("_finder")
-            memory = dict(vars(finder)) if finder else None
+            # which field was entered last is no note for the step: it says
+            # what stands on the screen, and may be open there
+            memory = {k: v for k, v in vars(finder).items() if k not in (
+                "entered", "careful")} if finder else None
             spots = self._spots(todo) if name == "drag" else None
             there = self._windows() if name == "open_app" else None
             n, began, was = self.count, self.clock(), self.acting
@@ -719,9 +725,12 @@ class Pauser:
             # cut short, or gone wrong by what the user did, most likely
             if memory:  # what was noted or half read for this step is void
                 vars(finder).update(memory)
-            elif ctx.get("_finder"):
-                ctx["_finder"].forget()
-                ctx["_finder"].read_from, ctx["_finder"].views = None, []
+            elif ctx.get("_finder"):  # made by this step, the first one
+                finder = ctx["_finder"]
+                entered = finder.entered
+                finder.forget()
+                finder.read_from, finder.views = None, []
+                finder.entered = entered
             if ctx.get("_guide"):
                 ctx["_guide"].pending = None  # not by that click alone
             rest, left = left_of(name, todo, sent, bool(result)), \
@@ -837,6 +846,9 @@ class Pauser:
         self.wrote = False
         what, expects = self._what(), self.expects
         self._forget()
+        if (wrong or name in LOOKING) and self.ctx.get("_finder"):
+            # the AI sees what became of it: nothing is written once more
+            self.ctx["_finder"].entered = None
         if name in LOOKING:
             return None  # it sees what there is
         if wrong:

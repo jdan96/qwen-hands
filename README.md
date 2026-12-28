@@ -97,11 +97,12 @@ Treat it like handing someone your keyboard: the model can reach whatever you ca
 |---|---|
 | `look` | Takes a picture of the screen or the focused window, or zooms into a region |
 | `click` / `move` / `drag` / `scroll` | Uses the mouse. `click` takes the words on a button, or one or many places |
-| `type_text` / `press` | Types text, into a field by its label if you like, or presses keys like `ctrl+l` |
+| `type_text` / `press` | Types text, into a field by its label if you like, or presses keys like `ctrl+l`. Before the next click it reads whether the text stands in that field, and closes a list of suggestions that has opened over the others |
 | `open_app` / `windows` / `focus` | Starts apps, lists windows and switches between them |
 | `elements` | Finds buttons and fields by name and numbers them on the picture |
 | `run_actions` | Does several actions in one call and returns one picture at the end |
 | `ask` | Asks you something on the screen and waits for your answer |
+| `fill`, a step of `run_actions` | Fills in a whole form at once, also over several pages or tabs: `{"From": "Paris", "Adults": 3, "Meal": "No meal"}`. It finds each field by its label, opens lists, ticks boxes and goes on to the next page. It never presses a button that sends, pays or deletes |
 | `do` | Prepares functions with blanks ("add contact": name, phone, city) and runs them, in one call. After a step that failed, `do(fix=...)` changes only that step and runs the rest. The functions are kept for the next task |
 | `go` | Goes to a button or menu entry that isn't in view, along ways it learned from earlier clicks, and checks every screen on the way |
 | `run_code` | Runs a short Python program the model wrote, in a sandbox without network or access to your home folder. Good ones can be saved and reused |
@@ -112,7 +113,7 @@ Every action can return a fresh picture in the same call, so the model doesn't h
 
 Words are also found in pixel fonts and other letters that are hard to read. If they can't be, the AI clicks the place once and says what it reads there, and that program's letters, or a small picture of those words, are known from then on. In a list, a button counts only for the entry it belongs to: if that one has none, the click doesn't go to its neighbour.
 
-What `do`, `go` and `click` learn stays on your computer, in `~/.local/share/qwen-hands`. The folder `books` in there holds the names of the buttons, links and tabs of the windows it clicked in, also of web pages. Delete it, and it starts to learn again. Functions, programs and steps that were saved keep the texts they type, and steps also a small picture of each place they click, so don't let it save a login.
+What `do`, `go`, `fill` and `click` learn stays on your computer, in `~/.local/share/qwen-hands`. The folder `books` in there holds the names of the buttons, links and tabs of the windows it clicked in, also of web pages, and of forms the labels and what their lists offer, not what was typed. Delete it, and it starts to learn again. Functions, programs and steps that were saved keep the texts they type, and steps also a small picture of each place they click, so don't let it save a login.
 
 ## A desktop of its own
 

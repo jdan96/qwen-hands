@@ -165,6 +165,10 @@ def corrected(actions, fix):
     first = actions[0]
     old = first.get("args") or {}
     new = {k: v for k, v in dict(old, **fix).items() if v is not None}
+    for k, v in fix.items():  # of a form: the values that have to change
+        if isinstance(v, dict) and isinstance(old.get(k), dict):
+            new[k] = {a: b for a, b in dict(old[k], **v).items()
+                      if b is not None}
     out = [dict(first, args=new)]
     same = [k for k in names_target(first["tool"])
             if k in old and k in new and old[k] != new[k]]

@@ -3,13 +3,14 @@ together, instead of one after the other (a window of 200 parts needs about
 800 answers). Gives the nodes that qh_read.read() wants."""
 
 import os
+import time
 
 import qh_read
 
 A11Y = "org.a11y.atspi."
 ROOT = "/org/a11y/atspi/accessible/root"
 # numbers of AT-SPI states
-STATES = {"active": 1, "checked": 4, "expanded": 10, "modal": 16,
+STATES = {"active": 1, "checked": 4, "editable": 7, "expanded": 10, "modal": 16,
           "pressed": 20, "selected": 23, "sensitive": 24, "showing": 25}
 MOST, DEEP, ANSWER_MS = 3000, 60, 1500
 SHUT = {"menu", "popup menu", "combo box"}  # nothing in there shows then
@@ -124,9 +125,11 @@ class Tree:
                           self.GLib.Variant("(s)", (n.bus,))) for n in found])
         return {pid[0]: n for pid, n in zip(pids, found) if pid}
 
-    def window(self, pid):
+    def window(self, pid, most=MOST, seconds=None):
         """The window of this process to read, with all that is in it; None
-        when it has none (yet)."""
+        when it has none (yet). What is beyond so many nodes, or not read
+        after so long, is cut."""
+        end = seconds and time.monotonic() + seconds
         app = self.apps().get(pid)
         if app is None:
             return None
@@ -140,7 +143,7 @@ class Tree:
             if not level:
                 break
             count += len(level)
-            if count > MOST:
+            if count > most or end and time.monotonic() > end:
                 for n in level:
                     n.cut = True
                 break
@@ -150,6 +153,34 @@ class Tree:
             for n in level:
                 n.cut = True
         return top
+
+    def unfold(self, nodes, most):
+        """Read closed lists as well: what they offer, two levels."""
+        def inner(some):
+            got = self.ask([(n.bus, n.path, A11Y + "Accessible",
+                             "GetChildren", None) for n in some])
+            for n, them in zip(some, got):
+                n.inner = [Node(b, p) for b, p in (them[0] if them else ())
+                           if not p.endswith("/null")][:most]
+            return [c for n in some for c in n.inner]
+        level = inner(nodes)
+        self._fill(level, False)
+        self._fill(inner([n for n in level if n.role != "list item"]), False)
+
+    def labelled(self, nodes):
+        """{(bus, path): the text of the label that belongs to it}, as far as
+        the program tells."""
+        got = self.ask([(n.bus, n.path, A11Y + "Accessible",
+                         "GetRelationSet", None) for n in nodes])
+        of = {(n.bus, n.path): next((
+            to[0] for kind, to in (some[0] if some else ()) if kind == 2 and
+            to), None) for n, some in zip(nodes, got)}  # 2: labelled by
+        labels = [to for to in of.values() if to]
+        name = self.GLib.Variant("(ss)", (A11Y + "Accessible", "Name"))
+        said = self.ask([(b, p, "org.freedesktop.DBus.Properties", "Get",
+                          name) for b, p in labels])
+        text = {tuple(to): str(t[0]) for to, t in zip(labels, said) if t}
+        return {k: text.get(tuple(to), "") for k, to in of.items() if to}
 
     def place(self, node):
         """(x, y, w, h) in the window, or None."""

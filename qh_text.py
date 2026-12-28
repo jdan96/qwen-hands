@@ -1060,6 +1060,7 @@ class Reader:
                                  _leads_with_icon(found, y1 - y0)))
         return out
 
+
     def label_at(self, rgb, x, y, scale=1.0):
         """The text of what is at a point of a picture: the words under it,
         the only ones in the button around it, or those beside a check box.
@@ -1282,6 +1283,9 @@ def find_words(pieces, wanted):
         # a run of whole words of this piece
         best = None
         n, raw, confs = len(p.words), [w[0] for w in p.words], _confs(p)
+        bare = list(raw)
+        if n > 1 and confs[0] < 60 and re.match(r"[\[({].{0,3}$", raw[0]):
+            bare[0] = ""  # an empty box to tick, read as "[CJ"
         for i in range(n):
             run = ""
             for j in range(i, min(n, i + 14)):
@@ -1293,8 +1297,8 @@ def find_words(pieces, wanted):
                 off = misreading(wanted, raw[i:j + 1], confs[i:j + 1])
                 if off is None:
                     continue
-                rank = 2 if _beside(raw, i, j, p.icon) else \
-                    1 if all(_icon(w) for w in raw[p.icon:i]) else 0
+                rank = 2 if _beside(bare, i, j, p.icon) else \
+                    1 if all(_icon(w) for w in bare[p.icon:i]) else 0
                 x0 = p.words[i][1]
                 x1 = p.words[j][1] + p.words[j][2]
                 if best is None or (rank, -off) > (best[0], -best[1]):
@@ -1404,18 +1408,33 @@ def find_boxes(rgb, scale=1.0, narrow=40, tallest=FIELD_H[1]):
     lines = list(zip(rows[::2][long].tolist(), cols[::2][long].tolist(),
                      cols[1::2][long].tolist()))
     lines = lines[:600]
-    near_by, reach, found = 9 * scale, int(6 * scale), []
+    near_by, reach, found = 9 * scale, int(10 * scale), []
 
-    def has_side(x, y0, y1):
-        """An edge runs down there: without it, two lines are only the
-        bottom of one field and the top of the next."""
-        if x <= reach or x >= w - reach:
-            return True
-        part = rgb[y0 + 2:y1 - 1, x - reach:x + reach + 1]
+    def side(x, y0, y1, out):
+        """Where an edge runs down there, or None: without it, two lines are
+        only the bottom of one field and the top of the next. With round
+        corners it is a little further out (-1 left, 1 right)."""
+        if x <= 6 * scale or x >= w - 6 * scale:
+            return x
+        x0 = max(0, x - reach)
+        part = rgb[y0 + 2:y1 - 1, x0:x + reach + 1]
         a, b = part[:, 1:], part[:, :-1]
-        edge = (np.maximum(a, b) - np.minimum(a, b)) >= LINE
-        return part.shape[0] > 0 and \
-            edge.any(axis=2).any(axis=1).mean() >= 0.55
+        edge = ((np.maximum(a, b) - np.minimum(a, b)) >= LINE).any(axis=2)
+        if not edge.shape[0]:
+            return None
+        there = edge.mean(axis=0)
+        wide = edge.copy()  # upright within 1 px
+        wide[:, 1:-1] |= edge[:, 2:] | edge[:, :-2]
+        wide = wide.mean(axis=0)
+        if wide.max() < 0.55:  # a round end, with a picture in it
+            a = max(0, x - x0 - int(6 * scale))
+            return x if edge[:, a:x - x0 + int(6 * scale)].any(
+                axis=1).mean() >= 0.55 else None
+        at = np.flatnonzero((wide >= 0.55) & (there >= there[
+            wide >= 0.55].max() * 0.8)) + x0 + 1
+        beyond = at[(at - x) * out >= -1]
+        at = beyond if len(beyond) else at
+        return int(at[abs(at - x).argmin()])
 
     for i, (y0, a0, a1) in enumerate(lines):
         for y1, b0, b1 in lines[i + 1:]:
@@ -1428,13 +1447,30 @@ def find_boxes(rgb, scale=1.0, narrow=40, tallest=FIELD_H[1]):
                 if any(all(abs(p - q) <= 5 * scale for p, q in zip(box, o))
                        for o in found):
                     break
-                if has_side(box[0], y0, y1) and has_side(box[2], y0, y1):
-                    found.append(box)
+                left = side(box[0], y0, y1, -1)
+                right = left is not None and side(box[2], y0, y1, 1)
+                if right:
+                    found.append((left, box[1], right, box[3]))
                     break  # the nearest edge below closes this box
+    def like(o, i):
+        return i != o and abs(i[0] - o[0]) <= near_by and \
+            abs(i[2] - o[2]) <= near_by
+
+    def gap(o):
+        """Only the ground between two shaded boxes: above it is another
+        colour, and beside it the same."""
+        if not any(like(o, i) and abs(i[3] - o[1]) <= 1 for i in found):
+            return False
+        over, into, side = (np.median(part.reshape(-1, 3), axis=0) for part in (
+            rgb[max(0, o[1] - 4):o[1] - 1, o[0] + 8:o[2] - 8:4],
+            rgb[o[1] + 1:o[1] + 4, o[0] + 8:o[2] - 8:4],
+            rgb[o[1] + 1:o[1] + 4, max(0, o[0] - 2 * reach):max(
+                1, o[0] - reach)]))
+        return abs(over - into).max() >= LINE > abs(side - into).max()
     # a box from a line above the field to the field's bottom is no field
     return [o for o in found if not any(
-        i != o and abs(i[0] - o[0]) <= near_by and abs(i[2] - o[2]) <= near_by
-        and i[1] >= o[1] and i[3] <= o[3] for i in found)]
+        like(o, i) and i[1] >= o[1] and i[3] <= o[3] for i in found) and
+        not gap(o)]
 
 
 def around(rgb, box, scale, right=720, below=120):

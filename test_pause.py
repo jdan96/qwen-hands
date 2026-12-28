@@ -19,7 +19,9 @@ import numpy as np
 
 import qh_hidden
 import qh_pause
+import qh_suggest
 import qh_talk
+import qh_target
 import qh_window
 import qwen_hands as q
 
@@ -464,6 +466,24 @@ class StepTests(Case):
         self.assertEqual(result["content"][0]["text"], "filled.")
         self.assertEqual(ran, [values, {"City": "Leon"}])
 
+    def test_a_form_by_itself_that_fails_is_not_begun_a_third_time(self):
+        """`fill` alone is a plan of one step, and that step has seen to the
+        pause. The plan around it has nothing to go on with."""
+        ran = []
+
+        def run(hands, ctx, args):
+            ran.append(args["values"])
+            if len(ran) == 1:
+                self.pauser.on_move(90)
+                self.pauser.gate()
+            return False, "'Next' does nothing", args
+        self.ctx["_call_at"] = time.monotonic()
+        with mock.patch.object(q.qh_fill, "run", run):
+            result = q.TOOL_FUNCS["fill"]({
+                "values": {"City": "Leon"}, "look_after": False}, self.ctx)
+        self.assertIn("'Next' does nothing", result["content"][0]["text"])
+        self.assertEqual(len(ran), 2)
+
     def test_a_replayed_step_that_fails_after_the_pause(self):
         """The tool has typed what was left. It is not typed from the start
         when something else goes wrong then."""
@@ -485,6 +505,65 @@ class StepTests(Case):
                                     self.ctx)))
         self.assertEqual(ran, ["hello world", " world"])
         self.assertIn("another window", wrong)
+
+    def test_a_click_on_the_side_is_not_the_steps_own(self):
+        """It closed a list. Then came the pause, before the click itself."""
+        did, field = [], types.SimpleNamespace(count=0)
+        finder = types.SimpleNamespace(entered=field)
+
+        @qh_suggest.aside
+        def close(hands, ctx, f):
+            ctx["_sent"], ctx["_out"] = (0, 1, 1, 1), 7
+            did.append("beside")
+
+        def click(args, ctx):
+            close(q, ctx, finder)
+            if len(did) == 1:
+                self.pauser.on_move(90)
+            self.pauser.gate()
+            did.append("Save")
+            return {"content": [{"type": "text", "text": "done."}]}
+        self.step(click)
+        self.assertEqual(did, ["beside", "beside", "Save"])
+        self.assertEqual(field.count, 7)  # it is looked at again
+
+    def test_the_first_step_knows_its_field_after_the_pause(self):
+        """Its list of suggestions may be open. This step has made the finder
+        itself: there was nothing to keep before it."""
+        field, seen = types.SimpleNamespace(count=0), []
+
+        def note(ctx):
+            f = ctx["_finder"] = qh_target.Finder(None, None, None, None)
+            f.entered, f.before = field, "a picture"
+            self.pauser.on_move(90)
+
+        def do(args, ctx):
+            if ctx.get("_finder"):
+                seen.append((ctx["_finder"].entered, ctx["_finder"].before))
+            return cut(args, ctx)
+        cut, tries = self.cut(note)
+        self.step(do)
+        self.assertEqual(len(tries), 2)
+        self.assertEqual(seen, [(field, None)])
+
+    def test_what_is_seen_while_the_user_moves_does_not_count(self):
+        field = qh_suggest.Field(None, 1.0, (0, 0, 9, 9))
+        field.count, field.at = 0, 10.0
+        finder = types.SimpleNamespace(entered=field, clock=lambda: 10.0)
+
+        @qh_suggest.steady
+        def look(f, ctx):
+            f.entered.shows = False
+            if not self.pauser.count:
+                self.pauser.on_move(90)
+            return "not there"
+        with self.assertRaises(q.Paused):
+            look(finder, self.ctx)
+        self.assertIsNone(field.shows)
+        self.assertTrue(self.goes_on())
+        self.assertEqual(look(finder, self.ctx), "not there")
+        self.ctx["_out"] = 1  # something was pressed since: not that field
+        self.assertIsNone(look(finder, self.ctx))
 
     def test_a_program_that_is_not_paused_runs_once(self):
         do, tries = self.cut(lambda ctx: None)
@@ -713,6 +792,9 @@ class DesktopTests(unittest.TestCase):
 
     def test_with_real_windows(self):
         lab_cases(self, "pause.py", "moved_while_typing_into_a_field",
+                  "moved_while_two_fields_are_written_again",
+                  "moved_while_the_last_field_is_written_again",
+                  "moved_while_a_form_is_written_again",
                   "several_pauses", "clicked_and_the_page_changed",
                   "left_during_blind_typing", "stopped_during_a_pause",
                   "took_over_a_hidden_desktop", "never_comes_back")

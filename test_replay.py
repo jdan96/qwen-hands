@@ -86,6 +86,22 @@ class ReplayTests(unittest.TestCase):
         return " ".join(c.get("text", "") for c in r["content"]), \
             bool(r.get("isError"))
 
+    def test_the_map_is_asked_only_when_a_picture_goes_out(self):
+        """To know the program in front costs a few ms, in every call."""
+        with mock.patch.object(q, "maps_do", return_value=None) as maps:
+            def told():
+                some = [c[0][1] for c in maps.call_args_list]
+                maps.reset_mock()
+                return "words" in some
+            self.call("click", points=[[360, 225]], look_after=False)
+            self.call("move", x=300, y=300)
+            self.call("windows")
+            self.assertFalse(told())
+            self.call("look")
+            self.assertTrue(told())
+            self.call("click", points=[[660, 425]])
+            self.assertTrue(told())
+
     def do_task(self):
         self.call("open_app", command="demo", look_after=False)
         for x, y in ((360, 225), (660, 425)):
