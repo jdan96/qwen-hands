@@ -21,6 +21,9 @@ import threading
 import time
 import unicodedata
 
+import qh_labels
+import qh_looks
+
 # words: ((text, x, width), ...), each on its own place in the picture
 # confs: how sure the reader was of each of them (%); icon: True when the first
 # word is an icon that was read as letters
@@ -34,6 +37,10 @@ MIN_H, MAX_H = 5, 90  # px at scale 1: heights that can be a line of text
 MAX_PIECES = 900      # a photo or a forest: do not read every leaf
 REMEMBER = 6000       # pieces kept
 IDLE_S = 90           # the engines (about 13 MB each) are freed after this
+HARD = 0.35           # share of lines read without certainty in a program
+#                       with difficult lettering
+CLOSER = 150          # so many lines get a closer look at most
+SAMPLE = 2            # lines that tell whether a program has a pixel font
 
 
 # --------------------------------------------------------------------------
@@ -52,7 +59,24 @@ def _library():
             "libtesseract.so.5")
         lib = ctypes.CDLL(name)
         P, S, I = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
+        F = ctypes.c_float
         for func, result, args in (
+                ("TessBaseAPIRecognize", I, [P, P]),
+                ("TessBaseAPIGetIterator", P, [P]),
+                ("TessBaseAPIIsValidWord", I, [P, S]),
+                ("TessResultIteratorGetPageIterator", P, [P]),
+                ("TessPageIteratorBoundingBox", I,
+                 [P, I] + [ctypes.POINTER(I)] * 4),
+                ("TessPageIteratorIsAtBeginningOf", I, [P, I]),
+                ("TessResultIteratorGetUTF8Text", P, [P, I]),
+                ("TessResultIteratorConfidence", F, [P, I]),
+                ("TessResultIteratorNext", I, [P, I]),
+                ("TessResultIteratorDelete", None, [P]),
+                ("TessResultIteratorGetChoiceIterator", P, [P]),
+                ("TessChoiceIteratorGetUTF8Text", S, [P]),
+                ("TessChoiceIteratorConfidence", F, [P]),
+                ("TessChoiceIteratorNext", I, [P]),
+                ("TessChoiceIteratorDelete", None, [P]),
                 ("TessBaseAPICreate", P, []),
                 ("TessBaseAPIDelete", None, [P]),
                 ("TessBaseAPIInit2", I, [P, S, S, I]),
@@ -130,8 +154,7 @@ class Engine:
         lib.TessBaseAPISetVariable(self.h, b"debug_file", b"/dev/null")
         lib.TessBaseAPISetPageSegMode(self.h, 7)
 
-    def read(self, gray):
-        """[(word, x, width, confidence)] of a picture of one line."""
+    def _show(self, gray):
         import numpy as np
         lib = _library()
         gray = np.ascontiguousarray(gray)
@@ -139,6 +162,57 @@ class Engine:
         lib.TessBaseAPISetImage(self.h, gray.ctypes.data_as(ctypes.c_void_p),
                                 w, h, 1, w)
         lib.TessBaseAPISetSourceResolution(self.h, 300)
+        return lib
+
+    def letters(self, gray):
+        """[(letter, x0, x1, confidence, starts a word?, [(other letter it
+        may be, confidence)])] of a picture of one line."""
+        word, letter = 3, 4  # Tesseract's names of these levels
+        lib = self._show(gray)
+        lib.TessBaseAPISetVariable(self.h, b"lstm_choice_mode", b"2")
+        try:
+            if lib.TessBaseAPIRecognize(self.h, None):
+                return []
+        finally:
+            lib.TessBaseAPISetVariable(self.h, b"lstm_choice_mode", b"0")
+        it = lib.TessBaseAPIGetIterator(self.h)
+        if not it:
+            return []
+        page, out = lib.TessResultIteratorGetPageIterator(it), []
+        x0, y0, x1, y1 = (ctypes.c_int() for _ in range(4))
+        while True:
+            p = lib.TessResultIteratorGetUTF8Text(it, letter)
+            if p:
+                text = ctypes.string_at(p).decode("utf-8", "replace").strip()
+                lib.TessDeleteText(p)
+                lib.TessPageIteratorBoundingBox(page, letter, x0, y0, x1, y1)
+                others, one = [], lib.TessResultIteratorGetChoiceIterator(it)
+                while one:
+                    other = lib.TessChoiceIteratorGetUTF8Text(one)
+                    if other:
+                        others.append((other.decode("utf-8", "replace"),
+                                       lib.TessChoiceIteratorConfidence(one)))
+                    if not lib.TessChoiceIteratorNext(one):
+                        lib.TessChoiceIteratorDelete(one)
+                        break
+                if text:
+                    out.append((
+                        text, x0.value, x1.value,
+                        lib.TessResultIteratorConfidence(it, letter),
+                        bool(lib.TessPageIteratorIsAtBeginningOf(page, word)),
+                        others))
+            if not lib.TessResultIteratorNext(it, letter):
+                break
+        lib.TessResultIteratorDelete(it)
+        return out
+
+    def valid(self, word):
+        """Is this a word of the language it reads?"""
+        return bool(_library().TessBaseAPIIsValidWord(self.h, word.encode()))
+
+    def read(self, gray):
+        """[(word, x, width, confidence)] of a picture of one line."""
+        lib = self._show(gray)
         p = lib.TessBaseAPIGetTsvText(self.h, 0)
         if not p:
             return []
@@ -264,7 +338,8 @@ def find_pieces(rgb, scale=1.0, frames=()):
         now.append((s, e, mine))
     found = [[b[0], b[1], min(w, max(b[2] - join, b[0] + 1)), b[3]]
              for i, b in enumerate(boxes) if parent[i] == i]
-    return _lines([_trimmed(b, step, scale, np) for b in found], scale)
+    return _bridged(_lines([_trimmed(b, step, scale, np) for b in found],
+                           scale), rgb, scale, np)
 
 
 def _trimmed(box, step, scale, np):
@@ -288,6 +363,9 @@ def _trimmed(box, step, scale, np):
         np.flatnonzero(rest.any(axis=0))
     if rows[-1] - rows[0] + 1 > 0.82 * (y1 - y0):
         return box  # it was a letter after all
+    if cols[-1] - cols[0] < 0.6 * (y1 - y0) and (
+            rows[0] <= scale or rows[-1] >= y1 - y0 - 1 - scale):
+        return box  # so was this: the flag of a "1", the foot of an "l"
     x0 = max(0, x0 - 1) + a
     return [x0 + int(cols[0]), y0 + int(rows[0]), x0 + int(cols[-1]) + 1,
             y0 + int(rows[-1]) + 1]
@@ -323,38 +401,268 @@ def _lines(boxes, scale):
             else:
                 kept.append(list(b))
         boxes = sorted(kept, key=lambda b: (b[1], b[0]))
-    return [tuple(b) for b in boxes
-            if b[3] - b[1] >= MIN_H * scale and b[2] - b[0] >= 3 * scale]
+    # one pixel wide and this high is the side of a frame, not an "I"
+    return [tuple(b) for b in boxes if b[3] - b[1] >= MIN_H * scale and
+            b[2] - b[0] >= (3 if b[3] - b[1] < 18 * scale else 4) * scale]
 
 
-def prepared(rgb, tall):
-    """The piece as Tesseract likes it: dark letters on white, whatever the
-    colours were, and large enough. `tall` is the height of its text."""
+def _bridged(boxes, rgb, scale, np):
+    """The boxes, those in one where a stroke runs from the one into the
+    next: in wide lettering the arm of an r is longer than a gap between two
+    letters may be, and only its ends are edges."""
+    if len(boxes) < 2:
+        return boxes
+    x0, y0, x1, y1 = np.array(boxes).T
+    tall = y1 - y0
+    gap, small = x0[None] - x1[:, None], np.minimum.outer(tall, tall)
+    big = np.maximum.outer(tall, tall)
+    over = np.minimum.outer(y1, y1) - np.maximum.outer(y0, y0)
+    wide = x1 - x0 >= 0.3 * tall  # the sides of a frame are no letters
+    pairs = np.argwhere((gap > 0) & (gap <= 1.3 * big) & (over >= 0.6 * small)
+                        & (big <= 1.9 * small + 3) & (big <= 60 * scale)
+                        & wide & wide[:, None])
+    out, home = [list(b) for b in boxes], list(range(len(boxes)))
+    for i, j in pairs[np.argsort(x0[pairs[:, 1]])].tolist():
+        part = rgb[max(y0[i], y0[j]):min(y1[i], y1[j]),
+                   x1[i] - 1:x0[j] + 1].astype(int)
+        through = (part.max(axis=1) - part.min(axis=1)).max(axis=1) < EDGE
+        middle, n = part[:, part.shape[1] // 2], len(part)
+        usual = np.sort(middle, axis=0)  # np.median is slow
+        usual = (usual[(n - 1) // 2] + usual[n // 2]) / 2
+        if (through & (np.abs(middle - usual).max(axis=1) >= EDGE)).any():
+            a, b = out[home[i]], out[home[j]]
+            a[:] = [min(a[0], b[0]), min(a[1], b[1]),
+                    max(a[2], b[2]), max(a[3], b[3])]
+            home[j] = home[i]
+    return [tuple(out[i]) for i in range(len(boxes)) if home[i] == i]
+
+
+def _background(q):
+    """Which pixels of a cut (colours in 16 levels) have the colour behind
+    the letters."""
     import numpy as np
-    from PIL import Image
+    q = (q[..., 0] << 8) | (q[..., 1] << 4) | q[..., 2]
+    back = int(np.bincount(q.ravel()).argmax())  # the most common one
+    edge = q[[0, -1]].ravel()
+    if not (edge == back).any():  # no: it is that of bold letters on a
+        back = int(np.bincount(edge).argmax())  # background that varies
+    return q == back
+
+
+def dark_on_white(rgb):
+    """The piece in grey, dark letters on white, whatever the colours were."""
+    import numpy as np
     a = rgb.astype(np.int16)
-    q = a >> 4
-    counts = np.bincount(((q[..., 0] << 8) | (q[..., 1] << 4) |
-                          q[..., 2]).ravel())
-    back = int(counts.argmax())  # the most common colour is the background
-    near = a[(q[..., 0] == back >> 8) & (q[..., 1] == back >> 4 & 15) &
-             (q[..., 2] == back & 15)]
+    near = a[_background(a >> 4)]
     far = np.abs(a - near.mean(axis=0)).max(axis=2)
-    g = (255 - np.clip(far * (255.0 / max(40.0, float(far.max()))), 0, 255)
-         ).astype(np.uint8)
-    g = np.pad(g, MARGIN, constant_values=255)
-    zoom = enlarged(tall)
-    if zoom == 1:
-        return g
-    return np.asarray(Image.fromarray(g).resize(
-        (g.shape[1] * zoom, g.shape[0] * zoom), Image.BICUBIC))
+    cols = far.max(axis=0)
+    cols = np.sort(cols[cols > 14])  # np.median and np.pad are slow
+    if len(cols):
+        most, n = float(cols[-1]), len(cols)
+        usual = float(cols[(n - 1) // 2] + cols[n // 2]) / 2
+        if most > 2 * usual:
+            most = usual  # pale words beside a dark icon
+        far = far * (255.0 / max(40.0, most))
+    else:
+        far = far * (255.0 / 40.0)
+    out = np.full([n + 2 * MARGIN for n in far.shape], 255, np.uint8)
+    out[MARGIN:-MARGIN, MARGIN:-MARGIN] = 255 - np.clip(far, 0, 255)
+    return out
+
+
+def without_scraps(rgb, pieces):
+    """[Piece] as large as their letters: where a background moves, some of
+    it that stood still for a moment hangs on them."""
+    import numpy as np
+    out = []
+    for p in pieces:
+        ink = dark_on_white(rgb[p.y:p.y + p.h, p.x:p.x + p.w])[
+            MARGIN:-MARGIN, MARGIN:-MARGIN] < 128
+        rows = ink.sum(axis=1)
+        middle = int(rows.argmax())
+        little = np.flatnonzero(rows < 0.2 * rows[middle])
+        above, below = little[little < middle], little[little > middle]
+        top = int(above[-1]) + 1 if len(above) else 0
+        end = int(below[0]) if len(below) else p.h
+        # the tails of letters are little ink too, and belong to them
+        if end - top >= 5 and p.h > 1.4 * (end - top):
+            p = p._replace(y=p.y + top, h=end - top)
+        else:
+            top, end = 0, p.h
+        cols = np.flatnonzero(ink[top:end].any(axis=0))
+        if len(p.words) == 1 and len(cols):
+            x, w = p.x + int(cols[0]), int(cols[-1] - cols[0]) + 1
+            p = p._replace(x=x, w=w, words=((p.words[0][0], x, w),))
+        out.append(p)
+    return out
+
+
+def without_outline(rgb):
+    """dark_on_white() of letters that have an outline of another colour,
+    without it; None when they have none."""
+    import numpy as np
+    a = rgb.astype(np.int16)
+    back = _background(a >> 4)
+    back = a[back].mean(axis=0)
+    far = np.abs(a - back).max(axis=2)
+    ink = far > 48
+    inner = ink.copy()  # ink with nothing but ink beside it
+    inner[1:] &= ink[:-1]
+    inner[:-1] &= ink[1:]
+    inner[:, 1:] &= ink[:, :-1]
+    inner[:, :-1] &= ink[:, 1:]
+    rim = a[ink & ~inner]
+    if len(rim) < 8 or inner.sum() < 0.15 * len(rim):
+        return None
+    line = np.median(rim, axis=0)
+    if (np.abs(rim - line).max(axis=1) > 40).mean() > 0.3:
+        return None  # an outline has one colour
+    core = a[inner]
+    core = core[np.abs(core - line).max(axis=1) >= 60]
+    if len(core) < 0.12 * len(rim):
+        return None
+    axis = np.median(core, axis=0) - line
+    size = float((axis * axis).sum())
+    # the rim of letters that are only soft has a colour between them and
+    # what is behind them
+    at = float(((back - line) * axis).sum()) / size
+    if at < 0.15 and np.abs(back - line - at * axis).max() < 40:
+        return None
+    dark = np.where(ink, ((a - line) * axis).sum(axis=2) / size, 0)
+    before, after = (np.flatnonzero(x.any(axis=0)) for x in (ink, dark > 0.5))
+    if not len(after) or before[-1] - before[0] - after[-1] + after[0] > \
+            0.6 * len(a):
+        return None  # that was a box beside the letters
+    return np.pad((255 - 255 * np.clip(dark, 0, 1)).astype(np.uint8), MARGIN,
+                  constant_values=255)
 
 
 MARGIN = 6  # white around a piece, before it is enlarged
 
 
-def enlarged(tall):
-    return 3 if tall < 12 else 2 if tall < 26 else 1
+def enlarged(gray, tall):
+    """(a line of ordinary lettering as large as Tesseract likes it, how much
+    larger that is). `tall` is the height of its text."""
+    import numpy as np
+    from PIL import Image
+    zoom = 3 if tall < 12 else 2 if tall < 26 else 1
+    if zoom == 1:
+        return gray, 1
+    return np.asarray(Image.fromarray(gray).resize(
+        (gray.shape[1] * zoom, gray.shape[0] * zoom), Image.BICUBIC)), zoom
+
+
+Line = collections.namedtuple("Line", "words size marks letters")
+# what was read in one cut: words [(text, x, width, confidence)], the size of
+# the font's own pixels (1 = ordinary), and, for lettering that is hard to
+# read, its marks (qh_looks) and Engine.letters(); all x as in the cut
+
+
+def is_long(cut):
+    """Is this line long enough to tell something about the font?"""
+    return cut.shape[1] > 1.4 * cut.shape[0]
+
+
+def _either(engine, func, *args):
+    return func(engine, *args)
+
+
+def is_drawn(_, cut):
+    """Are the letters of this line made of larger pixels?"""
+    return closely(cut)[1] is not None
+
+
+def first_reading(engine, cut, tall, outlined, drawn):
+    """The Line in a cut of the screen; `tall` is the height of its text,
+    outlined: have the letters of this program an outline? drawn: are they
+    made of larger pixels? To look for those takes longer than to read the
+    line: in other programs only one that was not read for sure is worth
+    it."""
+    dark = dark_on_white(cut)
+    if drawn or outlined:
+        gray, grid = closely(cut, None, outlined, dark)
+        if grid or outlined:
+            return by_letters(engine, gray, grid)
+    picture, zoom = enlarged(dark, tall)
+    line = Line([(t, x // zoom - MARGIN, max(1, w // zoom), conf)
+                 for t, x, w, conf in engine.read(picture)], 1, None, None)
+    if not drawn and is_long(cut) and \
+            min((w[3] for w in line.words), default=0) < SURE:
+        gray, grid = closely(cut, dark=dark)
+        if grid:
+            return by_letters(engine, gray, grid)
+    return line
+
+
+def second_reading(engine, cut, about, loosely):
+    """[the Line letter by letter, with what else each letter may be]. about:
+    the size of the font's own pixels, going by all lines of the window; 1 =
+    an ordinary font. When it fits only loosely, also as an ordinary one."""
+    return [by_letters(engine, *closely(cut, size, True))
+            for size in ((about, 1) if loosely else (about,))]
+
+
+def versions(cut, outlined, dark=None):
+    """A line dark on white in the ways that may show its letters: without
+    their outline, as it is (dark, if known), and without an icon beside it."""
+    gray = without_outline(cut) if outlined else None
+    if gray is not None:
+        yield qh_looks.unframed(gray, MARGIN)
+    yield qh_looks.unframed(dark_on_white(cut) if dark is None else dark,
+                            MARGIN)
+    for part in qh_looks.without_icon(cut):
+        yield qh_looks.unframed(dark_on_white(part), MARGIN)
+
+
+def closely(cut, about=None, outlined=False, dark=None):
+    """(the line dark on white, its Grid or None): the first version of it
+    that has a Grid."""
+    first = None
+    for gray in versions(cut, outlined, dark):
+        if first is None:
+            first = gray
+            if about == 1:
+                break
+        grid = qh_looks.grid_of(gray, about)
+        if grid:
+            return gray, grid
+    return first, None
+
+
+def fitting_sizes(engine, cut):
+    """([(misfit, size)] of the grids that a line may be drawn on, have its
+    letters an outline?)."""
+    outlined = without_outline(cut) is not None
+    for gray in versions(cut, outlined):
+        good = qh_looks.fitting(gray)
+        if good:
+            return [(g[0], g[2]) for g in good], outlined
+    return [], outlined
+
+
+def by_letters(engine, gray, grid):
+    import numpy as np
+    if grid:
+        picture, zoom, left = qh_looks.softened(grid)
+    else:
+        rows = np.flatnonzero((gray < 128).any(axis=1))
+        picture, zoom = enlarged(gray, rows[-1] - rows[0] + 1
+                                 if len(rows) else gray.shape[0])
+        left = 0
+    left -= MARGIN
+    letters = [(t, x0 / zoom + left, x1 / zoom + left, conf, start, other)
+               for t, x0, x1, conf, start, other in engine.letters(picture)]
+    words = []
+    for t, x0, x1, conf, start, _ in letters:
+        if start or not words:
+            words.append([t, x0, x1, conf])
+        else:
+            w = words[-1]
+            words[-1] = [w[0] + t, w[1], max(w[2], x1), min(w[3], conf)]
+    return Line([(t, int(x0), max(1, int(x1 - x0)), conf)
+                 for t, x0, x1, conf in words], grid.size if grid else 1,
+                [m._replace(x0=m.x0 - MARGIN, x1=m.x1 - MARGIN)
+                 for m in qh_looks.marks_of(gray, grid)], letters)
 
 
 # --------------------------------------------------------------------------
@@ -371,10 +679,15 @@ class Reader:
         self.folder, self.lang = folder, lang
         self.workers = workers or max(1, min(6, (os.cpu_count() or 2) // 2))
         self.known = collections.OrderedDict()
+        self.fits = {}  # sizes that the letters of a line may be made of
         self.lock = threading.Lock()
         self.jobs = queue.SimpleQueue()
         self.threads = 0
         self.fresh = 0   # pieces read (not remembered) by the last read()
+        self.program = None    # the one whose window is read, if known...
+        self.letterings = {}   # ...and what the letters of each look like
+        self.store, self.stored = None, {}  # folder that keeps it, and when
+        self.unclear = False   # was the last window hard to read?
 
     def error(self):
         """Why no text can be read here, or None."""
@@ -399,11 +712,11 @@ class Reader:
                             continue
                         self.threads -= 1
                         return
-                cut, out, i, left = job
+                func, args, out, i, left = job
                 try:
                     if engine is None:
                         engine = Engine(self.folder, self.lang)
-                    out[i] = engine.read(prepared(*cut))
+                    out[i] = func(engine, *args)
                 except Exception as e:
                     out[i] = e
                 left.release()
@@ -411,15 +724,17 @@ class Reader:
             if engine is not None:
                 engine.close()
 
-    def _read_all(self, cuts, stop=None):
-        out, left = [None] * len(cuts), threading.Semaphore(0)
+    def _all(self, func, jobs, stop=None):
+        """[func(engine, *job) for each job], several at a time; None when
+        stopped."""
+        out, left = [None] * len(jobs), threading.Semaphore(0)
         with self.lock:
-            while self.threads < min(self.workers, len(cuts)):
+            while self.threads < min(self.workers, len(jobs)):
                 self.threads += 1
                 threading.Thread(target=self._work, daemon=True).start()
-        for i, cut in enumerate(cuts):
-            self.jobs.put((cut, out, i, left))
-        for _ in cuts:
+        for i, job in enumerate(jobs):
+            self.jobs.put((func, job, out, i, left))
+        for _ in jobs:
             while not left.acquire(timeout=0.05):
                 if stop is not None and stop():
                     return None
@@ -432,6 +747,37 @@ class Reader:
         """[Piece] of an RGB picture (numpy, h x w x 3), in its own pixels.
         `scale` is picture pixels per logical pixel. `stop()` ends it early
         with an empty list."""
+        lines = [(box, left, line) for box, _, left, line in
+                 self._lines(rgb, scale, stop) or ()]
+        if any(line.size > 1 for _, _, line in lines):
+            lines = qh_looks.joined(lines)
+        return self._pieces([line + (None,) for line in lines])
+
+    @property
+    def lettering(self):
+        if self.program not in self.letterings:
+            self.letterings[self.program] = qh_looks.Lettering.load(
+                self._file())
+        return self.letterings[self.program]
+
+    def _file(self):
+        """Where the lettering of this program is kept, or None."""
+        return self.store and self.program and os.path.join(
+            self.store, re.sub(r"[^\w.-]", "_", str(self.program))[:80] +
+            ".json") or None
+
+    def _keep(self, pause=20):
+        path = self._file()
+        if path and time.monotonic() - self.stored.get(path, -1e9) >= pause:
+            self.stored[path] = time.monotonic()
+            try:
+                self.lettering.save(path)
+            except OSError:
+                self.store = None  # it is learned again the next time
+
+    def _lines(self, rgb, scale, stop):
+        """[(box, its key in self.known, where its cut starts, Line)] of a
+        picture; None when stopped."""
         wrong = self.error()
         if wrong:
             raise RuntimeError(wrong)
@@ -456,19 +802,250 @@ class Reader:
             cuts.append((cut, y1 - y0))
         self.fresh = len(cuts)
         if cuts:
-            texts = self._read_all(cuts, stop)
-            if texts is None:
-                return []
+            lines = self._first(cuts, stop)
+            if lines is None:
+                return None
             for key, i in new.items():
-                self.known[key] = texts[i]
+                self.known[key] = lines[i]
+                if lines[i].letters:
+                    self.lettering.add(lines[i].marks, lines[i].letters)
             while len(self.known) > REMEMBER:
-                self.known.popitem(last=False)
+                self.fits.pop(self.known.popitem(last=False)[0], None)
+        return [(box, key, max(0, box[0] - pad), self.known[key])
+                for box, key in zip(boxes, keys) if key in self.known]
+
+    def _first(self, cuts, stop):
+        """[Line] of [(cut, height of its text)]; None when stopped."""
+        known = self.lettering
+
+        def read(some):
+            return self._all(first_reading, [
+                cuts[i] + (known.outlined, known.drawn) for i in some], stop)
+        long = [cut for cut, _ in cuts if is_long(cut)]
+        if known.drawn or known.outlined:
+            lines = read(range(len(cuts)))
+            if len(long) >= 10 and lines and all(
+                    line.size == 1 for line in lines):
+                known.drawn = False  # another page, in an ordinary font
+            return lines
+        some = long[::max(1, len(long) // SAMPLE)][:SAMPLE]
+        lines = self._all(_either, [(is_drawn, cut) for cut in some] + [
+            (first_reading,) + cut + (False, False) for cut in cuts], stop)
+        if lines is None:
+            return None
+        some, lines = lines[:len(some)], lines[len(some):]
+        if any(some) or any(line.size > 1 for line in lines):
+            # a pixel font: read the others like that too, now and later
+            known.drawn = True
+            rest = [i for i, line in enumerate(lines) if line.size == 1]
+            more = read(rest)
+            if more is None:
+                return None
+            for i, line in zip(rest, more):
+                lines[i] = line
+        return lines
+
+    def again(self, rgb, labels, scale=1.0, stop=None):
+        """[Piece] like read(), after a closer look at the lines that were
+        not read for sure: is one of these labels there after all? None when
+        nothing more can be told."""
+        lines = self._marked(rgb, labels, scale, stop)
+        found = lines and self._all(qh_looks.look_for, [(
+            labels, [line for _, _, line in lines], self.lettering)], stop)
+        if not found:
+            return None
+        found = found[0]
+        if self.lettering.labels:
+            for n, (box, _, line) in enumerate(lines):
+                here = n not in found and self.lettering.label(
+                    self._ink(rgb, box, scale), labels)
+                if here:
+                    label, x0, x1 = (here[0],) + tuple(
+                        x - MARGIN for x in here[1:])
+                    said = self._said(line)
+                    found[n] = [w for w in said if w[1] + w[2] / 2 < x0] + [
+                        (label, x0, x1 - x0, 90)] + [
+                        w for w in said if w[1] + w[2] / 2 > x1]
+        if not found:
+            return None
+        return self._pieces([(box, left, line, found.get(n))
+                             for n, (box, left, line) in enumerate(lines)])
+
+    @staticmethod
+    def _ink(rgb, box, scale):
+        """A line without its colours; MARGIN more on each side than its cut."""
+        x0, y0, x1, y1 = box
+        pad = max(2, int(round(3 * scale)))
+        return qh_labels.ink_of(dark_on_white(
+            rgb[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad]))
+
+    def _said(self, line):
+        """[(word, x, width, how sure)] of a line."""
+        return self.lettering.words(line) if line.letters else line.words
+
+    def teach(self, rgb, x, y, words, near, scale=1.0, stop=None):
+        """The lettering at a point of the picture says `words`, that on its
+        row `near` (or None): learn it. [learned the words?, those near?]; the
+        second is True as well when it can be read there without a lesson."""
+        lines = self._marked(rgb, (words, near or words), scale, stop,
+                             (x, y))
+        if not lines:
+            return [False, False]
+        around = min((b for b in find_boxes(rgb, scale, 24)
+                      if b[0] <= x <= b[2] and b[1] <= y <= b[3]),
+                     key=lambda b: b[2] - b[0], default=None)
+
+        def on(b, x=x, y=y, room=4):
+            return b[0] - room <= x <= b[2] + room and \
+                b[1] - room <= y <= b[3] + room
+        here = [line for line in lines if on(line[0])] or around and [
+            line for line in lines if on(around, sum(line[0][::2]) / 2,
+                                         sum(line[0][1::2]) / 2)] or []
+        top, end = (here[0][0] if here else around or (x, y - 4, x, y + 4)
+                    )[1::2]
+
+        def on_row(y0, y1):
+            return min(y1, end) - max(y0, top) > \
+                0.4 * min(y1 - y0, max(8, end - top))
+        read = False
+        if near:
+            seen = [on_row(m.box[1], m.box[1] + m.box[3]) for m in find_words(
+                self.again(rgb, (near,), scale, stop) or
+                self.read(rgb, scale, stop), near) if m.rank >= 2]
+            read = any(seen)
+            if seen and not read:
+                near = None  # it is somewhere else: this is another entry
+        got = self._all(qh_looks.taught_by, [(
+            lines, (x, y, around), words, near, self.lettering)], stop)
+        if not got:
+            return [False, False]
+        # not letter by letter, but as a whole?
+        if got[0][0] is None and len(here) == 1:
+            box, left, _ = here[0]
+            got[0][0] = self._show(
+                rgb, lines, here, words, scale,
+                min(max(x, box[0]), box[2]) - left + MARGIN)
+        if near and not got[0][1]:
+            got[0][1] = read or self._show(rgb, lines, [
+                line for line in lines if line not in here and
+                on_row(line[0][1], line[0][3])], near, scale)
+        if any(got[0]):
+            self._keep(0)
+        return got[0]
+
+    def _show(self, rgb, lines, among, words, scale, clicked=None):
+        """Keep the picture of these words, if they can be told in just one
+        of the lines `among` all lines. Were they?"""
+        usual = qh_labels.usual_width([
+            (" ".join(w[0] for w in line.words), box) for box, _, line in lines
+            if min((w[3] for w in line.words), default=0) >= qh_labels.UNSURE])
+        looks = [look for box, _, line in among for look in [qh_labels.where(
+            words, self._ink(rgb, box, scale),
+            [(t, x + MARGIN, w, c) for t, x, w, c in self._said(line)], usual,
+            lambda a, b: misread(seen_as(a), seen_as(b), 99), clicked)]
+            if look is not None]
+        if len(looks) != 1:
+            return False
+        self.lettering.show(words, looks[0])
+        return True
+
+    def _marked(self, rgb, labels, scale, stop, at=None):
+        """[(box, where its cut starts, Line)] with the lines that were not
+        read for sure letter by letter: those that may be one of the labels,
+        those on the row of the point `at`, or all of a program with
+        difficult lettering. None when there are none."""
+        lines = self._lines(rgb, scale, stop) or []
+        row = [n for n, ((_, y0, _, y1), _, _, _) in enumerate(lines)
+               if at and y0 - 8 * scale <= at[1] <= y1 + 8 * scale]
+        unsure = [n for n, (_, _, _, line) in enumerate(lines)
+                  if line.size > 1 or
+                  min((w[3] for w in line.words), default=0) < SURE]
+        cuts, hard = {}, len(unsure) > HARD * len(lines)
+        self.unclear = hard
+        if self.lettering.taught or self.lettering.labels:
+            # even what seemed sure was not here
+            unsure = range(len(lines))
+        if not unsure and not row:
+            return None
+        height, width = rgb.shape[:2]
+        pad = max(2, int(round(3 * scale)))
+        long = [len(plain(x)) for x in labels]
+        for n in range(len(lines)) if hard else sorted({*unsure, *row}):
+            (x0, y0, x1, y1), key, _, line = lines[n]
+            much = sum(len(w[0]) for w in line.words)
+            if key not in cuts and len(cuts) < CLOSER and (
+                    hard or n in row or any(
+                        0.6 * size - 1 <= much <= 1.5 * size + 12
+                        for size in long)):
+                cuts[key] = line, rgb[
+                    max(0, y0 - pad):min(height, y1 + pad),
+                    max(0, x0 - pad):min(width, x1 + pad)]
+        sizes = {key: line.size for key, (line, _) in cuts.items()}
+        if hard:  # are these letters made of larger pixels? all together
+            #       tell it better than each by itself
+            new = [key for key in cuts if key not in self.fits]
+            fits = self._all(fitting_sizes, [(cuts[key][1],) for key in new],
+                             stop)
+            if fits is None:
+                return None
+            self.fits.update(zip(new, fits))
+            self.lettering.outlined = 2 * sum(
+                self.fits[key][1] for key in cuts) > len(cuts)
+            long = {key: cut.shape[1] > 1.4 * cut.shape[0]
+                    for key, (_, cut) in cuts.items()}
+            usual = [u for u in qh_looks.usual_sizes([
+                self.fits[key][0] for key in cuts if long[key]])
+                if not any(abs(u - no) < 0.05 * u
+                           for no in self.lettering.no_sizes)]
+            for key, (line, _) in cuts.items():
+                size = qh_looks.right_size(self.fits[key][0], usual,
+                                           long[key])
+                if size:
+                    sizes[key] = size
+                elif line.size > 1 and len(line.marks) < 4:
+                    sizes[key] = 1
+        jobs = [(key, cut, sizes[key], line.size == 1 < sizes[key])
+                for key, (line, cut) in cuts.items()
+                if line.letters is None or
+                abs(line.size - sizes[key]) > 0.05 * line.size]
+        if jobs:
+            better = self._all(second_reading, [j[1:] for j in jobs], stop)
+            if better is None:
+                return None
+            # does a size that fits only loosely make the letters clearer?
+            sure = {}
+            for (_, _, size, loosely), two in zip(jobs, better):
+                if loosely:
+                    sums = sure.setdefault(size, [0, 0, 0, 0])
+                    for i, line in enumerate(two):
+                        sums[i] += sum(s[3] for s in line.letters)
+                        sums[i + 2] += max(1, len(line.letters))
+            no = [size for size, (a, b, n, m) in sure.items() if a / n < b / m]
+            # a scrap or two do not know better than the lines that have it
+            have = [line.size for line, _ in cuts.values()
+                    if line.size > 1 and len(line.marks) >= 4]
+            self.lettering.no_sizes += [size for size in no if sum(
+                abs(h - size) < 0.05 * size for h in have) < 3]
+            for (key, _, size, _), two in zip(jobs, better):
+                line = two[-1] if size in no else two[0]
+                self.lettering.add(line.marks, line.letters)
+                if not any(plain(w[0]) for w in line.words):
+                    line = line._replace(words=self.known[key].words,
+                                         letters=[])
+                self.known[key] = line
+            if hard:
+                self._keep()
+        return qh_looks.joined([(box, left, self.known[key])
+                                for box, key, left, _ in lines])
+
+    def _pieces(self, lines):
+        """[Piece] of [(box, where its cut starts, Line, words instead of
+        those that were read or None)]."""
         out = []
-        for (x0, y0, x1, y1), key in zip(boxes, keys):
-            found = self.known.get(key) or ()
-            zoom, left = enlarged(y1 - y0), max(0, x0 - pad) - MARGIN
-            words = tuple((t, left + x // zoom, max(1, w // zoom))
-                          for t, x, w, conf in found)
+        for (x0, y0, x1, y1), left, line, found in lines:
+            if found is None:
+                found = self._said(line)
+            words = tuple((t, left + x, w) for t, x, w, conf in found)
             if len(words) == 1 and x1 - x0 <= 1.4 * (y1 - y0):
                 # one sign as wide as high, read as a letter twice: "×", "xX"
                 t = words[0][0]
@@ -480,9 +1057,8 @@ class Reader:
                 out.append(Piece(text, x0, y0, x1 - x0, y1 - y0,
                                  sum(c for _, _, _, c in found) / len(found),
                                  words, tuple(c for _, _, _, c in found),
-                                 _leads_with_icon(found, zoom * (y1 - y0))))
+                                 _leads_with_icon(found, y1 - y0)))
         return out
-
 
     def label_at(self, rgb, x, y, scale=1.0):
         """The text of what is at a point of a picture: the words under it,
@@ -548,6 +1124,10 @@ def seen_as(text):
 ALIKE = ("il1|!tjf", "o0ce", "o0d", "cg", "s5", "b8h6", "g9qy", "vuy", "vw",
          "nmrh", "z2", "xk", "pq")
 _ALIKE = {(a, b) for group in ALIKE for a in group for b in group}
+# of those, the pairs that look alike only as capitals, or only as small ones
+_UNLIKE = {p + q for group in (
+    "cg", "TJ", "TF", "TL", "JF", "JL", "FL", "EO", "EC", "BH", "GY", "QY",
+    "RN", "RM", "RH", "PQ") for p in group for q in group if p != q}
 
 
 def misread(wanted, got, limit):
@@ -603,8 +1183,8 @@ def misreading(wanted, words, confs):
     they say something else. Word by word: in "Turn off notifications" the
     long word must not pay for the short one."""
     want = [w for w in wanted if seen_as(w)]
-    got = [(seen_as(g), c) for g, c in zip(words, confs) if seen_as(g)]
-    if "".join(map(seen_as, want)) == "".join(g for g, _ in got):
+    got = [(seen_as(g), c, g) for g, c in zip(words, confs) if seen_as(g)]
+    if "".join(map(seen_as, want)) == "".join(g for g, _, _ in got):
         return 0.0
     if len(want) == len(got) + 1 and plain(want[0]) == "i" and \
             got and got[0][1] < SURE:
@@ -612,14 +1192,23 @@ def misreading(wanted, words, confs):
     if len(want) != len(got):
         return None
     total = 0.0
-    for w, (g, conf) in zip(want, got):
-        limit, w = _limit(w, conf), seen_as(w)
-        off = misread(w, g, limit)
+    for w, (g, conf, raw) in zip(want, got):
+        limit, w0 = _limit(w, conf), seen_as(w)
+        off = misread(w0, g, limit)
         # "Downloads" is no misread "Download"
-        if off > limit or off and (w.startswith(g) or g.startswith(w)):
+        if off + 0.6 * _unlike(w, raw) > limit or \
+                off and (w0.startswith(g) or g.startswith(w0)):
             return None
         total += off
     return total
+
+
+def _unlike(wanted, got):
+    """How many letters look alike only in the other size: "Leather" is no
+    misread "Feather", though f and l are easily confused."""
+    a, b = ([c for c in w if c.isalnum()] for w in (wanted, got))
+    return sum(p + q in _UNLIKE for p, q in zip(a, b)) \
+        if len(a) == len(b) else 0
 
 
 def _leads_with_icon(found, tall):
@@ -647,7 +1236,10 @@ def label_of(piece):
 
 
 def _icon(word):
-    """An icon or arrow that was read as a letter or two ("®", "Vv")."""
+    """An icon or arrow that was read as a letter or two ("®", "Vv"), but not
+    the "+1" that makes a sword another one, or the "×10" of a button."""
+    if re.match(r"[+\u00d7-]\d", word):
+        return False
     word = plain(word)
     return len(word) < 2 or len(word) == 2 and (
         word[0] == word[1] or not word.isalpha())

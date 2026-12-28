@@ -110,7 +110,9 @@ Treat it like handing someone your keyboard: the model can reach whatever you ca
 
 Every action can return a fresh picture in the same call, so the model doesn't have to ask for one. The last call of a task can say which words will prove that it worked (`finish`), so no extra look is needed. A remark for you (`say`) travels with any plan and costs no extra turn.
 
-What `do` and `go` learn stays on your computer, in `~/.local/share/qwen-hands`. The folder `books` in there holds the names of the buttons, links and tabs of the windows it clicked in, also of web pages. Delete it, and it starts to learn again. Functions, programs and steps that were saved keep the texts they type, and steps also a small picture of each place they click, so don't let it save a login.
+Words are also found in pixel fonts and other letters that are hard to read. If they can't be, the AI clicks the place once and says what it reads there, and that program's letters, or a small picture of those words, are known from then on. In a list, a button counts only for the entry it belongs to: if that one has none, the click doesn't go to its neighbour.
+
+What `do`, `go` and `click` learn stays on your computer, in `~/.local/share/qwen-hands`. The folder `books` in there holds the names of the buttons, links and tabs of the windows it clicked in, also of web pages. Delete it, and it starts to learn again. Functions, programs and steps that were saved keep the texts they type, and steps also a small picture of each place they click, so don't let it save a login.
 
 ## A desktop of its own
 

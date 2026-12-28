@@ -3016,6 +3016,7 @@ def front_rect(ctx):
     window is not known), or the desktop: see bare_desktop."""
     ctx["_covered"] = None
     win = focused_window(ctx)
+    ctx["_program"] = None  # whose lettering is read
     if not win:
         ctx["_front"] = None, None  # for still_in_front(): none yet
         if ctx.get("fake") is None and getattr(desktop(), "desk", False):
@@ -3041,6 +3042,7 @@ def front_rect(ctx):
             "a window of another app came in front: %r (%s)" % (
                 clean(win.get("title"), 60), clean(app[1], 40)))
     ctx["_front"] = (win.get("id"), app)
+    ctx["_program"] = win.get("app_id")
     size = (win.get("layout") or {}).get("window_size")
     if not (isinstance(size, (list, tuple)) and len(size) == 2):
         return None
@@ -3072,15 +3074,21 @@ def finder(ctx):
             ctx["_finder"].covered = []
             rect = front_rect(ctx)
             ctx["_finder"].covered = ctx.get("_covered") or []
+            reader.program = ctx.get("_program")  # each has a lettering
             return rect
         ctx["_finder"] = qh_target.Finder(
             grab, area,
             lambda: bool(ctx.get("stopped")) or qh_pause.cut_short(ctx), nap)
+        reader = ctx["_finder"].reader
+        if ctx.get("fake") is None:
+            reader.store = LOOKS
     return ctx["_finder"]
 
 
 DESKTOP_WAIT_S = 0.5  # for words beside the window in front: all has been
                       # still for long by then
+LOOKS = os.environ.get("QWEN_HANDS_LOOKS") or os.path.join(
+    os.path.expanduser("~"), ".local", "share", "qwen-hands", "looks")
 
 
 def by_words(args, tool="click"):
@@ -3229,7 +3237,19 @@ def tool_click(args, ctx):
 
     mark = args.get("mark")
 
-    element_target = words = None
+    element_target = words = named = None
+    if args.get("text") is not None and any(
+            args.get(k) is not None for k in ("points", "element", "mark")):
+        # its words could not be read: this click shows what they look like
+        try:
+            named = [args.get(k) and qh_target.as_words(args[k])
+                     for k in ("text", "near")]
+        except ValueError as e:
+            return err_result("text and near: %s." % e)
+        if isinstance(args.get("points"), list) and len(args["points"]) > 1:
+            return err_result("text says what is at one point: pass one.")
+        args = {k: v for k, v in args.items() if k not in (
+            "text", "near", "wait_ms", "optional")}
     if by_words(args):
         if (args.get("text") is not None and args.get("field") is not None) \
                 or any(args.get(k) is not None
@@ -3340,11 +3360,15 @@ def tool_click(args, ctx):
     if words and args.get("text") is not None and button == "left" and \
             count == 1:
         guide_do(ctx, "clicking", qh_target.as_words(args["text"]))
+    if named:
+        finder(ctx).before_lesson(targets[0], *named)
     failure = click_at(ctx, targets, button, count, hold_s,
                        still_in_front if words else None,
                        args.get("_clicked", 0))
     if failure:
         return failure
+    if named:
+        ctx.setdefault("_notes", []).append(finder(ctx).learn())
     note_focus(ctx)  # the click may have focused another window: expected
     if not words:  # or it opens one, from a task bar: see desktop_counts
         ctx["_opening"] = time.monotonic()
@@ -4573,7 +4597,9 @@ TOOLS = [
                               "minItems": 2, "maxItems": 2},
                     "minItems": 1,
                     "description": "[x, y] pairs in pixels of the last "
-                                   "picture, clicked in order.",
+                                   "picture, clicked in order. One point "
+                                   "with text: clicks there and learns how "
+                                   "that text looks, if it was not found.",
                 },
                 "element": {
                     "type": "string",

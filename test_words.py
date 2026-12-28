@@ -800,7 +800,7 @@ class ServerTests(unittest.TestCase):
 
     def test_words_are_checked_before_anything_runs(self):
         for args in ({"text": ""}, {"text": []}, {"text": 5},
-                     {"text": "A", "points": [[1, 1]]},
+                     {"text": "A", "points": [[1, 1], [2, 2]]},
                      {"text": "A", "field": "B"}, {"text": "A", "wait_ms": -1}):
             self.assertTrue(self.call("click", **args)[1], args)
 

@@ -13,6 +13,8 @@ It only looks. The caller does the clicking.
 import collections
 import time
 
+import qh_rows
+import qh_still
 import qh_text
 
 WAIT_S = 10.0       # the longest wait for the words
@@ -21,6 +23,7 @@ LINE_AFTER_S = 0.8  # a part of a longer label counts only after this
 SKIP_AFTER_S = 0.7  # an optional target is given up this early
 REACT_S = 0.7       # a click may show its effect this late
 STAND_S = 0.08      # a window that changed must stand still this long
+CLOSER_AFTER_S = 0.15  # ...and this long before a closer look at its letters
 STOOD_S = 0.4       # ...or, while a part of it never rests, the words must
 BIG = 0.04          # share of the window that changes when a page does
 CELL = 16           # changes are compared in squares of this many pixels
@@ -173,6 +176,10 @@ class Finder:
         self.whole = -1e9, 1.0  # when the last whole picture was, its scale
         self.ready = {}  # fields found ahead of their turn, see prepare()
         self.views = []        # [(picture, places, pieces)] seen, last first
+        self.close = None      # (labels, picture, places, pieces), _closer()
+        self.stood = None      # pieces that stood still, for an _at_rest() one
+        self.lesson = None     # what before_lesson() kept for learn()
+        self.moves = False     # does something always move in this window?
         self.restless = Restless()
         self.covered = []      # [x, y, w, h] on the screen that grab() blanks
         self.forget()
@@ -205,7 +212,7 @@ class Finder:
         self.last, self.old = None, []
         if target is not None:
             self.last = qh_text.plain(target.words), target.box
-            self.old = [p for p in self.pieces
+            self.old = [p for p in self.stood or self.pieces
                         if len(qh_text.plain(p.text)) > 2 and p.conf > 60 and
                         qh_text.plain(p.text) != self.last[0]]
 
@@ -365,15 +372,82 @@ class Finder:
             for p in self.reader.read(full[y0:y1, x0:x1], scale,
                                       self.stopped)]
 
+    def _closer(self, full, scale, places, words, near):
+        """The pieces after a closer look for these words in lettering that
+        is hard to read; None when they are not there. Once per screen."""
+        look = getattr(self.reader, "again", None)
+        if look is None:
+            return None
+        labels, seen = tuple(words) + tuple(near or ()), self.close
+        if seen and seen[0] == labels and seen[2] == places and (
+                seen[1] is full or seen[1].shape == full.shape and _share(
+                    self._changed(seen[1], full), places)[0] <= CARET):
+            return seen[3]
+        out = []
+        for x0, y0, x1, y1 in places:
+            got = look(full[y0:y1, x0:x1], labels, scale, self.stopped)
+            out += [p._replace(x=p.x + x0, y=p.y + y0, words=tuple(
+                (t, x + x0, w) for t, x, w in p.words)) for p in got or ()]
+        self.close = labels, full, places, out
+        return out
+
+    def before_lesson(self, at, words, near=None):
+        """What is at this point of the screen says one of `words` (lists),
+        and one of `near` is on its row: keep how it looks, just before it is
+        clicked there."""
+        try:
+            rect = self.area()
+        except NotHere:
+            rect = None
+        full, scale = self.grab()
+        places = self._places(full, scale, rect)
+        if self.moves:  # show what stands still, as when it was looked for
+            moving = qh_still.Moving()
+            moving.add(self.clock(), full, places)
+            while not moving.due(self.clock()) and not self.stopped():
+                self.nap(0.07)
+                full = self.grab()[0]
+                moving.add(self.clock(), full, places)
+            full = moving.picture(self.clock(), full)[0]
+        self.lesson = full, scale, places, at, words, near
+
+    def learn(self):
+        """After that click: learn what their letters look like, so that they
+        are found by their words from now on. What to tell the AI."""
+        full, scale, places, at, words, near = self.lesson
+        self.lesson, look = None, self.reader.teach
+        if self.reader.error():
+            return self.reader.error()
+        x, y = at[0] * scale, at[1] * scale
+        x0, y0, x1, y1 = next((p for p in places
+                               if p[0] <= x <= p[2] and p[1] <= y <= p[3]),
+                              (0, 0) + full.shape[1::-1])
+        sure = near_too = False
+        for word in words:
+            sure, near_too = look(full[y0:y1, x0:x1], x - x0, y - y0, word,
+                                  near and near[0], scale, self.stopped)
+            if sure:
+                break
+        # what was read before was read without knowing them
+        self.read_from, self.close, self.views = None, None, []
+        no = "what stands there could not be learned as %r" % words[0]
+        if not sure and not near_too:
+            return no
+        return "%r is found by its words from now on%s" % (
+            words[0] if sure else near[0], "; " + no if not sure else
+            "; %r beside it could not be learned" % near[0]
+            if near_too is False else "")
+
     # -- which words -------------------------------------------------------
 
     def _choose(self, full, scale, words, near, field, least, at=None):
         """(match, field box, note) or (None, None, why not). `least`: the
         lowest rank of a match that is good enough."""
-        found, best = [], -1
+        found, best, every = [], -1, []
         for word in words:  # the first alternative that fits best
             fits = [m for m in qh_text.find_words(self.pieces, word)
                     if m.rank >= least]
+            every.append([m for m in fits if m.rank >= 2])
             if fits and fits[0].rank > best:
                 found, best = fits, fits[0].rank
         if not found:
@@ -388,7 +462,23 @@ class Finder:
             if not anchors:
                 return None, None, "%r is there, but not %r" % (
                     words[0], near[0])
-            some = qh_text.nearest(found, anchors)
+            # one on the line of the name with something beside it is meant
+            # sooner than one that stands alone somewhere else; when several
+            # alternatives are on that line, the first that fits best
+            here = [qh_rows.beside(fits, anchors, self.pieces)
+                    for fits in every]
+            found = _apart(max(here, key=lambda some: some[0].rank
+                               if some else -1)) or found
+            some, whose = qh_rows.own(found, anchors, self.pieces)
+            if whose:
+                x, y = _middle(some[0].box, scale)
+                return None, None, "there is no %r next to %r: the closest "\
+                    "one, at %d,%d, %s. If it is the right one: "\
+                    "points=[[%d,%d]]" % (
+                        words[0], near[0], x, y,
+                        "seems to belong to something else"
+                        if whose == some[0].piece else
+                        "belongs to %r" % whose[:40], x, y)
             if len(some) > 1:
                 return None, None, "%r is there next to %d of them: %s. "\
                     "Give near= words that only one has, or use points" % (
@@ -567,7 +657,8 @@ class Finder:
         patience = STILL_S if wait_s is None else wait_s
         if optional:
             patience = min(patience, SKIP_AFTER_S)
-        seen, why, last = None, None, None
+        seen, why, last, moving = None, None, None, qh_still.Moving()
+        self.stood, self.moves = None, False
         while not self.stopped():
             m, why, soon, now = None, None, False, self.clock()
             try:
@@ -611,6 +702,23 @@ class Finder:
                 m, box, why = self._choose(
                     full, scale, words, near, field, 2 if not late else
                     0 if seen_only else 1 if field else 2, at)
+                if m is None and now - self.still >= CLOSER_AFTER_S:
+                    more = self._closer(full, scale, places, words, near)
+                    if more:
+                        self.pieces, more = more, self.pieces
+                        m, box, why = self._choose(
+                            full, scale, words, near, field, 2, at)
+                        self.pieces = more
+                moving.add(now, full, places)
+                shaky = now - self.still < STAND_S
+                if (shaky or m is None and now - quiet < STAND_S) and \
+                        moving.due(now):
+                    # something always moves here: go by what does not
+                    target, instead = self._at_rest(
+                        moving, full, scale, words, near, field, at)
+                    if target:
+                        return target
+                    m, why = None, instead if shaky else why or instead
             if m is None or last is None or last[0] != m.piece or any(
                     abs(a - b) > 3 for a, b in zip(last[1], m.box)):
                 stood = now
@@ -648,9 +756,58 @@ class Finder:
             self.nap(0.03 if soon else 0.1)
         if self.stopped() or (optional and not why):
             return None
-        if why:
-            raise NotThere(why)
-        raise Missing(self._missing(words))
+        kind, why = NotThere if why else Missing, why or self._missing(words)
+        if getattr(self.reader, "unclear", False) and not field and \
+                not seen_only and "points=" not in why:
+            why += ". The letters here are hard to read: if you see it, add "\
+                "points=[[x, y]] to its words; that clicks there, and shows "\
+                "how they look"
+        raise kind(why)
+
+    def _at_rest(self, moving, full, scale, words, near, field, at):
+        """(Target or None, why there is none), going by what stands still in
+        a window where something always moves."""
+        self.moves = True
+        picture, still = moving.picture(self.clock(), full)
+        places = moving.places
+        # what came up just now is blank in this picture: none of what is
+        # read in it may be taken for what is on the screen
+        kept = self.pieces, self.read_from, self.close, self.before
+        self.read_from = self.close = None
+        if self.before is not None and self.before.shape == full.shape:
+            # what moves does not tell whether the last action did anything
+            self.before = self.before.copy()
+            self.before[~still] = picture[~still]
+        try:
+            self._read(picture, scale, places)
+            self.pieces = qh_text.without_scraps(picture, self.pieces)
+            m, box, why = self._choose(picture, scale, words, near, field, 2,
+                                       at)
+            if m is None and not self.stopped():
+                more = self._closer(picture, scale, places, words, near)
+                if more:
+                    more = qh_text.without_scraps(picture, more)
+                    self.pieces, more = more, self.pieces
+                    m, box, why = self._choose(picture, scale, words, near,
+                                               field, 2, at)
+                    self.pieces = more
+            if m is None:
+                return None, why
+            if self.last and self.last[0] == qh_text.plain(m.piece):
+                again = self._again(picture, m, scale, places)
+                if again is not True:
+                    return None, again
+            if self._too_early(picture, m, scale, places):
+                moving.due_s = self.acted + REACT_S - moving.began
+                return None, None
+            if not self._stands(picture, box or m.box, scale, still):
+                return None, None
+            self.stood = self.pieces
+            x, y, w, h = (v / scale for v in (box or m.box))
+            return Target(x + w / 2, y + h / 2, (x, y, w, h), m.piece,
+                          why), None
+        finally:
+            self.pieces, self.read_from, self.close, self.before = kept
 
     def count(self, words):
         """How often one of these labels is on the screen now."""
@@ -712,8 +869,9 @@ class Finder:
         self.ready = {}
         return None
 
-    def _stands(self, full, box, scale):
-        """True when the words are at the same place in a new picture."""
+    def _stands(self, full, box, scale, still=None):
+        """True when the words are at the same place in a new picture. still:
+        the pixels that count, when something moves behind them."""
         x, y, w, h = box
         rect = [max(0, int(x / scale) - 2), max(0, int(y / scale) - 2),
                 int(w / scale) + 4, int(h / scale) + 4]
@@ -722,7 +880,10 @@ class Finder:
         a = full[y0:y0 + again.shape[0], x0:x0 + again.shape[1]]
         if a.shape != again.shape:
             again = again[:a.shape[0], :a.shape[1]]
-        return (abs(a.astype(int) - again) > 40).any(axis=2).mean() < 0.02
+        off = (abs(a.astype(int) - again) > 40).any(axis=2)
+        if still is not None:
+            off = off[still[y0:y0 + off.shape[0], x0:x0 + off.shape[1]]]
+        return bool(off.size) and off.mean() < 0.02
 
     def _missing(self, words):
         similar = []
