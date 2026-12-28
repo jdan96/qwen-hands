@@ -238,8 +238,14 @@ MODEL = (334728224,
          "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
          "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-"
          "gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/")
-NEEDS = ("numpy==2.5.5", "transcribe-cpp==0.6.0",
-         "transcribe-cpp-native==0.6.0")
+# a version can get more files later: only the ones for Linux it has now
+NEEDS = """\
+transcribe-cpp==0.6.0 \\
+ --hash=sha256:332a5bd73a62b6d63d6b2f06e4b52d9b3c2322de3674ba34609e75947cfae6b1
+transcribe-cpp-native==0.6.0 \\
+ --hash=sha256:3e3bad2ba39de3ba6ebd3e9bee2a7a8bc50cf90e016394ba5be4d9703af90fbb \\
+ --hash=sha256:31e6657b3d9f10c2feb9a2b5988f08dda54ffd6c055c583bce774ab9ebc5f789
+"""
 
 
 def setup():
@@ -257,8 +263,12 @@ def setup():
         venv.create(os.path.dirname(os.path.dirname(python)), with_pip=True)
     if subprocess.run([python, "-c", "import numpy, transcribe_cpp"],
                       stderr=subprocess.DEVNULL).returncode:
-        subprocess.run([python, "-m", "pip", "install", "--quiet",
-                        "--only-binary=:all:", *NEEDS], check=True)
+        pip = [python, "-m", "pip", "install", "--quiet",
+               "--only-binary=:all:"]
+        subprocess.run(pip + ["numpy==2.5.5"], check=True)
+        subprocess.run(pip + ["--no-deps", "--require-hashes", "-r",
+                              "/dev/stdin"], input=NEEDS, text=True,
+                       check=True)
     if not os.path.exists(model):
         size, digest, url = MODEL
         got, seen, part = hashlib.sha256(), 0, model + ".part"

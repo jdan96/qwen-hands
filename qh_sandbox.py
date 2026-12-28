@@ -32,6 +32,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -240,12 +241,35 @@ def bwrap_argv(workdir, python="/usr/bin/python3", skills=None):
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
              "--bind", workdir, "/work", "--chdir", "/work",
              ] + (["--ro-bind", skills, "/skills"]
-                  if skills and os.path.isdir(skills) else []) + [
-             "--setenv", "HOME", "/work", "--setenv", "PATH", "/usr/bin",
+                  if skills and os.path.isdir(skills) else [])
+    if os.path.exists("/proc/keys"):  # the names of the user's: see KEY_CALLS
+        argv += ["--ro-bind", "/dev/null", "/proc/keys"]
+    argv += ["--setenv", "HOME", "/work", "--setenv", "PATH", "/usr/bin",
              "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
              "--setenv", "PYTHONIOENCODING", "utf-8",
              python, "-I", "-c"]
     return argv
+
+
+# The kernel's key store (add_key, request_key, keyctl: three numbers in a row)
+# is not one of the things a box has of its own: the program would have the
+# session keyring of the user. {machine: (architecture, first number), ...}
+KEY_CALLS = {"x86_64": ((0xC000003E, 248), (0x40000003, 286)),
+             "aarch64": ((0xC00000B7, 217), (0x40000028, 309))}
+
+
+def _no_keys():
+    """The seccomp filter that refuses those calls, for bwrap; b"" on other
+    machines."""
+    steps = []
+    for arch, first in KEY_CALLS.get(os.uname().machine, ()):
+        steps += [(0x20, 0, 0, 4), (0x15, 0, 6, arch),  # else the next one
+                  (0x20, 0, 0, 0), (0x54, 0, 0, 0xBFFFFFFF),  # x32: one more bit
+                  (0x35, 0, 2, first), (0x25, 1, 0, first + 2),
+                  (0x06, 0, 0, 0x50001),  # "operation not permitted"
+                  (0x06, 0, 0, 0x7FFF0000)]  # all others are allowed
+    steps += steps[-1:]
+    return b"".join(struct.pack("=HBBI", *step) for step in steps)
 
 
 def _limits(cpu_s):
@@ -302,7 +326,7 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     fields = {"fd": child.fileno(), "names": names, "work": "/work",
               "skills": "/skills", "packages": [],
               "limits": [] if MAC else _limits(int(timeout_s) + 5)}
-    extra = {}
+    extra, fds = {}, [child.fileno()]
     if MAC:
         workdir = os.path.realpath(workdir)
         skills = os.path.realpath(skills) if skills else None
@@ -316,12 +340,27 @@ def run(code, handler, names, workdir, timeout_s=DEFAULT_TIMEOUT_S,
     else:
         argv = bwrap_argv(os.path.abspath(workdir),
                           skills=os.path.abspath(skills) if skills else None)
+        # bwrap stays in the box as process 1, where the program can read the
+        # environment it was started with: keys and tokens, if it had ours
+        argv[0] = shutil.which("bwrap") or argv[0]  # not found without PATH
+        extra = {"env": {}}
+        rules = _no_keys()
+        if rules:
+            rules_fd, end = os.pipe()
+            os.write(end, rules)
+            os.close(end)
+            fds.append(rules_fd)
+            argv[1:1] = ["--seccomp", str(rules_fd)]
     argv.append(BOOTSTRAP % fields)
 
-    proc = subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, pass_fds=(child.fileno(),),
-        start_new_session=True, **extra)
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, pass_fds=fds,
+            start_new_session=True, **extra)
+    finally:
+        for fd in fds[1:]:
+            os.close(fd)
     child.close()
     parent.settimeout(5)  # a program that never reads its answers ends
     too_big = []

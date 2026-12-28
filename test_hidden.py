@@ -1,12 +1,15 @@
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
+import qh_film
 import qh_hidden
 import qwen_hands as q
 
@@ -64,6 +67,92 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(qh_hidden.which("sh"), shutil.which("sh"))
         for name in ("no-such-program", "/", "./no-such-program"):
             self.assertIsNone(qh_hidden.which(name))
+
+
+class FilmTests(unittest.TestCase):
+    def test_only_this_user_can_see_the_pictures(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        folder = os.path.join(self.enterContext(
+            tempfile.TemporaryDirectory()), "film")
+        camera = mock.Mock()
+        camera.grab.return_value = 4, 2, bytes(24)
+        camera.wait.side_effect = KeyboardInterrupt  # one is enough
+        sway = mock.Mock()
+        sway.ask.return_value = [{"rect": {"width": 4, "height": 2}}]
+        with mock.patch.dict(sys.modules, client=mock.Mock(
+                Capture=lambda: camera)), \
+                mock.patch.dict(os.environ, SWAYSOCK="none"), \
+                mock.patch.object(qh_film.qh_window, "Ipc",
+                                  return_value=sway), \
+                self.assertRaises(KeyboardInterrupt):
+            qh_film.film(folder)
+        picture, = os.listdir(folder)
+        self.assertEqual([os.stat(p).st_mode & 0o777 for p in (
+            folder, os.path.join(folder, picture))], [0o700, 0o600])
+
+
+class OtherUsersTests(unittest.TestCase):
+    """In /tmp, where desktops are when there is no runtime folder."""
+
+    def setUp(self):
+        self.top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.top)
+        env = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.top})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def desktop(self, folder):
+        """One whose keeper answers `list`."""
+        os.mkdir(folder)
+        door = socket.socket(socket.AF_UNIX)
+        self.addCleanup(door.close)
+        door.bind(os.path.join(folder, "desk"))
+        door.listen(4)
+
+        def keeper():
+            try:
+                came, _ = door.accept()
+            except OSError:
+                return
+            with came:
+                came.recv(4096)
+                came.sendall(b'{"name": "game"}\n')
+        threading.Thread(target=keeper, daemon=True).start()
+
+    def names(self):
+        found = qh_hidden.desks()
+        for sock, _ in found:
+            sock.close()
+        return [about["name"] for _, about in found]
+
+    def test_our_own_is_found(self):
+        self.desktop(os.path.join(self.top, "qh-hidden-1"))
+        self.assertEqual(self.names(), ["game"])
+
+    def test_one_of_another_user_is_not_used_and_not_cleared_away(self):
+        self.desktop(os.path.join(self.top, "qh-hidden-1"))
+        dead = os.path.join(self.top, "qh-hidden-2")
+        os.mkdir(dead)
+        open(os.path.join(dead, "desk"), "w").close()
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self.names(), [])
+        self.assertTrue(os.path.exists(os.path.join(dead, "desk")))
+
+    def test_a_link_is_not_followed(self):
+        there = os.path.join(self.top, "documents")
+        os.mkdir(there)
+        open(os.path.join(there, "desk"), "w").close()
+        os.symlink(there, os.path.join(self.top, "qh-hidden-1"))
+        self.assertEqual(self.names(), [])
+        self.assertEqual(os.listdir(there), ["desk"])
+
+    def test_the_users_own_folder_without_its_name(self):
+        own = "/run/user/%d" % os.getuid()
+        for name in ("", "/nonexistent"):
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": name}):
+                self.assertEqual(qh_hidden.runtime(),
+                                 own if os.path.isdir(own) else "/tmp")
 
 
 class EndTests(unittest.TestCase):

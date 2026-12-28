@@ -1,7 +1,9 @@
 """Tests for run_actions (several actions, one picture) and run_code."""
 
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 import qh_sandbox
 from test_qwen_hands import Server
@@ -109,6 +111,18 @@ class RunCodeTests(unittest.TestCase):
         self.assertFalse(r.get("isError"), self.text(r))
         self.assertIn("(50, 40) 0", self.text(r))
 
+    def test_no_picture_of_the_screen_stays_behind(self):
+        run = self.enterContext(tempfile.TemporaryDirectory())
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": run}):
+            s = Server(self, speed="instant")
+        self.addCleanup(s.close)
+        r = s.call_tool("run_code", {"look_after": False, "code":
+            "import os\napi.grab()\nprint(os.listdir('/work'))\n"
+            "open('/work/mine.txt', 'w').write('x')"})
+        self.assertIn(".grab.png", self.text(r))
+        self.assertEqual(os.listdir(os.path.join(run, "qwen-hands-work")),
+                         ["mine.txt"])
+
     def test_failed_call_raises_inside(self):
         r = self.s.call_tool("run_code", {"code":
             "try:\n api.click(points=[[999999, 1]])\nexcept SandboxError as e:\n print('caught')"})
@@ -177,6 +191,21 @@ class RunCodeTests(unittest.TestCase):
         self.assertIn("at 33", self.text(r))
         moves = [(a["x"], a["y"]) for a in self.s.actions() if a["kind"] == "pointer"]
         self.assertIn((33, 40), moves)
+
+    def test_only_this_user_can_read_a_skill(self):
+        folder = os.path.join(self.s.home, ".local", "share", "qwen-hands",
+                              "skills")
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        for code in "print('one')", "print('two')":  # a new one, and again
+            self.s.call_tool("run_code", {"code": code, "save_as": "mine",
+                                          "look_after": False})
+        self.assertEqual(os.listdir(folder), ["mine.py"])
+        path = os.path.join(folder, "mine.py")
+        self.assertEqual([os.stat(p).st_mode & 0o777 for p in (folder, path)],
+                         [0o700, 0o600])
+        with open(path) as f:
+            self.assertEqual(f.read(), "print('two')\n")
 
     def test_skills_import_each_other(self):
         self.s.call_tool("run_code", {"code": "# helper\nVALUE = 7\nprint('x')",

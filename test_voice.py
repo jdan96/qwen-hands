@@ -955,6 +955,30 @@ sys.exit(qh_speak.main(["--key", "KEY_F13"]))""" % (ears + ".on")], cwd=HERE,
 
 
 class SetupTests(unittest.TestCase):
+    def test_only_known_files_are_installed(self):
+        """A version number alone would take any file that is added to it."""
+        ran = []
+
+        def run(argv, **more):
+            ran.append((argv[1:], more.get("input")))
+            return SimpleNamespace(returncode=1)  # nothing is there yet
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                qh_speak, "ears_place", return_value=(
+                    sys.executable, os.path.join(d, "model"))), \
+                mock.patch("subprocess.run", run), \
+                mock.patch("urllib.request.urlopen",  # not the model, too
+                           side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            qh_speak.setup()
+        argv, needs = ran[-1]
+        self.assertIn("--require-hashes", argv)
+        self.assertIn("--no-deps", argv)
+        for line in needs.replace("\\\n", "").splitlines():
+            self.assertRegex(line, r"^[\w-]+==[\d.]+( +--hash=sha256:"
+                             r"[0-9a-f]{64})+$")
+        named = " ".join(" ".join(argv) for argv, _ in ran)
+        self.assertNotIn("transcribe-cpp", named)
+
     def test_the_model_is_checked_and_nothing_is_done_twice(self):
         with tempfile.TemporaryDirectory() as d:
             python, model = os.path.join(d, "python"), os.path.join(

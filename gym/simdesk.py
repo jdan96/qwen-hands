@@ -499,6 +499,7 @@ def server(desk):
         number = int(args[args.index("--id") + 1])
         board["image/png"] = desk.ask(lambda: desk.shoot(number))
     q.real_niri = niri
+    q.real_clipboard_types = lambda: list(board)
     q.real_clipboard_get = board.get
     q.real_clipboard_set = board.__setitem__
     q.real_clipboard_clear = board.clear

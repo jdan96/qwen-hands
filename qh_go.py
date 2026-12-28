@@ -85,6 +85,7 @@ class Guide:
         if now is None or now.unread:
             return now
         book.learn(at, control, book.add(now))
+        book.forget()
         book.save()
         return now
 

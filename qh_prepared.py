@@ -102,10 +102,11 @@ def save(path, functions):
 
 
 def described(functions):
-    """One line per function, for the tool's description."""
+    """One line per function, for the tool's description. What it is about is
+    in quotes: the words are from an earlier task, and may be a page's."""
     return "\n".join("%s(%s)%s" % (
-        f["name"], ", ".join(f["inputs"]),
-        ": " + " ".join(f["about"].split()) if f["about"] else "")
+        f["name"], ", ".join(f["inputs"]), ': "%s"' % " ".join(
+            f["about"].replace('"', "'").split()) if f["about"] else "")
         for f in functions.values())
 
 

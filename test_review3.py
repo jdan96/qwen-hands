@@ -2,6 +2,7 @@
 orphaned call, touchpads, which Enter counts, several screens, text that
 comes from the screen, and the sandbox's limits."""
 
+import io
 import json
 import os
 import sys
@@ -512,6 +513,70 @@ class ClipboardTests(unittest.TestCase):
                 start = time.monotonic()
                 q.real_clipboard_set("text/plain", b"x")
                 self.assertLess(time.monotonic() - start, 1)
+
+    def tools(self, copy_knows=True):
+        """wl-copy and wl-paste with a folder in place of the clipboard."""
+        d = self.enterContext(tempfile.TemporaryDirectory())
+        for name, text in (
+                ("wl-copy", 'if [ "$1" = --sensitive ]; then %s; fi\n'
+                 'cat > "$D/$(echo "${@: -1}" | tr / _)"\n' % (
+                     'touch "$D/hint"' if copy_knows else "exit 1")),
+                ("wl-paste", 'if [ "$1" = --list-types ]; then\n'
+                 ' cd "$D"; for t in *_*; do echo "$t" | tr _ /; done\n'
+                 ' [ -e hint ] && echo x-kde-passwordManagerHint; exit 0\nfi\n'
+                 'cat "$D/$(echo "${@: -1}" | tr / _)" || exit 1\n'
+                 '[ "$1" = --no-newline ] || echo\n')):
+            with open(os.path.join(d, name), "w") as f:
+                f.write("#!/bin/bash\n" + text)
+            os.chmod(os.path.join(d, name), 0o755)
+        board = os.path.join(d, "board")
+        os.mkdir(board)
+        env = mock.patch.dict(os.environ, D=board,
+                              PATH=d + ":" + os.environ["PATH"])
+        env.start()
+        self.addCleanup(env.stop)
+        return board
+
+    def look_for_a_window(self, board):
+        from PIL import Image
+        picture = io.BytesIO()
+        Image.effect_noise((90, 60), 90).convert("RGB").save(picture, "PNG")
+
+        def niri(*args):  # its picture of the window takes the clipboard
+            for name in os.listdir(board):
+                os.unlink(os.path.join(board, name))
+            with open(os.path.join(board, "image_png"), "wb") as f:
+                f.write(picture.getvalue())
+        with mock.patch.object(q, "real_niri", niri), \
+                mock.patch.object(q, "_place_by_sides", return_value=None), \
+                mock.patch.object(q, "capture",
+                                  return_value=picture.getvalue()):
+            self.assertIsNone(q._find_window_origin(
+                {"screen": mock.Mock(width=90, height=60)}, None, {"id": 1},
+                {"window_size": [90, 59]})[2])
+
+    def test_a_copied_text_comes_back_as_it_was(self):
+        """A line break more, and a terminal runs it when it is pasted."""
+        board = self.tools()
+        with open(os.path.join(board, "text_plain"), "w") as f:
+            f.write("ls")
+        self.look_for_a_window(board)
+        self.assertFalse(os.path.exists(os.path.join(board, "hint")))
+        with open(os.path.join(board, "text_plain")) as f:
+            self.assertEqual(f.read(), "ls")
+
+    def test_a_copied_password_stays_marked_as_one(self):
+        """Else the clipboard's history, which had left it out, keeps it."""
+        for copy_knows in (True, False):  # an old wl-copy cannot say it
+            board = self.tools(copy_knows)
+            with open(os.path.join(board, "text_plain"), "w") as f:
+                f.write("made-up")
+            open(os.path.join(board, "hint"), "w").close()
+            self.look_for_a_window(board)
+            self.assertEqual(os.path.exists(os.path.join(board, "hint")),
+                             copy_knows)
+            with open(os.path.join(board, "text_plain")) as f:
+                self.assertEqual(f.read(), "made-up")
 
 
 @unittest.skipUnless(qh_sandbox.available(), "no sandbox here")

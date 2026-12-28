@@ -3,6 +3,7 @@ import tempfile
 import unittest
 
 import qh_go
+import qh_moves
 import qh_tree
 
 
@@ -58,6 +59,31 @@ class GuideTests(unittest.TestCase):
         self.assertEqual(self.g.known(7, "app"), [])  # once is not enough
         self.visit(self.g)
         g = self.new()
+        self.assertEqual(g.known(7, "app"),
+                         ["options", "about", "theme", "cancel"])
+        got = g.walk(7, "app", "Theme", self.press(g))
+        self.assertEqual((got[0][1], got[2]), ("theme", []))
+
+    def test_pages_seen_once_are_forgotten_and_known_ways_stay(self):
+        self.visit(self.g)
+        self.visit(self.g)
+        SCREENS["page"] = ["Reply", ""]
+        self.addCleanup(SCREENS.pop, "page")
+        for n in range(50):
+            self.tree.at = "page"
+            SCREENS["page"][1] = "Mail %d" % n
+            self.g.clicking(7, "app", ["Reply"])
+            SCREENS["page"][1] = "Mail %d, answered" % n
+            self.g.arrived(7, "app")
+        self.assertEqual(len(self.g.book(7, "app").views),
+                         qh_moves.NEWEST + 3)
+        path, = [os.path.join(self.folder, f)
+                 for f in os.listdir(self.folder)]
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn('"mail 3"', text)
+        self.assertIn("mail 49, answered", text)
+        self.tree.at, g = "main", self.new()
         self.assertEqual(g.known(7, "app"),
                          ["options", "about", "theme", "cancel"])
         got = g.walk(7, "app", "Theme", self.press(g))

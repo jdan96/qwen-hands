@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import qh_sandbox
 
@@ -102,6 +103,44 @@ class SandboxTest(unittest.TestCase):
             " print(p, os.path.exists(p))" % (home, run_dir))
         for line in r["output"].strip().splitlines():
             self.assertTrue(line.endswith("False"), line)
+
+    @linux_only
+    def test_our_environment_is_not_in_the_box(self):
+        """Not in the program's own, nor in that of any process it can see:
+        AI apps give a server their keys that way."""
+        with mock.patch.dict(os.environ, {"QH_TEST_KEY": "a-made-up-key"}):
+            r = self.run_code(
+                "import glob, os\n"
+                "seen = 0\n"
+                "for path in glob.glob('/proc/[0-9]*/environ'):\n"
+                " text = open(path, 'rb').read()\n"
+                " seen += 1\n"
+                " print(path, b'a-made-up' + b'-key' in text)\n"
+                "print('processes', seen, 'QH_TEST_KEY' in os.environ)")
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn("True", r["output"])
+        self.assertRegex(r["output"], r"processes [1-9]")
+
+    @linux_only
+    def test_the_users_key_store_is_closed(self):
+        """The kernel's own (keyctl): a box shares it, and tickets and tokens
+        can be in there."""
+        calls = qh_sandbox.KEY_CALLS.get(os.uname().machine)
+        if not calls:
+            self.skipTest("the numbers of its calls are not known here")
+        r = self.run_code(
+            "import ctypes, os\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "for call in (b'user', b'x', b'y', 1, -3), (b'user', b'x', None, 0), "
+            "(0, -3, 0):\n"
+            " got = libc.syscall(%d + [5, 4, 3].index(len(call)), *call)\n"
+            " print(got, os.strerror(ctypes.get_errno()))\n"
+            "print(os.getpid() > 0, len(os.listdir('/usr')) > 0)\n"
+            "try: names = open('/proc/keys').read()\n"  # of all their keys
+            "except OSError: names = ''\nprint(len(names))" % calls[0][1])
+        self.assertEqual(r["output"].splitlines(),
+                         ["-1 Operation not permitted"] * 3 +
+                         ["True True", "0"], r)
 
     def test_writes_only_in_work(self):
         r = self.run_code(

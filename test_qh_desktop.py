@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import qh_desktop as qd
 
@@ -167,6 +168,38 @@ class TranslateTests(unittest.TestCase):
         self.assertEqual(q.translate_wtype(D(), ["wtype", "-M", "ctrl", "-M", "logo",
                                                  "-k", "t", "-m", "logo", "-m", "ctrl"]),
                          ["xdotool", "key", "ctrl+super+t"])
+
+    def test_a_typed_text_is_in_no_command_line(self):
+        """Every user of the computer can read those."""
+        import qwen_hands as q
+
+        class D:
+            def type_command(self, text):
+                return ["xdotool", "type", "--", text]
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        out = os.path.join(folder, "out")
+        for tool in ("wtype", "xdotool"):  # writes down what it is told
+            with open(os.path.join(folder, tool), "w") as f:
+                f.write('#!/bin/sh\necho "$0 $@" | sed "s|.*/||" > \'%s\'\n'
+                        'case "$*" in *" -") cat >> \'%s\';; esac\n'
+                        % (out, out))
+            os.chmod(os.path.join(folder, tool), 0o755)
+        env = {"PATH": folder + ":" + os.environ["PATH"]}
+        for name, told in (("niri", "wtype -d 3 -"),
+                           ("x11", "xdotool type --file -")):
+            D.name = name
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(q, "desktop", return_value=D()):
+                q.real_wtype(["wtype", "-d", "3", "--", "-é — $x"])
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), told + "\n-é — $x")
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(q, "desktop", return_value=D()):
+            D.name = "niri"
+            q.real_wtype(["wtype", "-M", "ctrl", "-k", "s", "-m", "ctrl"])
+        with open(out) as f:
+            self.assertEqual(f.read(), "wtype -M ctrl -k s -m ctrl\n")
 
     def test_niri_queries_answered_by_backend(self):
         import qwen_hands as q

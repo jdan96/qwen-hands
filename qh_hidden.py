@@ -43,6 +43,7 @@ import os
 import selectors
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -904,8 +905,25 @@ def outside(env=os.environ):
 
 
 def runtime():
+    """The user's own folder, also when the AI app does not tell its servers
+    which one that is: in /tmp nobody would find what `open` has started."""
     # sockets have short names, so not in a deep temporary folder
-    return os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    for folder in (os.environ.get("XDG_RUNTIME_DIR"),
+                   "/run/user/%d" % os.getuid()):
+        if folder and os.path.isdir(folder):
+            return folder
+    return "/tmp"
+
+
+def is_ours(desk):
+    """In /tmp other users can make a folder of that name, or a link. Who
+    comes to a desktop goes on with the environment its keeper tells, so that
+    would run their programs; and to clear it away could delete our files."""
+    try:
+        folder = os.lstat(os.path.dirname(desk))
+    except OSError:
+        return False
+    return stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.getuid()
 
 
 def send(sock, what):
@@ -933,8 +951,8 @@ def connect(folder):
 def desks():
     """[(connection, what it says about itself)] of all that run."""
     out = []
-    for desk in sorted(glob.glob(os.path.join(runtime(), PREFIX + "*",
-                                              "desk")), key=os.path.getmtime):
+    for desk in sorted(filter(is_ours, glob.glob(os.path.join(
+            runtime(), PREFIX + "*", "desk"))), key=os.path.getmtime):
         sock = connect(os.path.dirname(desk))
         if sock is None:
             remove(os.path.dirname(desk))  # its keeper was killed

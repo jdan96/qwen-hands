@@ -19,6 +19,7 @@ EVERY_S = 0.1
 def film(folder):
     sys.path.insert(0, os.path.join(HERE, "capture"))
     import client
+    os.umask(0o077)  # pictures of all that is done there: for this user only
     os.makedirs(folder, exist_ok=True)
     sway = qh_window.Ipc(os.environ["SWAYSOCK"])
     camera = client.Capture()

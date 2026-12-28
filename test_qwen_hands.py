@@ -2049,12 +2049,12 @@ class _FakeAtspi:
 _MISSING = object()
 
 
-def _install_fake_atspi(app):
-    """Patch gi/Atspi so real_elements() walks `app` instead of the bus.
+def _install_fake_atspi(*apps):
+    """Patch gi/Atspi so real_elements() walks `apps` instead of the bus.
     Returns a callable that restores the previous sys.modules entries."""
     import types
     desktop = _FakeAccessible("", "desktop", [_SHOWING, _SENSITIVE],
-                              children=[app])
+                              children=apps)
     atspi = _FakeAtspi(desktop)
     gi = types.ModuleType("gi")
     gi.require_version = lambda *args: None
@@ -2109,6 +2109,25 @@ class RealElementsTests(unittest.TestCase):
             {"role": "push button", "name": "OK",
              "x": 100, "y": 200, "width": 50, "height": 30},
         ])
+
+    def test_a_program_of_the_same_name_is_not_read_instead(self):
+        """Two windows of one app, or a program that calls itself that."""
+        def program(button, pid):
+            app = _FakeAccessible(
+                "App", "application", [_SHOWING], children=[_FakeAccessible(
+                    button, "push button", [_SHOWING, _SENSITIVE],
+                    component=_FakeComponent(_FakeExtents(1, 2, 3, 4)))])
+            app.get_process_id = lambda: pid
+            return app
+        self.addCleanup(_install_fake_atspi(program("not this", 7),
+                                            program("this", 8)))
+        for pid, button in ((8, "this"), (7, "not this"),
+                            (9, "not this")):  # in a Flatpak: by its name
+            qwen_hands.focused_window = lambda ctx: {
+                "app_id": "org.example.App", "title": "App", "pid": pid}
+            elements, error = qwen_hands.real_elements({"fake": None})
+            self.assertIsNone(error)
+            self.assertEqual([e["name"] for e in elements], [button])
 
     def test_the_names_of_newer_libraries(self):
         def one(name, role):

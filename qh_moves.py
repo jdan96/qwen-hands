@@ -18,6 +18,7 @@ import qh_views
 SEEN = 2          # a move is used on a walk after it led there so often
 ARRIVE_S = 4.0    # so long a known view may take to come up
 STILL_S = 0.25    # an unknown one counts when it stood still for so long
+NEWEST = 30       # so many views are kept that no known way needs
 # these change something outside the window or for good: a walk never presses
 # them by itself, the AI does. Whole words, in the user's likely languages.
 CAREFUL = re.compile(
@@ -82,6 +83,28 @@ class Book:
             if times >= SEEN and not CAREFUL.search(control[1]):
                 return view
         return None
+
+    def forget(self):
+        """Keep the views on known ways, and the newest of the others. A web
+        page is another view each time it changes: there would be no end of
+        them, each click would take longer than the one before, and what stands
+        in them (names of tabs, links) may be private."""
+        ways = set()
+        for a, control in self.moves:
+            to = self.leads_to(a, control)
+            if to is not None:
+                ways |= {a, to}
+        gone = set([v for v in range(len(self.views))
+                    if v not in ways][:-NEWEST])
+        if not gone:
+            return
+        kept = [v for v in range(len(self.views)) if v not in gone]
+        number = {v: i for i, v in enumerate(kept)}
+        self.views = [self.views[v] for v in kept]
+        self.moves = {
+            (number[a], control): Counter({number[b]: n for b, n in to.items()})
+            for (a, control), to in self.moves.items()
+            if a not in gone and not gone & to.keys()}
 
     def has(self, view, words):
         """The controls of a view with just these words."""
